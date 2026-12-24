@@ -59,9 +59,12 @@ type Nominee struct {
 }
 
 type Employment struct {
+	// ID is assigned by AddEmployment from the registry sequence; empty only
+	// for employment records created before persistence was attached.
+	ID         string `json:"id,omitempty"`
 	EmployerID string `json:"employer_id"`
 	From       string `json:"from"`
-	To         string `json:"to,omitempty"`
+	To         string `json:"to,omitempty"` // empty = current (open-ended) employment
 }
 
 type PINStatus string
@@ -337,14 +340,26 @@ func (r *Registry) AddNominee(rsaID string, n Nominee) error {
 	return nil
 }
 
+// AddEmployment appends one employment record to the RSA's history
+// (employer-change / transfer flows). The record carries a
+// registry-assigned ID (empty only for records created before persistence
+// was attached), and the mutation writes through to the repo — an empty
+// To end-dates nothing: it records the member's current employment.
 func (r *Registry) AddEmployment(rsaID string, e Employment) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	rsa, ok := r.rsas[rsaID]
 	if !ok {
+		r.mu.Unlock()
 		return ErrNotFound
 	}
+	if e.ID == "" {
+		r.seq++
+		e.ID = fmt.Sprintf("emp-%d", r.seq)
+	}
 	rsa.Employment = append(rsa.Employment, e)
+	tenant := rsa.TenantID
+	r.mu.Unlock()
+	r.saveEmployment(tenant, rsaID, e) // write-through (no-op in-memory mode)
 	return nil
 }
 

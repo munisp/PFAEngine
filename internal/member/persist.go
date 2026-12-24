@@ -4,9 +4,10 @@ package member
 // rehydration for the member registry. The registry keeps its fast
 // in-memory maps; every mutation writes through to the attached Repo
 // (Postgres: internal/store.MemberRepo against the canonical person /
-// rsa_account / nominee tables) and, on boot, Restore loads the durable
-// rows back. The store package imports member, never vice versa — the
-// Repo contract is defined here and implemented there.
+// rsa_account / nominee tables; Wave 7 added rsa_employment for the
+// employment history) and, on boot, Restore loads the durable rows back.
+// The store package imports member, never vice versa — the Repo contract
+// is defined here and implemented there.
 //
 // Durability semantics:
 //   - best-effort write-through: a persistence failure never breaks the
@@ -33,12 +34,16 @@ type Repo interface {
 	// SavePerson upserts one person (id + tenant), including the SCM-03
 	// lifecycle category.
 	SavePerson(ctx context.Context, p Person) error
-	// SaveRSA upserts one RSA (id + tenant), including PIN, PIN status and
-	// contribution rate. (PINFailReason has no rsa_account column yet —
-	// see docs; the status itself is durable.)
+	// SaveRSA upserts one RSA (id + tenant), including PIN, PIN status,
+	// PIN failure reason and contribution rate.
 	SaveRSA(ctx context.Context, rsa RSA) error
 	// SaveNominee upserts one nominee row for an RSA.
 	SaveNominee(ctx context.Context, tenantID, rsaID string, n Nominee) error
+	// SaveEmployment upserts one employment-history row for an RSA. The
+	// record carries its registry-assigned ID (AddEmployment), so re-saves
+	// (e.g. end-dating the current employment on an employer change) are
+	// idempotent upserts.
+	SaveEmployment(ctx context.Context, tenantID, rsaID string, e Employment) error
 	// LoadPersons lists a tenant's persons (boot rehydration).
 	LoadPersons(ctx context.Context, tenantID string) ([]Person, error)
 	// LoadRSAs lists a tenant's RSAs (without nominees — those come from
@@ -46,12 +51,21 @@ type Repo interface {
 	LoadRSAs(ctx context.Context, tenantID string) ([]RSA, error)
 	// LoadNominees lists a tenant's nominee rows with their RSA IDs.
 	LoadNominees(ctx context.Context, tenantID string) ([]NomineeRecord, error)
+	// LoadEmployments lists a tenant's employment rows with their RSA IDs,
+	// ordered by from_date so the rehydrated history is chronological.
+	LoadEmployments(ctx context.Context, tenantID string) ([]EmploymentRecord, error)
 }
 
 // NomineeRecord is a durable nominee row plus the RSA it belongs to.
 type NomineeRecord struct {
 	RSAID   string  `json:"rsa_id"`
 	Nominee Nominee `json:"nominee"`
+}
+
+// EmploymentRecord is a durable employment row plus the RSA it belongs to.
+type EmploymentRecord struct {
+	RSAID      string     `json:"rsa_id"`
+	Employment Employment `json:"employment"`
 }
 
 // SetRepo attaches the write-through repository (nil-safe: persistence
@@ -114,6 +128,22 @@ func (r *Registry) saveNominee(tenantID, rsaID string, n Nominee) {
 	}
 }
 
+// saveEmployment write-through; same semantics as savePerson.
+func (r *Registry) saveEmployment(tenantID, rsaID string, e Employment) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	repo := r.repo
+	r.mu.Unlock()
+	if repo == nil {
+		return
+	}
+	if err := repo.SaveEmployment(context.Background(), tenantID, rsaID, e); err != nil {
+		persist.OnError(fmt.Errorf("member: save employment %s: %w", e.ID, err))
+	}
+}
+
 // Restore rehydrates the tenant's registry state from the attached repo
 // (boot path). Idempotent and safe to re-run: the database is the durable
 // authority, so the tenant's in-memory persons/RSAs are first dropped,
@@ -144,6 +174,10 @@ func (r *Registry) Restore(ctx context.Context, tenantID string) error {
 	if err != nil {
 		return fmt.Errorf("member: restore nominees: %w", err)
 	}
+	emps, err := repo.LoadEmployments(ctx, tenantID)
+	if err != nil {
+		return fmt.Errorf("member: restore employments: %w", err)
+	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -168,8 +202,8 @@ func (r *Registry) Restore(ctx context.Context, tenantID string) error {
 	}
 	for i := range rsas {
 		rsa := rsas[i]
-		// Employment history and the PIN failure reason are not durable
-		// yet (no columns — see docs); restore starts them empty.
+		// Nominees and employment history live in their own tables; they
+		// are merged from LoadNominees / LoadEmployments below.
 		rsa.Nominees = nil
 		rsa.Employment = nil
 		r.rsas[rsa.ID] = &rsa
@@ -185,6 +219,17 @@ func (r *Registry) Restore(ctx context.Context, tenantID string) error {
 		}
 		rsa.Nominees = append(rsa.Nominees, rec.Nominee)
 		if n := idSuffix(rec.Nominee.ID); n > maxSuffix {
+			maxSuffix = n
+		}
+	}
+	for _, rec := range emps {
+		rsa, ok := r.rsas[rec.RSAID]
+		if !ok {
+			persist.OnError(fmt.Errorf("member: restore: employment %s references unknown rsa %s", rec.Employment.ID, rec.RSAID))
+			continue
+		}
+		rsa.Employment = append(rsa.Employment, rec.Employment)
+		if n := idSuffix(rec.Employment.ID); n > maxSuffix {
 			maxSuffix = n
 		}
 	}

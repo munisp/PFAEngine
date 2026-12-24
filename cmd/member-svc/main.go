@@ -42,6 +42,7 @@ import (
 	"github.com/munisp/pfaengine/internal/escalation"
 	"github.com/munisp/pfaengine/internal/esg"
 	"github.com/munisp/pfaengine/internal/events"
+	"github.com/munisp/pfaengine/internal/fcy"
 	"github.com/munisp/pfaengine/internal/fraud"
 	"github.com/munisp/pfaengine/internal/funds"
 	"github.com/munisp/pfaengine/internal/geo"
@@ -133,8 +134,10 @@ type deps struct {
 	fraud      *fraud.Engine
 	readiness  *readiness.Engine
 	diaspora   *diaspora.Engine
-	agents     *agents.Engine
-	embedded   *embedded.Engine
+	// Wave 7: Fund VII FCY (USD) accounts + BR-22 returns (docs/FCY.md).
+	fcy      *fcy.Engine
+	agents   *agents.Engine
+	embedded *embedded.Engine
 	// Gap 10: tenant-facing pricing catalog/plan assignment and the
 	// organizational partner network (banks/telcos/fintechs/aggregators).
 	pricing      *pricing.Engine
@@ -328,6 +331,7 @@ func main() {
 		fraud:          fraud.NewEngine(),
 		readiness:      readiness.NewEngine(),
 		diaspora:       diaspora.NewEngine(),
+		fcy:            fcy.NewEngine(),
 		agents:         agents.NewEngine(),
 		embedded:       embedded.NewEngine(),
 		pricing:        pricing.NewEngine(),
@@ -495,6 +499,7 @@ func main() {
 		d.claimsfast.AttachSink(snapRepo)
 		d.readiness.AttachSink(snapRepo)
 		d.diaspora.AttachSink(snapRepo)
+		d.fcy.AttachSink(snapRepo)
 		d.regfile.AttachSink(snapRepo)
 		d.esg.AttachSink(snapRepo)
 		// Wave 4: retiree engine (liveness campaigns, suspension, payroll
@@ -524,6 +529,7 @@ func main() {
 				"roundup": d.roundup.Restore, "glidepath": d.glidepath.Restore,
 				"literacy": d.literacy.Restore, "claimsfast": d.claimsfast.Restore,
 				"readiness": d.readiness.Restore, "diaspora": d.diaspora.Restore,
+				"fcy":     d.fcy.Restore,
 				"regfile": d.regfile.Restore, "esg": d.esg.Restore,
 				"pricing": d.pricing.Restore, "partners": d.partners.Restore,
 				"retiree": d.retirees.Restore,
@@ -748,6 +754,15 @@ var apiRoutes = []routeEntry{
 	{"POST", "/api/v1/diaspora/rates", func(d *deps) http.HandlerFunc { return d.diasporaSetRate }},
 	{"POST", "/api/v1/diaspora/contributions", func(d *deps) http.HandlerFunc { return d.diasporaContribute }},
 	{"GET", "/api/v1/diaspora/contributions", func(d *deps) http.HandlerFunc { return d.diasporaList }},
+	// Wave 7: Fund VII FCY (USD) surface — docs/FCY.md. Mutations are
+	// staff-gated; reads are member-scoped (staff or OwnsRSA self-service).
+	{"POST", "/api/v1/members/{id}/fcy/account", func(d *deps) http.HandlerFunc { return d.fcyOpenAccount }},
+	{"POST", "/api/v1/members/{id}/fcy/contributions", func(d *deps) http.HandlerFunc { return d.fcyContribute }},
+	{"POST", "/api/v1/members/{id}/fcy/withdrawals", func(d *deps) http.HandlerFunc { return d.fcyWithdraw }},
+	{"GET", "/api/v1/members/{id}/fcy/balance", func(d *deps) http.HandlerFunc { return d.fcyBalance }},
+	{"GET", "/api/v1/members/{id}/fcy/statement", func(d *deps) http.HandlerFunc { return d.fcyStatement }},
+	{"POST", "/api/v1/fcy/returns", func(d *deps) http.HandlerFunc { return d.fcyInitiateReturn }},
+	{"GET", "/api/v1/fcy/returns/{ref}", func(d *deps) http.HandlerFunc { return d.fcyReturnGet }},
 	{"POST", "/api/v1/agents", func(d *deps) http.HandlerFunc { return d.agentsAccredit }},
 	{"POST", "/api/v1/agents/enrolments", func(d *deps) http.HandlerFunc { return d.agentsEnrol }},
 	{"POST", "/api/v1/agents/commissions", func(d *deps) http.HandlerFunc { return d.agentsCommission }},

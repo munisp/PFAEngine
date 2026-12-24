@@ -136,6 +136,9 @@ var backendSpecs = []backendSpec{
 	{"member-svc", "/api/v1/ml", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/readiness", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/diaspora", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Wave 7: Fund VII FCY return surface (member-scoped /members/{id}/fcy/*
+	// rides the /api/v1/members subtree above).
+	{"member-svc", "/api/v1/fcy", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/agents", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/embedded", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/regfile", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},

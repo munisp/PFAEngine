@@ -14,11 +14,12 @@ import (
 
 // fakeRepo is an in-memory member.Repo recording every write-through.
 type fakeRepo struct {
-	persons  map[string]Person
-	rsas     map[string]RSA
-	nominees []NomineeRecord
-	saved    []string // call log: "person:prs-1", "rsa:rsa-2", ...
-	failNext error
+	persons     map[string]Person
+	rsas        map[string]RSA
+	nominees    []NomineeRecord
+	employments []EmploymentRecord
+	saved       []string // call log: "person:prs-1", "rsa:rsa-2", ...
+	failNext    error
 }
 
 func newFakeRepo() *fakeRepo {
@@ -59,6 +60,22 @@ func (f *fakeRepo) SaveNominee(_ context.Context, tenantID, rsaID string, n Nomi
 	return nil
 }
 
+func (f *fakeRepo) SaveEmployment(_ context.Context, tenantID, rsaID string, e Employment) error {
+	if f.failNext != nil {
+		return f.failNext
+	}
+	for i, rec := range f.employments {
+		if rec.Employment.ID == e.ID {
+			f.employments[i] = EmploymentRecord{RSAID: rsaID, Employment: e}
+			f.saved = append(f.saved, "employment:"+e.ID)
+			return nil
+		}
+	}
+	f.employments = append(f.employments, EmploymentRecord{RSAID: rsaID, Employment: e})
+	f.saved = append(f.saved, "employment:"+e.ID)
+	return nil
+}
+
 func (f *fakeRepo) LoadPersons(_ context.Context, tenantID string) ([]Person, error) {
 	var out []Person
 	for _, p := range f.persons {
@@ -89,6 +106,22 @@ func (f *fakeRepo) LoadNominees(_ context.Context, tenantID string) ([]NomineeRe
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Nominee.ID < out[j].Nominee.ID })
+	return out, nil
+}
+
+func (f *fakeRepo) LoadEmployments(_ context.Context, tenantID string) ([]EmploymentRecord, error) {
+	var out []EmploymentRecord
+	for _, rec := range f.employments {
+		if rsa, ok := f.rsas[rec.RSAID]; ok && rsa.TenantID == tenantID {
+			out = append(out, rec)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Employment.From != out[j].Employment.From {
+			return out[i].Employment.From < out[j].Employment.From
+		}
+		return out[i].Employment.ID < out[j].Employment.ID
+	})
 	return out, nil
 }
 
@@ -189,6 +222,82 @@ func TestWriteThroughNominee(t *testing.T) {
 	got, _ := r.GetRSA(rsa.ID)
 	if len(got.Nominees) != 1 || got.Nominees[0].ID != rec.Nominee.ID {
 		t.Fatalf("in-memory nominee: %+v", got.Nominees)
+	}
+}
+
+func TestWriteThroughEmployment(t *testing.T) {
+	repo := newFakeRepo()
+	r := NewRegistry()
+	r.SetRepo(repo)
+	rsa := openRSA(t, r, "t1")
+
+	// A closed prior employment, then the current one (open-ended).
+	if err := r.AddEmployment(rsa.ID, Employment{EmployerID: "emp-alpha", From: "2019-01-01", To: "2023-06-30"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.AddEmployment(rsa.ID, Employment{EmployerID: "emp-beta", From: "2023-07-01"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(repo.employments) != 2 {
+		t.Fatalf("employment not written through: %+v", repo.employments)
+	}
+	for _, rec := range repo.employments {
+		if rec.RSAID != rsa.ID || rec.Employment.ID == "" {
+			t.Fatalf("employment record: %+v", rec)
+		}
+	}
+	// The in-memory RSA carries the assigned IDs.
+	got, _ := r.GetRSA(rsa.ID)
+	if len(got.Employment) != 2 || got.Employment[0].ID != repo.employments[0].Employment.ID ||
+		got.Employment[1].ID != repo.employments[1].Employment.ID {
+		t.Fatalf("in-memory employment: %+v", got.Employment)
+	}
+	// Unknown RSA: no write-through, ErrNotFound.
+	n := len(repo.saved)
+	if err := r.AddEmployment("rsa-nope", Employment{EmployerID: "x", From: "2020-01-01"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AddEmployment on unknown rsa = %v, want ErrNotFound", err)
+	}
+	if len(repo.saved) != n {
+		t.Fatal("failed AddEmployment wrote through")
+	}
+}
+
+func TestRestoreEmploymentHistory(t *testing.T) {
+	repo := newFakeRepo()
+	src := NewRegistry()
+	src.SetRepo(repo)
+	rsa := openRSA(t, src, "t1")
+	if err := src.AddEmployment(rsa.ID, Employment{EmployerID: "emp-alpha", From: "2019-01-01", To: "2023-06-30"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.AddEmployment(rsa.ID, Employment{EmployerID: "emp-beta", From: "2023-07-01"}); err != nil {
+		t.Fatal(err)
+	}
+	want, _ := src.GetRSA(rsa.ID)
+
+	// Simulated restart: the fresh registry rehydrates the history
+	// identically — chronology, assigned IDs, open-ended current row.
+	dst := NewRegistry()
+	dst.SetRepo(repo)
+	if err := dst.Restore(context.Background(), "t1"); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := dst.GetRSA(rsa.ID)
+	if !ok {
+		t.Fatal("rsa not restored")
+	}
+	if len(got.Employment) != 2 ||
+		got.Employment[0] != want.Employment[0] || got.Employment[1] != want.Employment[1] {
+		t.Fatalf("restored employment = %+v, want %+v", got.Employment, want.Employment)
+	}
+	// The sequence was bumped past the restored emp- IDs: a post-restore
+	// record cannot collide.
+	if err := dst.AddEmployment(rsa.ID, Employment{EmployerID: "emp-gamma", From: "2026-01-01"}); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = dst.GetRSA(rsa.ID)
+	if idSuffix(got.Employment[2].ID) <= idSuffix(want.Employment[1].ID) {
+		t.Fatalf("employment ID collision after restore: %+v", got.Employment)
 	}
 }
 

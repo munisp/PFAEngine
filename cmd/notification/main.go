@@ -59,8 +59,7 @@ func main() {
 		}
 	}
 	svc := notify.NewService(sender)
-	svc.RegisterTemplate(notify.Template{ID: "contrib-received", Channel: notify.SMS, Name: "Contribution received", Body: "Dear {{name}}, your RSA received NGN {{amount}} for {{period}}.", Version: 1})
-	svc.RegisterTemplate(notify.Template{ID: "liveness-reminder", Channel: notify.WhatsApp, Name: "liveness_reminder", Body: "Dear {{name}}, your annual liveness verification is due. Open the app to verify.", Version: 1})
+	registerTemplates(svc)
 
 	wa := &vendors.Client{
 		PhoneNumberID: os.Getenv("WHATSAPP_PHONE_NUMBER_ID"),
@@ -116,6 +115,81 @@ func main() {
 	appx.Serve("notification", appx.Env("PORT", "8089"), d.handler())
 }
 
+// registerTemplates registers the full notification-svc template registry
+// (FR-503). The bodies reference exactly the vars the Wave-6 workflow
+// activities (internal/workflow/activities.go) send — notify.Render only
+// substitutes keys present in the vars map and leaves unknown {{placeholders}}
+// literal, so no body may reference a var no caller sends.
+//
+//	ID                  Channel  Meta name          Vars sent by callers
+//	contrib-received    SMS      —                  name, amount, period (ledger/contribution flow)
+//	liveness-reminder   WHATSAPP liveness_reminder  rsa_id            (SendLivenessReminder)
+//	member-notification SMS      member_notification ref             (NotifyMember)
+//	nok-notification    SMS      nok_notification   nok_id, claim_id  (NotifyNOK)
+//	sla-alarm           EMAIL    sla_alarm          subject + ONE of transfer_id / claim_id / ref
+//	                                                       (RaiseSLAAlarm, EscalateClaim,
+//	                                                       CompensateClaimApproval, EscalateDeathClaim,
+//	                                                       RaiseFCYSLAAlarm — normalized to ref, see handler)
+//
+// Awkwardness documented (activities are another track's file — templates
+// must fit the params as sent):
+//   - liveness-reminder: the activity sends only rsa_id (no member name, no
+//     deadline), so the body states the statutory 3-month grace period
+//     generically instead of interpolating a date.
+//   - member-notification: the activity sends only ref (no title/body), so
+//     this is a generic "there is an update" notice keyed on the reference.
+//   - sla-alarm: callers use three different id keys; the send handler
+//     normalizes them into ref before rendering.
+func registerTemplates(svc *notify.Service) {
+	svc.RegisterTemplate(notify.Template{
+		ID: "contrib-received", Channel: notify.SMS, Name: "Contribution received", Version: 1,
+		Body: "Dear {{name}}, your RSA received NGN {{amount}} for {{period}}.",
+	})
+	// WhatsApp: Meta requires pre-approved template "liveness_reminder"
+	// (one positional body variable — rsa_id — passed positionally by
+	// notify.Service.dispatch). Ops must register the name with Meta; the
+	// Body below is the fallback text when the WhatsApp hook is unwired.
+	svc.RegisterTemplate(notify.Template{
+		ID: "liveness-reminder", Channel: notify.WhatsApp, Name: "liveness_reminder", Version: 2,
+		Body: "Dear retiree, your annual I-Am-Alive (liveness) verification for RSA {{rsa_id}} is due. " +
+			"Please complete it in the PFAEngine app within 3 months of the due date to avoid suspension of your pension payments.",
+	})
+	svc.RegisterTemplate(notify.Template{
+		ID: "member-notification", Channel: notify.SMS, Name: "member_notification", Version: 1,
+		Body: "Dear customer, there is an update on your pension account regarding {{ref}}. " +
+			"Sign in to the PFAEngine app or dial the USSD code for details. Never share your PIN or OTP — our staff will never ask for it.",
+	})
+	svc.RegisterTemplate(notify.Template{
+		ID: "nok-notification", Channel: notify.SMS, Name: "nok_notification", Version: 1,
+		Body: "Dear next-of-kin (ref {{nok_id}}), there is an update on death-benefit claim {{claim_id}}. " +
+			"Payments on the late retiree's RSA remain suspended pending documentation. Please contact your PFA quoting the claim reference.",
+	})
+	// Internal ops alarm (not member-facing): Email channel, ref normalized
+	// from transfer_id/claim_id/ref by the send handler.
+	svc.RegisterTemplate(notify.Template{
+		ID: "sla-alarm", Channel: notify.Email, Name: "sla_alarm", Version: 1,
+		Body: "[SLA ALARM] {{subject}} — reference {{ref}} has breached its regulatory SLA. " +
+			"Ops: investigate the queue and action immediately; PenCom reporting timelines apply.",
+	})
+}
+
+// normalizeAlarmVars maps the heterogeneous entity-id keys the Wave-6 SLA
+// alarm callers send (transfer_id for RaiseSLAAlarm, claim_id for the
+// claim escalations, ref for RaiseFCYSLAAlarm) onto the single {{ref}} var
+// the sla-alarm template renders. Callers' maps are decoded fresh per
+// request, so mutating is safe.
+func normalizeAlarmVars(templateID string, vars map[string]string) {
+	if templateID != "sla-alarm" || vars == nil || vars["ref"] != "" {
+		return
+	}
+	for _, k := range []string{"transfer_id", "claim_id"} {
+		if v := vars[k]; v != "" {
+			vars["ref"] = v
+			return
+		}
+	}
+}
+
 // handler routes Meta webhook callbacks and health probes around the
 // tenant middleware (they carry no X-Tenant-ID) while every API endpoint
 // stays tenant-scoped.
@@ -133,6 +207,7 @@ func (d *deps) handler() http.Handler {
 			appx.Err(w, 400, "BAD_REQUEST", err)
 			return
 		}
+		normalizeAlarmVars(in.TemplateID, in.Vars)
 		rec, err := d.svc.Send(appx.TenantOf(r), in.TemplateID, in.To, in.Vars)
 		if err != nil {
 			appx.Err(w, 422, "SEND_FAILED", err)

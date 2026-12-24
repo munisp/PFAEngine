@@ -8,7 +8,8 @@ package workflow
 //	                        SettleTransferValue
 //	benefit-svc      :8092  InstructCustodianPayment, PayDeathBenefit
 //	member-svc       :8096  RunRetireeCampaign, SuspendRetiree,
-//	                        ReinstateRetiree (drive the campaign engine)
+//	                        ReinstateRetiree (drive the campaign engine),
+//	                        InitiateFCYReturn (Fund VII return surface)
 //	notification-svc :8089  SendLivenessReminder, NotifyMember, NotifyNOK,
 //	                        RaiseSLAAlarm, RaiseFCYSLAAlarm, EscalateClaim,
 //	                        EscalateDeathClaim, CompensateClaimApproval
@@ -39,6 +40,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -440,14 +442,33 @@ func (a Activities) notify(ctx context.Context, tenant, templateID, to string, v
 
 // ---------- FCY 48-hour return (FR-508 / BR-22) ----------
 
-// InitiateFCYReturn starts the return of an uncreditable FCY contribution.
-// NOTE: no FCY rail service endpoint exists yet (internal/fcy is a domain
-// package with no HTTP surface), so this remains a structured-log activity
-// by design — the workflow's durable 48h timer plus RaiseFCYSLAAlarm
-// provide the regulatory tracking until a rail adapter lands.
+// InitiateFCYReturn starts the return of an uncreditable FCY contribution
+// via the member-svc Fund VII surface (Wave 7: POST /api/v1/fcy/returns;
+// money step — fail-closed, the ledger leg is the service-side idempotency
+// key fcy:{tenant}|returns|{ref}). A 4xx duplicate is made exactly-once-
+// safe by read-back: a return already INITIATED/RETURNED service-side
+// means a previous attempt succeeded.
 func (a Activities) InitiateFCYReturn(ctx context.Context, tenant, ref string, amountCents int64) error {
-	actlog(ctx, "fcy.return.initiated ref=%s cents=%d tenant=%s", ref, amountCents, tenant)
-	return nil
+	if a.MemberBaseURL == "" {
+		actlog(ctx, "fcy.return.initiated ref=%s cents=%d tenant=%s (stub)", ref, amountCents, tenant)
+		return nil
+	}
+	body := map[string]any{"ref": ref, "amount_cents": amountCents}
+	err := a.call(ctx, http.MethodPost, a.MemberBaseURL, "/api/v1/fcy/returns", tenant, body, nil)
+	if err == nil || !temporal.IsApplicationError(err) {
+		return err // success, or retryable transport/5xx failure
+	}
+	// 4xx (e.g. 409 FCY_RETURN_EXISTS): read back the return — a prior
+	// attempt that already initiated (or completed) the return is success.
+	var ret struct {
+		State string `json:"state"`
+	}
+	if gerr := a.call(ctx, http.MethodGet, a.MemberBaseURL, "/api/v1/fcy/returns/"+url.PathEscape(ref), tenant, nil, &ret); gerr == nil &&
+		(ret.State == "INITIATED" || ret.State == "RETURNED") {
+		actlog(ctx, "fcy.return.initiated ref=%s (idempotent replay, state=%s)", ref, ret.State)
+		return nil
+	}
+	return err
 }
 
 // RaiseFCYSLAAlarm raises the 48-hour FCY-return SLA breach alarm (NFR-23).

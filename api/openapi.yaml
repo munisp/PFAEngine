@@ -625,6 +625,54 @@ paths:
       parameters:
         - { name: rsa_id, in: query, required: true, schema: { type: string } }
       responses: { '200': { description: Contributions } }
+  /v1/members/{id}/fcy/account:
+    post:
+      summary: Open the member's Fund VII FCY (USD) account — staff; idempotent re-open
+      tags: [FCY]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Account opened }, '200': { description: Already open } }
+  /v1/members/{id}/fcy/contributions:
+    post:
+      summary: FCY (USD cents) contribution into Fund VII — 60/40 split; nfiu_reportable flag over $10,000; idempotent on tx_id — staff
+      tags: [FCY]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Posted }, '200': { description: Duplicate tx_id (no-op) } }
+  /v1/members/{id}/fcy/withdrawals:
+    post:
+      summary: Contingent-balance FCY withdrawal (6-month seasoning, 2/rolling year) — staff; idempotent on tx_id
+      tags: [FCY]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Posted }, '200': { description: Duplicate tx_id (no-op) } }
+  /v1/members/{id}/fcy/balance:
+    get:
+      summary: Fund VII balances (retirement/contingent USD cents + ledger projection) — staff or member self-service
+      tags: [FCY]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Balance } }
+  /v1/members/{id}/fcy/statement:
+    get:
+      summary: Fund VII statement for period YYYY-MM (ledger-derived, USD cents) — staff or member self-service
+      tags: [FCY]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: period, in: query, required: false, schema: { type: string } }
+      responses: { '200': { description: Statement } }
+  /v1/fcy/returns:
+    post:
+      summary: Initiate the BR-22 48-hour return of an uncreditable FCY contribution — staff/worker; idempotent on ref (409 on duplicate)
+      tags: [FCY]
+      responses: { '201': { description: Return initiated }, '409': { description: "Already initiated (read back GET /v1/fcy/returns/{ref})" } }
+  /v1/fcy/returns/{ref}:
+    get:
+      summary: FCY return read-back probe (state INITIATED|RETURNED) — staff/worker
+      tags: [FCY]
+      parameters:
+        - { name: ref, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Return } }
   /v1/agents:
     post:
       summary: Accredit a pension agent (informal-sector channel)

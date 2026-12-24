@@ -34,6 +34,7 @@ func openMemberRepo(t *testing.T) (*MemberRepo, string) {
 	// (ON CONFLICT (id) keeps the original tenant_id). Wipe prior test
 	// rows — scoped to the mem-repo- test-tenant prefix, never real data.
 	for _, q := range []string{
+		`DELETE FROM rsa_employment WHERE tenant_id LIKE 'mem-repo-%'`,
 		`DELETE FROM nominee WHERE tenant_id LIKE 'mem-repo-%'`,
 		`DELETE FROM rsa_account WHERE tenant_id LIKE 'mem-repo-%'`,
 		`DELETE FROM person WHERE tenant_id LIKE 'mem-repo-%'`,
@@ -57,6 +58,9 @@ func TestMemberRepoNilSafe(t *testing.T) {
 	if err := repo.SaveNominee(ctx, "t", "rsa-1", member.Nominee{ID: "nom-1"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := repo.SaveEmployment(ctx, "t", "rsa-1", member.Employment{ID: "emp-1"}); err != nil {
+		t.Fatal(err)
+	}
 	persons, err := repo.LoadPersons(ctx, "t")
 	if err != nil || persons != nil {
 		t.Fatalf("nil LoadPersons = %v, %v", persons, err)
@@ -68,6 +72,10 @@ func TestMemberRepoNilSafe(t *testing.T) {
 	noms, err := repo.LoadNominees(ctx, "t")
 	if err != nil || noms != nil {
 		t.Fatalf("nil LoadNominees = %v, %v", noms, err)
+	}
+	emps, err := repo.LoadEmployments(ctx, "t")
+	if err != nil || emps != nil {
+		t.Fatalf("nil LoadEmployments = %v, %v", emps, err)
 	}
 }
 
@@ -116,6 +124,22 @@ func TestMemberRepoRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Employment history: a closed prior employment, then the current one
+	// (open-ended — empty To maps to NULL), then the current one is
+	// end-dated on an employer change (upsert on the same ID).
+	closed := member.Employment{ID: "emp-1", EmployerID: "emp-alpha", From: "2019-01-01", To: "2023-06-30"}
+	if err := repo.SaveEmployment(ctx, tenant, rsa.ID, closed); err != nil {
+		t.Fatal(err)
+	}
+	current := member.Employment{ID: "emp-2", EmployerID: "emp-beta", From: "2023-07-01"}
+	if err := repo.SaveEmployment(ctx, tenant, rsa.ID, current); err != nil {
+		t.Fatal(err)
+	}
+	current.To = "2025-12-31"
+	if err := repo.SaveEmployment(ctx, tenant, rsa.ID, current); err != nil {
+		t.Fatal(err)
+	}
+
 	persons, err := repo.LoadPersons(ctx, tenant)
 	if err != nil {
 		t.Fatal(err)
@@ -139,6 +163,20 @@ func TestMemberRepoRoundTrip(t *testing.T) {
 	if len(noms) != 1 || noms[0].RSAID != rsa.ID || noms[0].Nominee.EvidenceRef != "ev-1001" ||
 		noms[0].Nominee.SharePercent != 100 {
 		t.Fatalf("nominees: %+v", noms)
+	}
+	emps, err := repo.LoadEmployments(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Chronological order: the closed row first, then the end-dated one.
+	if len(emps) != 2 || emps[0].RSAID != rsa.ID || emps[1].RSAID != rsa.ID {
+		t.Fatalf("employments: %+v", emps)
+	}
+	if emps[0].Employment != closed {
+		t.Fatalf("closed employment = %+v, want %+v", emps[0].Employment, closed)
+	}
+	if emps[1].Employment != current {
+		t.Fatalf("end-dated employment = %+v, want %+v", emps[1].Employment, current)
 	}
 
 	// Tenant isolation: another tenant sees nothing.
@@ -173,6 +211,19 @@ func TestMemberRepoRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Employment history: one closed prior employment and the current one
+	// (open-ended — To stays empty and must round-trip as NULL).
+	if err := a.AddEmployment(rsa.ID, member.Employment{
+		EmployerID: "emp-alpha", From: "2019-01-01", To: "2023-06-30",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.AddEmployment(rsa.ID, member.Employment{
+		EmployerID: "emp-beta", From: "2023-07-01",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantHist, _ := a.GetRSA(rsa.ID)
 	failed, err := a.OpenRSA(tenant, p.ID, "FUND2", "SCHEME1", true)
 	if err != nil {
 		t.Fatal(err)
@@ -198,6 +249,22 @@ func TestMemberRepoRestart(t *testing.T) {
 	}
 	if len(gotRSA.Nominees) != 1 || gotRSA.Nominees[0].EvidenceRef != "ev-2001" {
 		t.Fatalf("nominee evidence not preserved: %+v", gotRSA.Nominees)
+	}
+	// The employment history rehydrates identically (IDs, chronology, and
+	// the open-ended current employment with an empty To).
+	if len(gotRSA.Employment) != 2 || gotRSA.Employment[0] != wantHist.Employment[0] ||
+		gotRSA.Employment[1] != wantHist.Employment[1] || gotRSA.Employment[1].To != "" {
+		t.Fatalf("employment history not preserved: got %+v want %+v", gotRSA.Employment, wantHist.Employment)
+	}
+	// Post-restart employer change: the registry sequence was bumped past
+	// the restored emp- IDs, so the new record cannot collide.
+	if err := b.AddEmployment(rsa.ID, member.Employment{EmployerID: "emp-gamma", From: "2026-01-01"}); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := b.GetRSA(rsa.ID)
+	if len(after.Employment) != 3 || after.Employment[2].ID == "" ||
+		after.Employment[2].ID == gotRSA.Employment[0].ID || after.Employment[2].ID == gotRSA.Employment[1].ID {
+		t.Fatalf("employment ID collision after restart: %+v", after.Employment)
 	}
 	gotFailed, ok := b.GetRSA(failed.ID)
 	if !ok || gotFailed.PINStatus != member.PINFailed {

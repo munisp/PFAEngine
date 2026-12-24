@@ -48,10 +48,23 @@ type Event struct {
 	Hash       string          `json:"hash"`
 }
 
+// Record is the input to Append. The json tags are additive (Go field
+// names and Append semantics are unchanged) so POST /v1/audit/events
+// bodies written in snake_case (entity_type, entity_id, before, after,
+// consent_ref, kyc_ref) bind — previously only actor/action/tenant_id
+// matched encoding/json's case-insensitive default. Note the audit
+// service overwrites TenantID from the tenant header, so tenant_id in the
+// body is accepted but never trusted.
 type Record struct {
-	TenantID, Actor, Action, EntityType, EntityID string
-	Before, After                                 any
-	ConsentRef, KYCRef                            string
+	TenantID   string `json:"tenant_id"`
+	Actor      string `json:"actor"`
+	Action     string `json:"action"`
+	EntityType string `json:"entity_type"`
+	EntityID   string `json:"entity_id"`
+	Before     any    `json:"before,omitempty"`
+	After      any    `json:"after,omitempty"`
+	ConsentRef string `json:"consent_ref,omitempty"`
+	KYCRef     string `json:"kyc_ref,omitempty"`
 }
 
 // Store is the append-only chain projection. The zero value is not ready;

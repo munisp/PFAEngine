@@ -198,3 +198,63 @@ Example compose snippet:
   `Summary()` never contain credential values.
 - `KYCProviders()` order is always Smile ID first, Dojah second — Dojah
   acts as the automatic failover inside `kyc.Service`.
+
+## 6. notification-svc template registry (Wave 7)
+
+`cmd/notification.registerTemplates` registers every template the Wave-6
+Temporal activities (`internal/workflow/activities.go`) call. Bodies
+reference **exactly** the vars the activities send — `notify.Render` only
+substitutes keys present in the vars map and leaves unknown
+`{{placeholder}}` literal, so no body may reference a var no caller sends.
+
+| Template ID | Channel | Meta name | Vars (as sent by callers) | Callers |
+|---|---|---|---|---|
+| `contrib-received` | SMS | — | `name`, `amount`, `period` | contribution flow |
+| `liveness-reminder` | WHATSAPP | `liveness_reminder` | `rsa_id` | `SendLivenessReminder` |
+| `member-notification` | SMS | `member_notification` | `ref` | `NotifyMember` |
+| `nok-notification` | SMS | `nok_notification` | `nok_id`, `claim_id` | `NotifyNOK` |
+| `sla-alarm` | EMAIL | `sla_alarm` | `subject` + ONE of `transfer_id` / `claim_id` / `ref` | `RaiseSLAAlarm`, `EscalateClaim`, `CompensateClaimApproval`, `EscalateDeathClaim`, `RaiseFCYSLAAlarm` |
+
+### Meta (WhatsApp) registration notes for ops
+
+Outbound WhatsApp templates must be pre-approved in the Meta app dashboard
+before first send — an unregistered name fails at the Cloud API, not
+locally. Register:
+
+- **`liveness_reminder`** — category UTILITY, language `en`, body with
+  **exactly one positional variable** (`{{1}}`). `notify.Service.dispatch`
+  maps vars to positional params in sorted key order; `SendLivenessReminder`
+  sends only `rsa_id`, so `{{1}}` = RSA id. Suggested body: *"Dear retiree,
+  your annual I-Am-Alive (liveness) verification for RSA {{1}} is due.
+  Please complete it in the PFAEngine app within 3 months of the due date
+  to avoid suspension of your pension payments."*
+
+`member_notification` / `nok_notification` / `sla_alarm` ship on SMS/EMAIL
+today; if any is switched to the WHATSAPP channel, the Meta name in the
+registry comment must be registered first, with a positional-variable count
+matching the sorted var keys of its caller (1, 2 — `claim_id` then
+`nok_id` — and 2 respectively).
+
+### Documented awkwardness (templates fit the params as sent)
+
+- `liveness-reminder`: the activity sends only `rsa_id` (no member name, no
+  computed deadline), so the body states the statutory 3-month grace period
+  generically instead of interpolating a date.
+- `member-notification`: the activity sends only `ref` (no title/body), so
+  the template is a generic "there is an update" notice keyed on the
+  reference.
+- `sla-alarm`: callers use three different entity-id keys
+  (`transfer_id` / `claim_id` / `ref`). The `/v1/notifications/send`
+  handler normalizes them onto a single `ref` var
+  (`normalizeAlarmVars`) before rendering so the body stays clean; an
+  explicit `ref` always wins.
+
+### Audit API note (Wave 7)
+
+`internal/audit.Record` grew snake_case json tags (`entity_type`,
+`entity_id`, `before`, `after`, `consent_ref`, `kyc_ref`), so
+`POST /v1/audit/events` bodies written in snake_case now bind every field.
+Previously only `actor` / `action` / `tenant_id` bound via encoding/json's
+case-insensitive default match. Go field names and `Append` semantics are
+unchanged; regression coverage lives in
+`internal/audit/record_json_test.go`.

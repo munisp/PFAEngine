@@ -3,12 +3,15 @@ package store
 // Wave 6 (NFR-10 durability): Postgres repository for the member registry
 // (FR-107 / FR-201 / SCM-03). The registry in internal/member keeps its
 // fast in-memory maps and writes through to this repo on every mutation;
-// on boot it rehydrates via LoadPersons / LoadRSAs / LoadNominees
-// (member.Registry.Restore). Rows live in the canonical tables from
-// db/migrations/0001_init.sql: person, rsa_account, nominee.
+// on boot it rehydrates via LoadPersons / LoadRSAs / LoadNominees /
+// LoadEmployments (member.Registry.Restore). Rows live in the canonical
+// tables from db/migrations/0001_init.sql (person, rsa_account, nominee)
+// plus rsa_employment (0020) for the employment history.
 //
 // Migration 0019 added rsa_account.pin_fail_reason, so the PenCom
-// rejection reason is durable alongside the FAILED status.
+// rejection reason is durable alongside the FAILED status. Migration 0020
+// added rsa_employment, so employer changes (to_date end-dating) are
+// durable too — the table is intentionally not WORM (see 0020 header).
 
 import (
 	"context"
@@ -95,6 +98,27 @@ func (r *MemberRepo) SaveNominee(ctx context.Context, tenantID, rsaID string, n 
 				share_percent = EXCLUDED.share_percent,
 				evidence_ref  = EXCLUDED.evidence_ref`,
 			n.ID, tenantID, rsaID, n.Name, n.Relationship, n.SharePercent, n.EvidenceRef)
+		return err
+	})
+}
+
+// SaveEmployment upserts one employment-history row (member.Repo). The
+// record carries its registry-assigned ID (member.AddEmployment), so
+// re-saves — e.g. setting to_date when the member changes employer — are
+// idempotent upserts. An empty To maps to NULL (current employment).
+func (r *MemberRepo) SaveEmployment(ctx context.Context, tenantID, rsaID string, e member.Employment) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	return r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO rsa_employment (id, tenant_id, rsa_id, employer_id, from_date, to_date)
+			VALUES ($1,$2,$3,$4,$5,$6)
+			ON CONFLICT (id) DO UPDATE SET
+				employer_id = EXCLUDED.employer_id,
+				from_date   = EXCLUDED.from_date,
+				to_date     = EXCLUDED.to_date`,
+			e.ID, tenantID, rsaID, e.EmployerID, e.From, nullableDate(e.To))
 		return err
 	})
 }
@@ -187,6 +211,42 @@ func (r *MemberRepo) LoadNominees(ctx context.Context, tenantID string) ([]membe
 				&rec.Nominee.Relationship, &rec.Nominee.SharePercent,
 				&rec.Nominee.EvidenceRef); err != nil {
 				return err
+			}
+			out = append(out, rec)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// LoadEmployments lists a tenant's employment rows with their RSA IDs for
+// boot rehydration (member.Repo), ordered chronologically (from_date, id)
+// so the rehydrated history preserves the recorded order. A NULL to_date
+// maps back to an empty To (current employment).
+func (r *MemberRepo) LoadEmployments(ctx context.Context, tenantID string) ([]member.EmploymentRecord, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	var out []member.EmploymentRecord
+	err := r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, rsa_id, employer_id, from_date, to_date
+			FROM rsa_employment WHERE tenant_id = $1 ORDER BY from_date, id`, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var rec member.EmploymentRecord
+			var from time.Time
+			var to sql.NullTime
+			if err := rows.Scan(&rec.Employment.ID, &rec.RSAID,
+				&rec.Employment.EmployerID, &from, &to); err != nil {
+				return err
+			}
+			rec.Employment.From = from.Format("2006-01-02")
+			if to.Valid {
+				rec.Employment.To = to.Time.Format("2006-01-02")
 			}
 			out = append(out, rec)
 		}

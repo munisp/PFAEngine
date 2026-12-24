@@ -233,10 +233,12 @@ on boot and both covered by the Postgres backup above:
    (e.g. after a swallowed write-through failure, reported via
    `persist.OnError`) are dropped, durable rows overwrite same-ID memory
    entries, and no events are republished during rehydration.
-   *Known gap:* `rsa_account` has no `pin_fail_reason` column yet, so
-   the PenCom rejection reason is in-memory only until the migration
-   lands (the FAILED status itself is durable); employment history is
-   likewise not yet persisted.
+   Wave 7 closed the last two member-registry gaps: migration 0019 added
+   `rsa_account.pin_fail_reason` (the PenCom rejection reason is durable
+   alongside the FAILED status) and migration 0020 added `rsa_employment`
+   — employment history (open-ended current row plus end-dated prior
+   employments) rehydrates with the RSA on boot, and the ID sequence
+   advances past restored `emp-` suffixes.
 
 ## Runbook index
 

@@ -122,7 +122,7 @@ the structured-log stub mode used by the workflow testsuite).
 | `SuspendRetiree` / `ReinstateRetiree` | same campaign route (member-svc exposes no finer-grained retiree endpoints; the engine re-derives per-retiree state idempotently) | as above |
 | `SendLivenessReminder` | `POST $NOTIFICATION_SERVICE_URL/v1/notifications/send` (`liveness-reminder` template) | 4xx → non-retryable; 5xx/network → retryable |
 | `NotifyMember` / `NotifyNOK` / `RaiseSLAAlarm` / `RaiseFCYSLAAlarm` / `EscalateClaim` / `EscalateDeathClaim` / `CompensateClaimApproval` | `POST $NOTIFICATION_SERVICE_URL/v1/notifications/send` | best-effort (workflows ignore failures); 4xx → non-retryable |
-| `InitiateFCYReturn` | **structured log by design** — no FCY rail HTTP surface exists (`internal/fcy` is domain-only); the workflow's durable 48 h timer + `RaiseFCYSLAAlarm` provide the regulatory tracking until a rail adapter lands | n/a |
+| `InitiateFCYReturn` (money) | `POST $MEMBER_SERVICE_URL/api/v1/fcy/returns` (Wave 7 FCY surface, docs/FCY.md) | fail-closed; 4xx → non-retryable with read-back (`GET /api/v1/fcy/returns/{ref}` state `INITIATED`/`RETURNED` ⇒ success) |
 
 Notification templates (`member-notification`, `nok-notification`,
 `sla-alarm`) must be registered in `cmd/notification` deployments; until
