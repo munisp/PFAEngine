@@ -31,10 +31,11 @@ var identityHeaders = []string{
 // reach from outside). They still get their identity headers stripped — a
 // public route must never receive client-supplied identity.
 var gatewayPublicPaths = map[string]bool{
-	"POST /v1/webhooks":          true, // inbound vendor webhook registration/delivery path
-	"POST /api/v1/ussd/callback": true, // Africa's Talking USSD session callback (INT-08)
-	"GET /webhooks/whatsapp":     true, // Meta Cloud API subscription challenge
-	"POST /webhooks/whatsapp":    true, // Meta Cloud API inbound deliveries
+	"POST /v1/webhooks":                   true, // inbound vendor webhook registration/delivery path
+	"POST /api/v1/ussd/callback":          true, // Africa's Talking USSD session callback (INT-08)
+	"POST /api/v1/webhooks/instant-rails": true, // vendor instant-rail settlement webhooks (HMAC-verified service-side)
+	"GET /webhooks/whatsapp":              true, // Meta Cloud API subscription challenge
+	"POST /webhooks/whatsapp":             true, // Meta Cloud API inbound deliveries
 }
 
 func isGatewayPublic(r *http.Request) bool {

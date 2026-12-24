@@ -15,6 +15,7 @@ import Branches from './views/Branches';
 import Funds from './views/Funds';
 import Analytics from './views/Analytics';
 import BranchMap from './views/BranchMap';
+import LegacyIngest from './views/LegacyIngest';
 
 // Staff operations portal: reconciliation exceptions, claims maker-checker,
 // audit export (dual control) — the compliance cockpit (BR-09, FR-502).
@@ -24,7 +25,7 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [totp, setTotp] = useState('');
   const [token, setToken] = useState<string>();
-  const [view, setView] = useState<'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap'>('cases');
+  const [view, setView] = useState<'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap' | 'legingest'>('cases');
   const [error, setError] = useState('');
 
   const api = new Api(import.meta.env.VITE_API_BASE ?? 'http://localhost:8080', tenantId, token);
@@ -77,6 +78,7 @@ export default function App() {
           <button onClick={() => setView('fraud')}>Fraud cases</button>
           <button onClick={() => setView('agents')}>Agents</button>
           <button onClick={() => setView('compliance')}>Compliance</button>
+          <button onClick={() => setView('legingest')}>Legacy ingest</button>
         </nav>
       </header>
       {view === 'cases' && <Cases api={api} />}
@@ -94,6 +96,7 @@ export default function App() {
       {view === 'fraud' && <FraudCases api={api} />}
       {view === 'agents' && <Agents api={api} />}
       {view === 'compliance' && <Compliance api={api} />}
+      {view === 'legingest' && <LegacyIngest api={api} />}
     </main>
   );
 }

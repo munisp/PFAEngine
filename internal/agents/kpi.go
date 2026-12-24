@@ -134,6 +134,9 @@ type Activity struct {
 	Kind     ActivityKind `json:"kind"`
 	Amount   money.Kobo   `json:"amount_kobo"` // contribution amount (0 for withdrawals)
 	At       time.Time    `json:"at"`
+	// Ref is the caller-supplied idempotency key (Wave 10 durability;
+	// agent_activity.ref). Empty means no idempotency guarantee.
+	Ref string `json:"ref,omitempty"`
 }
 
 // KPIObservation is the measured KPI picture of one agent for one period.

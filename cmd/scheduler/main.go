@@ -50,6 +50,7 @@
 //	SCHED_FCY_USD_REPORT_MONTHLY default "47 2 1 * *" (monthly 1st 02:47)
 //	SCHED_SECLEND_MTM       default "41 2 * * *"     (daily 02:41 seclend MTM)
 //	SCHED_PPP_CPS_CONVERSION default "43 3 * * *"    (daily 03:43 PPP→CPS)
+//	SCHED_CSSA_BREACHES     default "17 4 * * *"     (daily 04:17 CSSA review breaches)
 //	SCHED_ANALYTICS_REFRESH default "*/30 * * * *"  (every 30m)
 //	ANALYTICS_REFRESH_CMD   optional shell command executed on the
 //	                        analytics schedule (the refresh is the Python
@@ -92,6 +93,9 @@ var httpJobs = []httpJob{
 	// auto-conversion to the CPS after 1 month of formal remittances.
 	{name: "seclend-mtm", env: "SCHED_SECLEND_MTM", spec: "41 2 * * *", path: "/api/v1/jobs/seclend-mtm"},
 	{name: "ppp-cps-conversion", env: "SCHED_PPP_CPS_CONVERSION", spec: "43 3 * * *", path: "/api/v1/jobs/ppp-cps-conversion"},
+	// Wave 10 (Track B): daily CSSA annual-review breach alarm (Sep-2025
+	// shared-services circular) — 04:17 sits clear of the other dailies.
+	{name: "cssa-breaches", env: "SCHED_CSSA_BREACHES", spec: "17 4 * * *", path: "/api/v1/jobs/cssa-breaches"},
 }
 
 // analyticsJobName is the job_run name for the analytics shell refresh.

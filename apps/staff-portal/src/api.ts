@@ -60,6 +60,18 @@ export class Api {
   auditExport(approver1: string, approver2: string) {
     return this.req<{ count: number }>('POST', '/v1/audit/export', { approver1, approver2 });
   }
+  // Wave 10 (Track C): legacy entitlement ingestion (raw body — CSV,
+  // JSONL, or a JSON envelope; all-or-nothing, idempotent per tenant by
+  // source_ref).
+  async legacyIngest(payload: string, contentType: 'application/json' | 'application/x-ndjson' | 'text/csv') {
+    const res = await fetch(this.base + '/api/v1/ops/legacy-ingest', {
+      method: 'POST',
+      headers: { 'Content-Type': contentType, 'X-Tenant-ID': this.tenantId, ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) },
+      body: payload,
+    });
+    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    return res.json() as Promise<{ tenant: string; applied: number; duplicates: number }>;
+  }
 
   // ---- Tranche 19: innovation operations (member-svc /api/v1) ----
   fraudCases(openOnly: boolean) {

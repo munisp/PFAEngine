@@ -13,10 +13,11 @@ package main
 //
 // Rails are env-configured and FAIL CLOSED: an unconfigured rail answers
 // 503 RAIL_UNCONFIGURED (never a mock success). Confirmation is
-// webhook-free for now: the response is PENDING and settlement posts on
-// the existing recon/settlement flow when the custodian statement line
-// arrives — the rail reference is the recon anchor. Signed-callback
-// confirmation is a documented follow-up (docs/RAILS.md).
+// dual-path: the response is PENDING and settlement lands either on the
+// signed instant-rail webhook (POST /api/v1/webhooks/instant-rails,
+// HMAC-verified; see routes_webhooks.go) or on the existing
+// recon/settlement fallback when the custodian statement line arrives —
+// the rail reference is the recon anchor in both (docs/RAILS.md).
 //
 // Amount cap: single instant lodgments are capped at ₦5,000,000
 // (500,000,000 kobo) — larger lodgments route through the
@@ -189,7 +190,7 @@ func writeInstant(w http.ResponseWriter, status int, t contribution.InstantTopup
 		"status":          t.Status,
 		"efcc_reportable": t.EFCCReportable,
 		"amount_kobo":     t.Amount,
-		"settlement_note": "PENDING: settlement posts on the existing recon/settlement flow when the custodian confirms the rail reference; signed callback confirmation is a follow-up.",
+		"settlement_note": "PENDING: settlement confirms via the signed instant-rail webhook (POST /api/v1/webhooks/instant-rails, HMAC-verified) or the existing recon/settlement fallback when the custodian confirms the rail reference.",
 	}
 	if resp.AuthorizationURL != "" {
 		out["authorization_url"] = resp.AuthorizationURL

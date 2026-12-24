@@ -62,6 +62,7 @@ import (
 	"github.com/munisp/pfaengine/internal/mortgage"
 	"github.com/munisp/pfaengine/internal/mpg"
 	"github.com/munisp/pfaengine/internal/news"
+	"github.com/munisp/pfaengine/internal/notify"
 	"github.com/munisp/pfaengine/internal/onboarding"
 	"github.com/munisp/pfaengine/internal/partners"
 	"github.com/munisp/pfaengine/internal/payroll"
@@ -145,6 +146,9 @@ type deps struct {
 	regfile      *regfile.Engine
 	esg          *esg.Engine
 	innovateRepo *store.InnovateRepo
+	// Wave 10 (Track A): durable APA KPI state (activity log,
+	// assessments, commission kind); nil unless DATABASE_URL is set.
+	agentRepo *store.AgentRepo
 	// ml is the FraudFusion inference client (nil when ML_SCORE_URL unset —
 	// fail-closed to the rules engine).
 	ml *mlscore.Client
@@ -197,6 +201,11 @@ type deps struct {
 	stmtJobs   map[string]bool
 	// stmtSecret signs statement verification codes.
 	stmtSecret []byte
+	// Wave 10 (Track B): templated-notification service the retiree
+	// awareness-campaign route dispatches through (FR-503/INT-07); nil
+	// only in tests that never exercise the campaign — the route fails
+	// closed with 503 NOTIFY_UNCONFIGURED.
+	notify *notify.Service
 }
 
 func mlClientFromEnv() *mlscore.Client {
@@ -239,6 +248,7 @@ func main() {
 	var pencareRepo *store.PenCareRepo
 	var invmandateRepo *store.InvMandateRepo
 	var innovateRepo *store.InnovateRepo
+	var agentRepo *store.AgentRepo
 	var caseRepo *store.CaseRepo
 	var snapRepo *store.SnapshotRepo
 	var ledgerRepo *store.LedgerRepo
@@ -269,6 +279,7 @@ func main() {
 		pencareRepo = store.NewPenCareRepo(db)
 		invmandateRepo = store.NewInvMandateRepo(db)
 		innovateRepo = store.NewInnovateRepo(db)
+		agentRepo = store.NewAgentRepo(db)
 		caseRepo = store.NewCaseRepo(db)
 		snapRepo = store.NewSnapshotRepo(db)
 		ledgerRepo = store.NewLedgerRepo(db)
@@ -339,6 +350,8 @@ func main() {
 		regfile:        regfile.NewEngine(),
 		esg:            esg.NewEngine(),
 		innovateRepo:   innovateRepo,
+		agentRepo:      agentRepo,
+		notify:         notifyServiceFromEnv(),
 		stmtSecret:     []byte(stmtSecret),
 		ml:             mlClientFromEnv(),
 		cases:          caseEngine,
@@ -376,6 +389,18 @@ func main() {
 	}
 	d.ekyc.SetLiveness(d.liveness)
 	d.ekyc.SetRequireChallenge(strings.EqualFold(httpsrv.Getenv("EKYC_REQUIRE_CHALLENGE", ""), "true"))
+
+	// Wave 10 (Track C): PenCom photo validation for the "I Am Alive"
+	// exercise rides the PenCas channel (internal/pencomrails
+	// PhotoValidator adapter on the liveness seam). Fail-closed: absent
+	// PenCas credentials leave the engine's fail-closed default in place
+	// (ValidatePhoto → ErrPhotoValidatorUnconfigured), never a silent pass.
+	if pc, perr := pencomrails.NewPenCasFromEnv(); perr == nil {
+		d.liveness.SetPhotoValidator(pencomrails.NewPhotoValidator(pc))
+		log.Printf("member-svc: pencom rails: PenCas photo validator configured")
+	} else {
+		log.Printf("member-svc: pencom rails: PenCas not configured — photo validation fails closed (set PENCAS_URL/PENCAS_KEY)")
+	}
 
 	// Gap 3/4: payroll (ERPNext/Frappe HR) + PenCom rails (PENCAP, RTS,
 	// PSSP). All env-configured; absent credentials leave nil clients and
@@ -442,6 +467,21 @@ func main() {
 			}
 			if err := d.members.Restore(context.Background(), t); err != nil {
 				log.Printf("member-svc: member registry restore %s: %v", t, err)
+			}
+		}
+	}
+	// Wave 10 (Track A, NFR-10): APA KPI engine (activity log,
+	// assessments, WORM commission kind) writes through to Postgres and
+	// rehydrates on boot. DB is authoritative: restored rows replace the
+	// tenant's in-memory KPI state (agents.Engine.Restore).
+	if agentRepo != nil {
+		d.agents.AttachRepo(agentRepo)
+		for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+			if t = strings.TrimSpace(t); t == "" {
+				continue
+			}
+			if err := d.agents.Restore(context.Background(), t); err != nil {
+				log.Printf("member-svc: agents KPI restore %s: %v", t, err)
 			}
 		}
 	}
@@ -779,6 +819,14 @@ var apiRoutes = []routeEntry{
 	{"GET", "/api/v1/regfile/filings", func(d *deps) http.HandlerFunc { return d.regfileList }},
 	{"POST", "/api/v1/regfile/generate", func(d *deps) http.HandlerFunc { return d.regfileGenerate }},
 	{"POST", "/api/v1/regfile/file", func(d *deps) http.HandlerFunc { return d.regfileFile }},
+	// Wave 10 (Track B): CSSA policy surface (Sep-2025 shared-services
+	// circular) + the Wave-8 awareness-campaign route (routes_cssa.go).
+	// The regfile persist sink + per-tenant Restore already cover the CSSA
+	// registry (snapshot kind "regfile.cssa").
+	{"POST", "/api/v1/regfile/cssa", func(d *deps) http.HandlerFunc { return d.cssaRegister }},
+	{"GET", "/api/v1/regfile/cssa", func(d *deps) http.HandlerFunc { return d.cssaList }},
+	{"POST", "/api/v1/regfile/cssa/{id}/review", func(d *deps) http.HandlerFunc { return d.cssaReview }},
+	{"POST", "/api/v1/tenants/{tenant}/retirees/awareness-campaign", func(d *deps) http.HandlerFunc { return d.retireeAwarenessCampaign }},
 	{"POST", "/api/v1/esg/reports", func(d *deps) http.HandlerFunc { return d.esgReport }},
 	{"GET", "/api/v1/esg/rollup", func(d *deps) http.HandlerFunc { return d.esgRollup }},
 	// Tranche 20: unified case management + CRM
@@ -882,6 +930,9 @@ var apiRoutes = []routeEntry{
 	// Wave 9 (G1 follow-up): PPP auto-conversion to the CPS after 1 month
 	// of formal-sector remittances (Sep-2025 PPP Guidelines).
 	{"POST", "/api/v1/jobs/ppp-cps-conversion", func(d *deps) http.HandlerFunc { return d.jobPPPCPSConversion }},
+	// Wave 10 (Track B): daily CSSA annual-review breach alarm (Sep-2025
+	// shared-services circular); breaches mirror into the WORM audit chain.
+	{"POST", "/api/v1/jobs/cssa-breaches", func(d *deps) http.HandlerFunc { return d.jobCSSABreaches }},
 	// Gap 10: pricing product surface + distribution partner network.
 	{"GET", "/api/v1/pricing/catalog", func(d *deps) http.HandlerFunc { return d.pricingCatalog }},
 	{"POST", "/api/v1/pricing/quote", func(d *deps) http.HandlerFunc { return d.pricingQuote }},
@@ -906,6 +957,19 @@ var apiRoutes = []routeEntry{
 	{"GET", "/api/v1/members/{id}/retirement-view", func(d *deps) http.HandlerFunc { return d.retirementView }},
 	{"GET", "/api/v1/transfers/{id}/tracking", func(d *deps) http.HandlerFunc { return d.transferTracking }},
 	{"POST", "/api/v1/contributions/instant", func(d *deps) http.HandlerFunc { return d.instantTopup }},
+	// Wave 10 (Track A): durable APA KPI surface — activity log
+	// (idempotent by ref), AUM-attributed assessment run (one assessment
+	// per agent/period, 409 on repeat), assessment listing. Persisted via
+	// store.AgentRepo (db/migrations/0021_apa_persistence.sql).
+	{"POST", "/api/v1/agents/{id}/activity", func(d *deps) http.HandlerFunc { return d.agentsRecordActivity }},
+	{"POST", "/api/v1/agents/{id}/assess", func(d *deps) http.HandlerFunc { return d.agentsAssess }},
+	{"GET", "/api/v1/agents/assessments", func(d *deps) http.HandlerFunc { return d.agentsListAssessments }},
+	// Wave 10 (Track C): instant-rail signed settlement webhook (public
+	// mount, HMAC-verified in the handler — see routes_webhooks.go) and
+	// the staff legacy-entitlement ingestion tool feeding the G10
+	// retirement view (routes_legacy.go).
+	{"POST", "/api/v1/webhooks/instant-rails", func(d *deps) http.HandlerFunc { return d.instantRailWebhook }},
+	{"POST", "/api/v1/ops/legacy-ingest", func(d *deps) http.HandlerFunc { return d.legacyIngest }},
 }
 
 // Routes returns the registered route table as "METHOD /path" strings for
@@ -925,7 +989,11 @@ func memberPublicPath(r *http.Request) bool {
 	switch r.Method + " " + r.URL.Path {
 	case "POST /api/v1/ussd/callback", // Africa's Talking vendor callback (INT-08)
 		"POST /api/v1/statements/verify", // public statement QR verification (FR-501)
-		"GET /api/v1/ekyc/health":        // eKYC sidecar health probe
+		"GET /api/v1/ekyc/health",        // eKYC sidecar health probe
+		// Wave 10 (Track C): instant-rail settlement callback — public
+		// mount, but every request is HMAC-signature-verified inside the
+		// handler (unsigned/mis-signed → 401).
+		"POST /api/v1/webhooks/instant-rails":
 		return true
 	}
 	// Public geospatial reads (branch finder for unauthenticated channels).

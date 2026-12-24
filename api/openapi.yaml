@@ -1346,6 +1346,74 @@ paths:
       tags: [Regulatory]
       responses: { '200': { description: OK } }
 
+  # --- Wave 10 Track B: CSSA + awareness routes ---
+  /v1/regfile/cssa:
+    post:
+      summary: "Staff: register a board-approved CSSA policy (Sep-2025 shared-services circular); schedules the annual board-review filing"
+      tags: [Innovation]
+      responses: { '201': { description: "{policy, review_filing}" }, '403': { description: Staff role required }, '422': { description: Invalid category or missing counterparty } }
+    get:
+      summary: "Staff: list CSSA policies (filters — category, overdue=true)"
+      tags: [Innovation]
+      parameters:
+        - { name: category, in: query, schema: { type: string, enum: [ICT, INFOSEC, HR, MARKETING, FINANCE, LEGAL, OTHER] } }
+        - { name: overdue, in: query, schema: { type: string, enum: ["true"] } }
+      responses: { '200': { description: Policies }, '403': { description: Staff role required } }
+  /v1/regfile/cssa/{id}/review:
+    post:
+      summary: "Staff: record the annual board review of a CSSA policy; closes the open review filing and schedules the next annual deadline"
+      tags: [Innovation]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{policy, next_review_filing}" }, '403': { description: Staff role required }, '404': { description: Policy not found } }
+  /v1/jobs/cssa-breaches:
+    post:
+      summary: "Scheduler job: daily CSSA annual-review breach alarm (Sep-2025 shared-services circular); every overdue review is mirrored into the WORM audit chain (cssa.policy_review_overdue)"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with breach count + details" }, '403': { description: Staff role required } }
+  /v1/tenants/{tenant}/retirees/awareness-campaign:
+    post:
+      summary: "Staff: generate the mandatory >=30-day pre-exercise I-Am-Alive awareness campaign (2026 circular); fails closed when exercise_start is under 30 days out"
+      tags: [Retirees]
+      parameters:
+        - { name: tenant, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Campaign plan }, '403': { description: Staff role required / tenant mismatch }, '422': { description: Campaign lead time under 30 days }, '503': { description: Notify service unconfigured } }
+
+  # --- Wave 10 Track A: agent APA routes ---
+  /v1/agents/{id}/activity:
+    post:
+      summary: Record an APA KPI activity (CONTRIBUTION / CONTINGENCY_WITHDRAWAL / ENROLMENT attribution link) — staff; idempotent on ref
+      tags: [Innovation]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Activity }, '403': { description: Staff role required }, '422': { description: Rejected (unknown agent / kind / not mobilised) } }
+  /v1/agents/{id}/assess:
+    post:
+      summary: Run the APA KPI assessment for a period (AUM-attributed management-fee base; one assessment per agent/period) — staff
+      tags: [Innovation]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Assessment (band, multiplier, bonus pct) }, '403': { description: Staff role required }, '409': { description: Already assessed (stored assessment returned) }, '422': { description: Rejected (bad period / unknown agent) } }
+  /v1/agents/assessments:
+    get:
+      summary: List APA KPI assessments (optional agent_id / period filters) — staff
+      tags: [Innovation]
+      responses: { '200': { description: Assessments }, '403': { description: Staff role required } }
+
+  # --- Wave 10 Track C: webhooks + legacy ingest ---
+  /v1/webhooks/instant-rails:
+    post:
+      summary: Instant-rail settlement callback — public mount but HMAC-verified (X-InstantRail-Signature sha256=<hex HMAC-SHA256 of raw body> keyed by INSTANT_RAIL_WEBHOOK_SECRET); event-id idempotent; CONFIRMED posts the member-RSA credit (debit custody-cash, PENDING→CONFIRMED), FAILED records the terminal failure; recon-via-reference/session-id fallback stays intact
+      tags: [Webhooks]
+      parameters:
+        - { name: X-InstantRail-Signature, in: header, required: true, schema: { type: string } }
+      responses: { '200': { description: "{reference, status, ledger_posted} or DUPLICATE on event replay" }, '400': { description: Malformed event }, '401': { description: Missing/invalid signature }, '404': { description: Unknown rail reference (retryable) }, '409': { description: Amount or terminal-state conflict }, '413': { description: Body over 1 MiB }, '503': { description: Webhook secret unconfigured (fail-closed) } }
+  /v1/ops/legacy-ingest:
+    post:
+      summary: "Staff: batch-ingest legacy AES/CPFA/ABS entitlements + pre-2004 NSITF credits (CSV, JSONL or JSON envelope) into the G10 retirement-view read model; all-or-nothing validation, idempotent per tenant by source_ref"
+      tags: [Ops]
+      responses: { '200': { description: "{tenant, applied, duplicates}" }, '400': { description: Malformed batch }, '403': { description: Staff role required }, '422': { description: Batch rejected (per-row errors; nothing applied) } }
+
 components:
   securitySchemes:
     tenantHeader:

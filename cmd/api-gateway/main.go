@@ -140,6 +140,13 @@ var backendSpecs = []backendSpec{
 	// rides the /api/v1/members subtree above).
 	{"member-svc", "/api/v1/fcy", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/agents", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Wave 10: vendor instant-rail settlement webhooks (HMAC-verified
+	// service-side; also a gatewayPublicPath) + staff ops tooling.
+	{"member-svc", "/api/v1/webhooks", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/ops", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Wave 10: member-svc retirees routes under /api/v1/tenants — ServeMux
+	// longest-match wins over the broader identity subtree below.
+	{"member-svc", "/api/v1/tenants/{tenant}/retirees", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/embedded", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/regfile", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/esg", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},

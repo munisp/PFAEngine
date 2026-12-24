@@ -80,3 +80,28 @@ integer kobo rendered as ₦ only at the edge, English + Nigerian Pidgin
 - Chatbot: `go test ./internal/chatbot ./internal/i18n` — en+pcm keyword
   classification matrix extended for the new intents; USSD mapping tests
   assert the menu cap (new intents map to `""`).
+
+## Wave 10 Track C additions
+
+- **Instant top-up settlement can now arrive on a signed webhook**
+  (`POST /api/v1/webhooks/instant-rails`, HMAC-SHA256 over the raw body
+  with `INSTANT_RAIL_WEBHOOK_SECRET`, event-id idempotent) in addition to
+  the existing recon-via-reference/session-id fallback. Member-visible
+  effect: a PENDING top-up can flip to **CONFIRMED** (member-RSA credit
+  posted) or **FAILED** between app sessions. No client change was needed:
+  the PWA `TopUp` view and Flutter `TopUpScreen` render `status` as a
+  plain string badge and neither polls, so the new terminal states are
+  tolerated as-is. The `TopUp` result copy still tells the member
+  settlement lands when the custodian confirms the rail reference —
+  that fallback is unchanged.
+- **Legacy entitlements are now real data.** The ops ingestion tool
+  (`POST /api/v1/ops/legacy-ingest`, staff; CSV / JSONL / JSON envelope,
+  all-or-nothing, idempotent per tenant by `source_ref`) populates the
+  legacy read model, so the Dashboard "All My Pension Money" card /
+  `_OneViewCard` (`GET /api/v1/members/{id}/retirement-view`) shows actual
+  AES/CPFA/ABS lines and the NSITF credit instead of an empty `legacy`
+  array once migration batches are ingested. Response shape is unchanged —
+  no client change.
+- **Staff portal** (`apps/staff-portal`) gained a **Legacy ingest** ops
+  page for submitting those batches (JSONL/CSV/JSON format picker, shows
+  applied/duplicate counts and per-row rejection errors).

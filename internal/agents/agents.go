@@ -82,6 +82,10 @@ type Engine struct {
 	activities  []Activity
 	assessments map[string]*KPIAssessment // tenantID|agentID|period
 	seq         int
+	// repo is the durable write-through store for the KPI activity log,
+	// assessments and commission entries (Wave 10, persist.go). Nil means
+	// in-memory only.
+	repo Repo
 }
 
 func NewEngine() *Engine {

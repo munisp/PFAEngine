@@ -12,6 +12,10 @@
 #                           fail-closed on WHATSAPP_APP_SECRET — cmd/notification)
 #   /api/v1/ussd/callback  -> member-svc:8096   (Africa's Talking USSD
 #                           session callback — cmd/member-svc/ussd.go)
+#   /api/v1/webhooks/instant-rails
+#                         -> member-svc:8096   (vendor instant-rail settlement
+#                           webhooks; HMAC-verified app-side, fail-closed on
+#                           INSTANT_RAIL_WEBHOOK_SECRET — cmd/member-svc)
 #   everything else        -> api-gateway:8080  (incl. POST /v1/webhooks,
 #                           the platform's own webhook registration API)
 #
@@ -43,6 +47,12 @@ spec:
                 name: notification
                 port: { number: 8089 }
           - path: /api/v1/ussd/callback
+            pathType: Exact
+            backend:
+              service:
+                name: member-svc
+                port: { number: 8096 }
+          - path: /api/v1/webhooks/instant-rails
             pathType: Exact
             backend:
               service:

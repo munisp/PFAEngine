@@ -17,10 +17,11 @@ package vendors
 // credentials is simply not registered (see Env.Rails / FromEnv), and the
 // HTTP layer answers 503 RAIL_UNCONFIGURED — never a mock success.
 //
-// Confirmation is webhook-free for now: the rail returns a PENDING
-// instruction and settlement lands on the existing recon flow
-// (custodian statement lines matched against the rail reference). A
-// signed-webhook confirmation path is a documented follow-up.
+// Confirmation is dual-path: the rail returns a PENDING instruction and
+// settlement lands on the existing recon flow (custodian statement lines
+// matched against the rail reference / NIP session id — the fallback),
+// or arrives earlier on the signed instant-rail webhook (see webhooks.go:
+// HMAC-SHA256 over the raw body, event-id idempotent).
 //
 // The HTTP seam (Doer) makes every adapter unit-testable without network.
 

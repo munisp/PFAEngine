@@ -26,6 +26,7 @@ import (
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/penalty"
+	"github.com/munisp/pfaengine/internal/regfile"
 	"github.com/munisp/pfaengine/internal/reporting"
 	"github.com/munisp/pfaengine/internal/statement"
 	wf "github.com/munisp/pfaengine/internal/workflow"
@@ -879,5 +880,49 @@ func (d *deps) jobPPPCPSConversion(w http.ResponseWriter, r *http.Request) {
 		"remittances_recorded": marked,
 		"converted":            convertedCount,
 		"conversions":          conversions,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Wave 10 (Track B): CSSA annual-review breach alarm (Sep-2025
+// shared-services circular). No money moves — breaches are compliance
+// alarms mirrored into the WORM audit chain (NFR-05).
+// ---------------------------------------------------------------------------
+
+// jobCSSABreaches handles POST /api/v1/jobs/cssa-breaches — the daily scan
+// for overdue annual CSSA policy reviews (regfile.CSSABreaches). Every
+// breach is mirrored into the audit chain with the domain-contract action
+// cssa.policy_review_overdue (actor "system", entity_type "cssa_policy")
+// exactly like the seclend job mirrors its refund instructions — the
+// engine itself stays audit-free. Re-running the same tick re-derives the
+// same breach set from the policy state (deterministic; no ledger side
+// effects), and the review route (RecordCSSAReview) clears the breach by
+// advancing the deadline.
+func (d *deps) jobCSSABreaches(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	breaches := d.regfile.CSSABreaches(tenant, started)
+	entries := []map[string]any{}
+	for _, b := range breaches {
+		d.audit.Append(audit.Record{
+			TenantID: tenant, Actor: "system", Action: regfile.AuditActionCSSAReviewOverdue,
+			EntityType: "cssa_policy", EntityID: b.PolicyID, After: b,
+		})
+		entries = append(entries, map[string]any{
+			"rule":      b.Rule,
+			"policy_id": b.PolicyID,
+			"detail":    b.Detail,
+			"due":       b.Due,
+		})
+	}
+	d.writeJob(w, tenant, "cssa-breaches", started, map[string]any{
+		"as_of":         started,
+		"policies":      len(d.regfile.CSSAPolicies(tenant)),
+		"breach_count":  len(breaches),
+		"breaches":      entries,
+		"audit_mirrors": len(breaches),
 	})
 }
