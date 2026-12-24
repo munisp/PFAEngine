@@ -16,12 +16,23 @@ import (
 // ---------- Signals & queries ----------
 
 const (
-	SignalClaimDecision = "claim-decision" // maker-checker decision arrives here
-	SignalDocsVerified  = "docs-verified"
-	SignalRTSSettlement = "rts-settlement" // RTS cycle settles the transfer
-	SignalLivenessDone  = "liveness-done"  // retiree completed verification
-	QueryState          = "state"
+	SignalClaimDecision  = "claim-decision" // maker-checker decision arrives here
+	SignalDocsVerified   = "docs-verified"
+	SignalRTSSettlement  = "rts-settlement"  // RTS cycle settles the transfer
+	SignalLivenessDone   = "liveness-done"   // retiree completed verification
+	SignalPenComDecision = "pencom-decision" // PenCom s.8(2) decision recorded
+	QueryState           = "state"
 )
+
+// PenComDecision is the staff-recorded PenCom decision on a death-benefit
+// (or depleted-RSA) approval application under PRA 2014 s.8(2) — these
+// categories are excluded from the PenCom delegated-approvals circular
+// (1 Jun 2025) and gate payout.
+type PenComDecision struct {
+	Ref      string // PenCom decision reference (empty = SLA timer fired)
+	Approved bool
+	Reason   string
+}
 
 // ---------- Activities (implemented in activities.go) ----------
 
@@ -225,8 +236,11 @@ type DeathClaimInput struct {
 
 // DeathClaimWorkflow: await docs-verified signal (Will/LoA, death
 // certificate, burial warrant, NOK KYC) with a 7-day SLA escalation, then
-// a maker-checker decision signal, then the payout activity, then NOK
-// notification.
+// a maker-checker decision signal, then the PenCom approval stage (Wave 8
+// / G4, PRA 2014 s.8(2): death-benefit applications are NOT delegated) —
+// submit the application to PenCom via the PenCas channel, await the
+// decision signal with a 30-day SLA escalation, and only then pay out and
+// notify the NOK.
 func DeathClaimWorkflow(ctx workflow.Context, di DeathClaimInput) (string, error) {
 	state := "SUBMITTED"
 	_ = workflow.SetQueryHandler(ctx, QueryState, func() (string, error) { return state, nil })
@@ -261,6 +275,34 @@ func DeathClaimWorkflow(ctx workflow.Context, di DeathClaimInput) (string, error
 		return state, nil
 	}
 	state = "APPROVED"
+
+	// PenCom approval stage (Wave 8 / G4): lodge the s.8(2) application
+	// via the PenCas channel, then await PenCom's decision. Fail-closed:
+	// a submission failure surfaces and the payout never executes.
+	state = "PENCOM_SUBMITTING"
+	if err := workflow.ExecuteActivity(ao, "SubmitDeathClaimToPenCas", di.TenantID, di.ClaimID).Get(ctx, nil); err != nil {
+		return "PENCOM_SUBMISSION_FAILED", err
+	}
+	state = "PENCOM_SUBMITTED"
+
+	// Await PenCom's decision with a 30-day SLA, else escalate.
+	var pcDecision PenComDecision
+	sel3 := workflow.NewSelector(ctx)
+	sel3.AddReceive(workflow.GetSignalChannel(ctx, SignalPenComDecision), func(c workflow.ReceiveChannel, more bool) {
+		c.Receive(ctx, &pcDecision)
+	})
+	sel3.AddFuture(workflow.NewTimer(ctx, 30*24*time.Hour), func(f workflow.Future) {})
+	sel3.Select(ctx)
+	if pcDecision.Ref == "" {
+		_ = workflow.ExecuteActivity(ao, "EscalateDeathClaim", di.TenantID, di.ClaimID).Get(ctx, nil)
+		return "ESCALATED_PENCOM_PENDING", nil
+	}
+	if !pcDecision.Approved {
+		state = "PENCOM_REJECTED"
+		_ = workflow.ExecuteActivity(ao, "NotifyNOK", di.TenantID, di.NOKID, di.ClaimID).Get(ctx, nil)
+		return state, nil
+	}
+	state = "PENCOM_APPROVED"
 
 	// Payout to beneficiaries, then notify the next-of-kin.
 	if err := workflow.ExecuteActivity(ao, "PayDeathBenefit", di.TenantID, di.ClaimID, di.AmountKobo).Get(ctx, nil); err != nil {

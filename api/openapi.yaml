@@ -286,16 +286,38 @@ paths:
       responses: { '200': { description: DOCS_VERIFIED }, '404': { description: Unknown claim }, '409': { description: Already verified } }
   /v1/death-claims/{id}/approve:
     post:
-      summary: Maker-checker approval (approver != submitter); pays out via the standard benefit clearing path, debiting the deceased member's RSA
+      summary: Maker-checker approval (approver != submitter); pays out via the standard benefit clearing path, debiting the deceased member's RSA; Wave 8 — new claims additionally require the PenCom s.8(2) stage before payout
       tags: [Benefits & Transfers]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
-        '200': { description: APPROVED + payout instructed (ledger_entry_id) }
+        '200': { description: APPROVED + payout instructed, or payout PENCOM_APPROVAL_REQUIRED for new claims }
         '403': { description: Maker-checker violation }
         '404': { description: Unknown claim }
-        '409': { description: Already paid out }
+        '409': { description: Payout attempted before PenCom approval or already paid out }
         '422': { description: Docs not verified or insufficient RSA balance }
+  /v1/death-claims/{id}/pencom-submit:
+    post:
+      summary: Lodge the death-benefit application with PenCom via the PenCas channel (PRA 2014 s.8(2)); staff-gated
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: PENCOM_SUBMITTED with PenCas receipt }
+        '409': { description: Wrong claim state }
+        '502': { description: Rail submission failed }
+        '503': { description: PenCas channel unconfigured (RAIL_UNCONFIGURED) }
+  /v1/death-claims/{id}/pencom-decision:
+    post:
+      summary: Record the PenCom approval/rejection (reference + date; recorder must differ from the internal approver); approved claims pay out via the standard clearing path
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: PENCOM_APPROVED + payout instructed, or PENCOM_REJECTED (terminal) }
+        '400': { description: PenCom reference required }
+        '403': { description: Dual-control violation }
+        '409': { description: Wrong claim state }
   /v1/transfers:
     post:
       summary: Initiate RSA transfer (one per 365 days; PenCom RTS sync)
@@ -634,18 +656,40 @@ paths:
       responses: { '201': { description: Account opened }, '200': { description: Already open } }
   /v1/members/{id}/fcy/contributions:
     post:
-      summary: FCY (USD cents) contribution into Fund VII — 60/40 split; nfiu_reportable flag over $10,000; idempotent on tx_id — staff
+      summary: FCY (USD cents) contribution into Fund VII — 60/40 contingent/retirement split (PenCom Sep-2025); NRNOA/Domiciliary source-account binding enforced; nfiu_reportable flag over $10,000; idempotent on tx_id — staff
       tags: [FCY]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
-      responses: { '201': { description: Posted }, '200': { description: Duplicate tx_id (no-op) } }
+      responses: { '201': { description: Posted }, '200': { description: Duplicate tx_id (no-op) }, '422': { description: No FCY account or source mismatch } }
   /v1/members/{id}/fcy/withdrawals:
     post:
-      summary: Contingent-balance FCY withdrawal (6-month seasoning, 2/rolling year) — staff; idempotent on tx_id
+      summary: Contingent-balance FCY withdrawal (6-month minimum holding, 2/rolling year shared cap; early-withdrawal tax within 5 years of first contribution with 21-day PFC remittance record) — staff; idempotent on tx_id
       tags: [FCY]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
-      responses: { '201': { description: Posted }, '200': { description: Duplicate tx_id (no-op) } }
+      responses: { '201': { description: Posted }, '200': { description: Duplicate tx_id (no-op) }, '422': { description: Rule violation } }
+  /v1/members/{id}/fcy/retirement-notice:
+    post:
+      summary: Record the member's 1-month pre-retirement notice for retirement sub-balance withdrawals (PenCom Sep-2025) — staff
+      tags: [FCY]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Notice recorded (notice_at, matures_at) }, '422': { description: No FCY account } }
+  /v1/members/{id}/fcy/retirement-withdrawals:
+    post:
+      summary: Retirement sub-balance FCY withdrawal — requires matured 1-month pre-retirement notice (consumed), 6-month holding, shared 2/year cap; early-withdrawal tax rule applies — staff; idempotent on tx_id
+      tags: [FCY]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Posted }, '200': { description: Duplicate tx_id (no-op) }, '422': { description: No notice / notice immature / rule violation } }
+  /v1/members/{id}/fcy/tax-remittances/{taxId}/remitted:
+    post:
+      summary: Mark one early-withdrawal tax remittance (21-day PFC obligation) as remitted — staff; idempotent
+      tags: [FCY]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: taxId, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Remittance marked }, '404': { description: Remittance not found }, '422': { description: No FCY account } }
   /v1/members/{id}/fcy/balance:
     get:
       summary: Fund VII balances (retirement/contingent USD cents + ledger projection) — staff or member self-service
@@ -1027,6 +1071,14 @@ paths:
       parameters:
         - { name: period, in: query, schema: { type: string, example: "2026-11" } }
       responses: { '200': { description: "{job, started_at, summary} with employers/charges_posted/totals in kobo" }, '400': { description: Bad period }, '403': { description: Staff role required } }
+  /v1/jobs/fcy-usd-report:
+    post:
+      summary: "Scheduler job: PenCom FCY Guidelines (Sep 2025) daily/monthly USD rendition — account counts, closing balances, window inflows/outflows, NFIU-reportable lodgments (>$10,000), BR-22 return activity, early-withdrawal tax remittances due; JSON + deterministic CSV"
+      tags: [Jobs]
+      parameters:
+        - { name: kind, in: query, schema: { type: string, enum: [daily, monthly], example: "daily" } }
+        - { name: period, in: query, schema: { type: string, example: "2026-11-02 (daily) or 2026-11 (monthly)" } }
+      responses: { '200': { description: "{job, started_at, summary} with the FCY-USD report + CSV" }, '400': { description: Bad kind/period }, '403': { description: Staff role required } }
   /v1/geo/branches/nearest:
     get:
       summary: "Geo: nearest branches by lat/lng (PostGIS KNN, haversine fallback)"

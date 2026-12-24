@@ -1,12 +1,13 @@
 # Gap 4 — PenCom Regulatory Rails Integration (`internal/pencomrails`)
 
-Connector layer for the three industry rails a licensed PFA must speak:
+Connector layer for the industry rails a licensed PFA must speak:
 
 | Rail | Purpose | Type |
 |------|---------|------|
 | **PENCAP** | PenCom data-recapture / enrolment (2024-2025 recapture exercise: biodata + NIN) | `PENCAPClient` |
 | **RTS** | RSA Transfer System — members moving RSAs between PFAs | `RTSHub` |
 | **PSSP** | Pension Service Support Provider — remittance schedule submission + status polling | `PSSPClient` |
+| **PenCas** (Wave 8, Gap 2) | Unified PenCom industry-services platform (live 7 Dec 2026): RSA registration, data recapture, RSA transfers, identity/record fixes — and the channel for non-delegated s.8(2) approval applications (death benefits, depleted-RSA en-bloc claims) | `PenCasClient` |
 
 > **Honesty flag — read before production use.** The PenCom, RTS and PSSP
 > interface specifications are **industry-private bilateral documents**. Every
@@ -48,7 +49,11 @@ integrity on recapture files.
   `Confirm`).
 - `pssp.go` — `PSSPClient` / `NewPSSPFromEnv` (`SubmitSchedule`,
   `ScheduleStatus` → `ScheduleState{Status, Reason}`).
-- `pencomrails_test.go` — 16 tests, all green.
+- `pencas.go` — `PenCasClient` / `NewPenCasFromEnv` (`RegisterRSA`,
+  `RecaptureData`, `TransferRequest`, `IdentityFix`,
+  `SubmitDeathBenefitApproval`), `PenCasReceipt`, `IdentityFixRequest`,
+  `DeathBenefitApplication`, the envelope builder (ASSUMED-SPEC).
+- `pencomrails_test.go` — 22 tests, all green.
 
 ## Environment variables
 
@@ -63,10 +68,77 @@ integrity on recapture files.
 | `PSSP_BASE_URL`   | `NewPSSPFromEnv`   | PSSP base URL |
 | `PSSP_PFA_CODE`   | `NewPSSPFromEnv`   | This PFA's code at the PSSP |
 | `PSSP_API_KEY`    | `NewPSSPFromEnv`   | Bearer credential |
+| `PENCAS_URL`      | `NewPenCasFromEnv` | PenCas platform base URL |
+| `PENCAS_KEY`      | `NewPenCasFromEnv` | Bearer credential |
+| `PENCAS_PFA_CODE` | `NewPenCasFromEnv` | (optional) This PFA's code on PenCas — sent as `X-PFA-Code` when set |
 
-All three `New*FromEnv` constructors **fail closed** (return an error) if any
-of their three variables is unset. Methods on a zero/nil client also fail
+All `New*FromEnv` constructors **fail closed** (return an error) if any of
+their mandatory variables is unset. Methods on a zero/nil client also fail
 closed. Default HTTP timeout is 30 s; inject `HTTP *http.Client` to override.
+
+## PenCas — unified PenCom platform (Wave 8, Gap 2)
+
+PenCom migrated RSA registration, data recapture, RSA transfers and
+identity/record fixes onto the unified **PenCas platform** (data migration
+21 Nov–6 Dec 2026, live 7 Dec 2026). PenCas is also the channel through
+which PFAs lodge the **non-delegated approval applications** under PRA 2014
+s.8(2): death-benefit applications and depleted-RSA (en-bloc) benefit
+claims are excluded from the delegated-approvals circular (1 Jun 2025) and
+still require an explicit PenCom decision.
+
+> **ASSUMED-SPEC — PenCom has not published PenCas API/file layouts**
+> (bilateral documentation pending). The `PenCasClient` deliberately mirrors
+> the PENCAP pattern: env-configured, fail-closed, Bearer + optional
+> `X-PFA-Code` auth, and the SHA-256 + record-count envelope discipline.
+> Everything below is an **assumption to validate against the official
+> PenCas bilateral specs before production use**.
+
+Assumed wire layout — every operation POSTs one JSON **envelope** to its
+endpoint and receives a **receipt**:
+
+```
+POST {PENCAS_URL}/v1/pencas/<operation>          (assumed paths below)
+Authorization: Bearer <PENCAS_KEY>
+X-PFA-Code: <PENCAS_PFA_CODE>                     (only when configured)
+
+Request:  {"header":"HDR|PENCAS-<OP>|1.0|<count>",
+           "records":["REC|<pipe-delimited fields>", ...],
+           "record_count":<count>,
+           "sha256":"<hex sha256 of records joined with \\n>",
+           "ref":"<client idempotency reference>"}
+
+Response: {"receipt_id":"PC-2026-000123","operation":"<OP>","ref":"...",
+           "status":"ACCEPTED","record_count":<count>,
+           "envelope_sha256":"<echo>","received_at":"RFC3339"}
+```
+
+| Method | Assumed endpoint | Record layout (`REC\|...`) |
+|--------|------------------|----------------------------|
+| `RegisterRSA(ref, RecaptureRecord)` | `/v1/pencas/rsa-registrations` | `PIN\|NIN\|SURNAME\|FIRST\|MIDDLE\|DOB\|GENDER\|PHONE\|EMAIL\|EMPLOYER` |
+| `RecaptureData(ref, []RecaptureRecord)` | `/v1/pencas/recaptures` | same as RegisterRSA (batch) |
+| `TransferRequest(ref, pin, toPFA)` | `/v1/pencas/transfers` | `PIN\|FROM_PFA\|TO_PFA` |
+| `IdentityFix(ref, IdentityFixRequest)` | `/v1/pencas/identity-fixes` | `PIN\|FIELD\|OLD\|NEW\|EVIDENCE_REF` |
+| `SubmitDeathBenefitApproval(DeathBenefitApplication)` | `/v1/pencas/death-benefit-approvals` | `CLAIM_ID\|RSA\|DECEASED\|DOCTYPE\|NOK\|AMOUNT_KOBO\|DEPLETED` |
+
+Fail-closed receipt validation (none of this is assumed away): non-2xx →
+hard error; missing `receipt_id` → hard error; `status` present and not
+`ACCEPTED` → hard error; an echoed `envelope_sha256` that does not match
+the submitted envelope → hard error (tamper/mix-up detection).
+
+### Death-claim wiring (Gap 4)
+
+`benefit-svc` builds the client at boot (`NewPenCasFromEnv`) and the death
+routes use it:
+
+- `POST /v1/death-claims/{id}/pencom-submit` — flags the depleted-RSA
+  (en-bloc) case against the live ledger balance, then lodges the s.8(2)
+  application via `SubmitDeathBenefitApproval` and binds the rail receipt
+  to the claim (`PENCOM_SUBMITTED`). **When PenCas is unconfigured the
+  route answers `503 RAIL_UNCONFIGURED`** — the claim stays safely blocked
+  pre-payout; there is no mock/offline submission path.
+- `POST /v1/death-claims/{id}/pencom-decision` — staff record PenCom's
+  decision (reference + decision date; dual control: recorder ≠ internal
+  approver). Approval executes the payout; rejection is terminal.
 
 ## Suggested routes (for the API layer — not wired here)
 
@@ -107,12 +179,15 @@ kobo inside the payroll types (`money.Kobo`), never floats.
 ```
 go build ./internal/pencomrails/   # ok
 go vet  ./internal/pencomrails/    # ok
-go test ./internal/pencomrails/    # ok — 16/16 pass
+go test ./internal/pencomrails/    # ok — 22/22 pass
 ```
 
 Tests cover: field validation (12 negative cases), recapture round-trip,
 checksum tamper + count tamper detection, response parsing, full state-machine
 edge matrix, 364/365/400-day eligibility boundaries, CSV round-trip + bad
-header/status, httptest happy paths for all three clients (asserting Bearer +
+header/status, httptest happy paths for all four clients (asserting Bearer +
 X-PFA-Code headers), 500→error for every method, malformed-JSON→error,
-unknown-status→error, and fail-closed env constructors.
+unknown-status→error, fail-closed env constructors, and the PenCas set:
+envelope hash verification, receipt echo-mismatch rejection, missing
+receipt_id rejection, non-ACCEPTED status rejection, per-op record layouts,
+and nil-client fail-closed behaviour.

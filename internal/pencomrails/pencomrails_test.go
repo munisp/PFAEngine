@@ -485,3 +485,244 @@ func TestUnconfiguredClientsFailClosed(t *testing.T) {
 		t.Fatal("unconfigured PSSP client accepted submission")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// PenCas (Gap 2) — unified PenCom platform client
+// ---------------------------------------------------------------------------
+
+// penCasTestRail echoes a well-formed receipt for any envelope POST,
+// asserting the Bearer credential. It captures the last envelope received.
+type penCasTestRail struct {
+	srv     *httptest.Server
+	lastEnv penCasEnvelope
+	lastOp  string
+}
+
+func newPenCasTestRail(t *testing.T, apiKey string) *penCasTestRail {
+	t.Helper()
+	rail := &penCasTestRail{}
+	rail.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+apiKey {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		var env penCasEnvelope
+		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+			http.Error(w, `{"error":"bad envelope"}`, http.StatusBadRequest)
+			return
+		}
+		rail.lastEnv = env
+		rail.lastOp = strings.TrimPrefix(strings.Split(env.Header, "|")[1], "PENCAS-")
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(PenCasReceipt{
+			ReceiptID: "PC-2026-000123", Operation: PenCasOp(rail.lastOp), Ref: env.Ref,
+			Status: PenCasStatusAccepted, RecordCount: env.RecordCount,
+			EnvelopeSHA256: env.SHA256, ReceivedAt: time.Now().UTC(),
+		})
+	}))
+	t.Cleanup(rail.srv.Close)
+	return rail
+}
+
+func TestPenCasRegisterRSA(t *testing.T) {
+	rail := newPenCasTestRail(t, "k1")
+	c := &PenCasClient{BaseURL: rail.srv.URL, APIKey: "k1", PFACode: "PFA001"}
+	rec, err := c.RegisterRSA(context.Background(), "reg-1", validRecord())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.ReceiptID != "PC-2026-000123" || rec.Status != PenCasStatusAccepted {
+		t.Fatalf("receipt %+v", rec)
+	}
+	if rec.Operation != PenCasOpRegisterRSA || rail.lastOp != string(PenCasOpRegisterRSA) {
+		t.Fatalf("op mismatch: receipt=%s rail=%s", rec.Operation, rail.lastOp)
+	}
+	if rail.lastEnv.RecordCount != 1 || rail.lastEnv.SHA256 == "" {
+		t.Fatalf("envelope discipline missing: %+v", rail.lastEnv)
+	}
+	if !strings.HasPrefix(rail.lastEnv.Header, "HDR|PENCAS-REGISTER_RSA|1.0|") {
+		t.Fatalf("bad envelope header %q", rail.lastEnv.Header)
+	}
+	if rail.lastEnv.Ref != "reg-1" {
+		t.Fatalf("idempotency ref not carried: %+v", rail.lastEnv)
+	}
+	// The envelope hash must verify against the record lines.
+	if got := buildPenCasEnvelope(PenCasOpRegisterRSA, "reg-1",
+		[]string{strings.TrimPrefix(rail.lastEnv.Records[0], "REC|")}).SHA256; got != rail.lastEnv.SHA256 {
+		t.Fatalf("envelope hash does not verify: %s != %s", got, rail.lastEnv.SHA256)
+	}
+	// Validation is fail-closed before any HTTP call.
+	if _, err := c.RegisterRSA(context.Background(), "reg-2", RecaptureRecord{}); err == nil {
+		t.Fatal("invalid registration record must be rejected client-side")
+	}
+}
+
+func TestPenCasRecaptureData(t *testing.T) {
+	rail := newPenCasTestRail(t, "k1")
+	c := &PenCasClient{BaseURL: rail.srv.URL, APIKey: "k1"}
+	rec, err := c.RecaptureData(context.Background(), "recap-1", []RecaptureRecord{validRecord(), validRecord()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.RecordCount != 2 || rail.lastEnv.RecordCount != 2 {
+		t.Fatalf("record count not carried: %+v / %+v", rec, rail.lastEnv)
+	}
+	if rail.lastOp != string(PenCasOpRecaptureData) {
+		t.Fatalf("op %s", rail.lastOp)
+	}
+	if _, err := c.RecaptureData(context.Background(), "recap-2", nil); err == nil {
+		t.Fatal("empty batch must be rejected")
+	}
+	if _, err := c.RecaptureData(context.Background(), "recap-3", []RecaptureRecord{validRecord(), {PIN: "bad"}}); err == nil {
+		t.Fatal("one bad record must fail the whole batch")
+	}
+}
+
+func TestPenCasTransferRequest(t *testing.T) {
+	rail := newPenCasTestRail(t, "k1")
+	c := &PenCasClient{BaseURL: rail.srv.URL, APIKey: "k1", PFACode: "PFA001"}
+	rec, err := c.TransferRequest(context.Background(), "tr-1", "PEN123456789012", "PFA099")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Operation != PenCasOpTransferRequest {
+		t.Fatalf("op %s", rec.Operation)
+	}
+	if !strings.Contains(rail.lastEnv.Records[0], "PFA001|PFA099") {
+		t.Fatalf("transfer record must carry both PFA codes: %+v", rail.lastEnv)
+	}
+	if _, err := c.TransferRequest(context.Background(), "tr-2", "BAD-PIN", "PFA099"); err == nil {
+		t.Fatal("bad PIN must be rejected")
+	}
+	if _, err := c.TransferRequest(context.Background(), "tr-3", "PEN123456789012", ""); err == nil {
+		t.Fatal("destination PFA required")
+	}
+}
+
+func TestPenCasIdentityFix(t *testing.T) {
+	rail := newPenCasTestRail(t, "k1")
+	c := &PenCasClient{BaseURL: rail.srv.URL, APIKey: "k1"}
+	fix := IdentityFixRequest{PIN: "PEN123456789012", Field: "surname", OldValue: "Adebayo", NewValue: "Adebayo-OKafor", EvidenceRef: "MC-2026-114"}
+	rec, err := c.IdentityFix(context.Background(), "fix-1", fix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Operation != PenCasOpIdentityFix {
+		t.Fatalf("op %s", rec.Operation)
+	}
+	if !strings.Contains(rail.lastEnv.Records[0], "SURNAME") {
+		t.Fatalf("field must be normalised: %+v", rail.lastEnv)
+	}
+	for _, tc := range []IdentityFixRequest{
+		{PIN: "bad", Field: "SURNAME", NewValue: "X", EvidenceRef: "E"},
+		{PIN: "PEN123456789012", Field: "HEIGHT", NewValue: "X", EvidenceRef: "E"},
+		{PIN: "PEN123456789012", Field: "SURNAME", NewValue: "", EvidenceRef: "E"},
+		{PIN: "PEN123456789012", Field: "SURNAME", NewValue: "X", EvidenceRef: ""},
+	} {
+		if err := tc.Validate(); err == nil {
+			t.Fatalf("identity fix %+v must be rejected", tc)
+		}
+	}
+}
+
+func TestPenCasDeathBenefitApproval(t *testing.T) {
+	rail := newPenCasTestRail(t, "k1")
+	c := &PenCasClient{BaseURL: rail.srv.URL, APIKey: "k1"}
+	app := DeathBenefitApplication{
+		ClaimID: "dcl-000001", PIN: "rsa-1", DeceasedName: "Late Member",
+		DocType: "WILL_PROBATE", NOKID: "nok-1", AmountKobo: 20000000, DepletedRSA: true,
+	}
+	rec, err := c.SubmitDeathBenefitApproval(context.Background(), app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Operation != PenCasOpDeathBenefitApproval || rec.Ref != "dcl-000001" {
+		t.Fatalf("receipt %+v", rec)
+	}
+	if !strings.Contains(rail.lastEnv.Records[0], "20000000|true") {
+		t.Fatalf("amount + depleted flag must be on the application: %+v", rail.lastEnv)
+	}
+	// Fail-closed field validation.
+	for _, mutate := range []func(*DeathBenefitApplication){
+		func(a *DeathBenefitApplication) { a.ClaimID = "" },
+		func(a *DeathBenefitApplication) { a.PIN = "" },
+		func(a *DeathBenefitApplication) { a.DeceasedName = "" },
+		func(a *DeathBenefitApplication) { a.DocType = "AFFIDAVIT" },
+		func(a *DeathBenefitApplication) { a.AmountKobo = -1 },
+	} {
+		bad := app
+		mutate(&bad)
+		if _, err := c.SubmitDeathBenefitApproval(context.Background(), bad); err == nil {
+			t.Fatalf("invalid application must be rejected: %+v", bad)
+		}
+	}
+}
+
+func TestPenCasFailClosed(t *testing.T) {
+	// Unconfigured client: every op fails closed (RAIL_UNCONFIGURED at the
+	// HTTP layer above).
+	var nilClient *PenCasClient
+	if nilClient.Configured() {
+		t.Fatal("nil client must not be configured")
+	}
+	if _, err := nilClient.TransferRequest(context.Background(), "r", "PEN123456789012", "PFA099"); err == nil {
+		t.Fatal("nil client must fail closed")
+	}
+	// Env constructor: PENCAS_URL / PENCAS_KEY are mandatory.
+	t.Setenv("PENCAS_URL", "")
+	t.Setenv("PENCAS_KEY", "")
+	t.Setenv("PENCAS_PFA_CODE", "")
+	if _, err := NewPenCasFromEnv(); err == nil {
+		t.Fatal("unset env must fail closed")
+	}
+	t.Setenv("PENCAS_URL", "https://pencas.example.ng")
+	t.Setenv("PENCAS_KEY", "k1")
+	c, err := NewPenCasFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Configured() || c.BaseURL != "https://pencas.example.ng" {
+		t.Fatalf("env client %+v", c)
+	}
+
+	// Rail errors are hard failures.
+	rail := newPenCasTestRail(t, "k1")
+	bad := &PenCasClient{BaseURL: rail.srv.URL, APIKey: "WRONG"}
+	if _, err := bad.RegisterRSA(context.Background(), "reg-1", validRecord()); err == nil {
+		t.Fatal("401 from rail must fail closed")
+	}
+
+	// Missing receipt_id is a hard failure.
+	noID := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"status":"ACCEPTED"}`)
+	}))
+	defer noID.Close()
+	c2 := &PenCasClient{BaseURL: noID.URL, APIKey: "k1"}
+	if _, err := c2.RegisterRSA(context.Background(), "reg-1", validRecord()); err == nil {
+		t.Fatal("receipt without receipt_id must fail closed")
+	}
+
+	// A receipt whose echoed envelope hash does not match the submission
+	// is a tamper/mix-up hard failure.
+	tampered := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"receipt_id":"PC-9","status":"ACCEPTED","envelope_sha256":"deadbeef"}`)
+	}))
+	defer tampered.Close()
+	c3 := &PenCasClient{BaseURL: tampered.URL, APIKey: "k1"}
+	if _, err := c3.RegisterRSA(context.Background(), "reg-1", validRecord()); err == nil {
+		t.Fatal("hash-mismatched receipt must fail closed")
+	}
+
+	// A non-ACCEPTED receipt status is a hard failure.
+	rejected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"receipt_id":"PC-10","status":"REJECTED"}`)
+	}))
+	defer rejected.Close()
+	c4 := &PenCasClient{BaseURL: rejected.URL, APIKey: "k1"}
+	if _, err := c4.RegisterRSA(context.Background(), "reg-1", validRecord()); err == nil {
+		t.Fatal("REJECTED receipt status must fail closed")
+	}
+}

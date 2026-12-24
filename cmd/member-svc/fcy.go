@@ -1,9 +1,18 @@
 package main
 
-// fcy.go — Wave 7: the Fund VII (FCY, USD) HTTP surface (FR-508 / BR-22),
-// PenCom's diaspora push for Nigerians abroad. Complements the diaspora
-// engine (which books FX remittances INTO the member's naira RSA): Fund
-// VII accounts hold foreign-currency value end to end — no conversion.
+// fcy.go — the Fund VII (FCY, USD) HTTP surface (FR-508 / BR-22), PenCom's
+// diaspora push for Nigerians abroad. Complements the diaspora engine
+// (which books FX remittances INTO the member's naira RSA): Fund VII
+// accounts hold foreign-currency value end to end — no conversion.
+//
+// Wave 8 (PenCom Foreign Currency Pension Contributions Guidelines, Sep
+// 2025): the contribution split flips to 60% CONTINGENT / 40% RETIREMENT;
+// source-account binding (NRNOA for diaspora, Domiciliary for residents)
+// is enforced on contributions; the 6-month holding period applies to ANY
+// withdrawal; retirement sub-balance withdrawals require a matured
+// 1-month pre-retirement notice; withdrawals within 5 years of the first
+// contribution assess tax on income (rate policy-configurable via
+// internal/regx) with a 21-day PFC remittance-due record.
 //
 // Ledger design (multi-currency, NO silent conversion):
 //   - every Fund VII ledger account is USD-denominated and carries integer
@@ -38,6 +47,7 @@ import (
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/regx"
 )
 
 // fcyCustodyID is the per-tenant USD custody-cash asset account.
@@ -67,28 +77,54 @@ func newFCYTxID() string {
 
 // fcyAccountView is the API form of a Fund VII account.
 type fcyAccountView struct {
-	MemberID            string    `json:"member_id"`
-	Currency            string    `json:"currency"` // USD — never converted
-	RetirementCents     int64     `json:"retirement_cents"`
-	ContingentCents     int64     `json:"contingent_cents"`
-	TotalCents          int64     `json:"total_cents"`
-	OpenedAt            time.Time `json:"opened_at"`
-	WithdrawalsThisYear int       `json:"withdrawals_this_year"`
-	TotalWithdrawals    int       `json:"total_withdrawals"`
-	NFIUThresholdCents  int64     `json:"nfiu_threshold_cents"`
+	MemberID                string    `json:"member_id"`
+	Currency                string    `json:"currency"` // USD — never converted
+	RetirementCents         int64     `json:"retirement_cents"`
+	ContingentCents         int64     `json:"contingent_cents"`
+	TotalCents              int64     `json:"total_cents"`
+	OpenedAt                time.Time `json:"opened_at"`
+	WithdrawalsThisYear     int       `json:"withdrawals_this_year"`
+	TotalWithdrawals        int       `json:"total_withdrawals"`
+	NFIUThresholdCents      int64     `json:"nfiu_threshold_cents"`
+	SourceType              string    `json:"source_type,omitempty"`
+	SourceRef               string    `json:"source_ref,omitempty"`
+	RetirementNoticeSet     bool      `json:"retirement_notice_set,omitempty"`
+	RetirementNoticeAt      time.Time `json:"retirement_notice_at,omitempty"`
+	RetirementNoticeMatures time.Time `json:"retirement_notice_matures_at,omitempty"`
+	TaxDueCents             int64     `json:"tax_due_cents"`
 }
 
 func fcyView(memberID string, a fcy.Account) fcyAccountView {
 	return fcyAccountView{
-		MemberID:            memberID,
-		Currency:            "USD",
-		RetirementCents:     int64(a.Retirement),
-		ContingentCents:     int64(a.Contingent),
-		TotalCents:          int64(a.Retirement + a.Contingent),
-		OpenedAt:            a.OpenedAt,
-		WithdrawalsThisYear: a.WithdrawalsThisYear,
-		TotalWithdrawals:    a.TotalWithdrawals,
-		NFIUThresholdCents:  int64(fcy.NFIUReportCents),
+		MemberID:                memberID,
+		Currency:                "USD",
+		RetirementCents:         int64(a.Retirement),
+		ContingentCents:         int64(a.Contingent),
+		TotalCents:              int64(a.Retirement + a.Contingent),
+		OpenedAt:                a.OpenedAt,
+		WithdrawalsThisYear:     a.WithdrawalsThisYear,
+		TotalWithdrawals:        a.TotalWithdrawals,
+		NFIUThresholdCents:      int64(fcy.NFIUReportCents),
+		SourceType:              string(a.SourceType),
+		SourceRef:               a.SourceRef,
+		RetirementNoticeSet:     a.RetirementNoticeSet,
+		RetirementNoticeAt:      a.RetirementNoticeAt,
+		RetirementNoticeMatures: a.RetirementNoticeMaturesAt(),
+		TaxDueCents:             int64(a.TaxDueCents()),
+	}
+}
+
+// fcyTaxView is the API form of a 21-day tax remittance-due record.
+func fcyTaxView(tr fcy.TaxRemittance) map[string]any {
+	return map[string]any{
+		"id":            tr.ID,
+		"withdrawal_at": tr.WithdrawalAt,
+		"base_cents":    int64(tr.BaseCents),
+		"tax_cents":     int64(tr.TaxCents),
+		"rate_mille":    tr.RateMille,
+		"due_at":        tr.DueAt,
+		"remitted":      tr.Remitted,
+		"remitted_at":   tr.RemittedAt,
 	}
 }
 
@@ -126,14 +162,47 @@ func fcyMemberRead(w http.ResponseWriter, r *http.Request, memberID string) bool
 	return true
 }
 
+// parseFCYSource validates the optional regulatory source-account pair
+// (source_type NRNOA|DOMICILIARY + source_ref) from a request body. The
+// zero source (both fields empty) is valid — the account binds on its
+// first source-carrying contribution.
+func parseFCYSource(sourceType, sourceRef string) (fcy.Source, error) {
+	src := fcy.Source{Type: fcy.SourceType(sourceType), Ref: sourceRef}
+	if src.Empty() {
+		return fcy.Source{}, nil
+	}
+	if err := src.Validate(); err != nil {
+		return fcy.Source{}, err
+	}
+	return src, nil
+}
+
 // fcyOpenAccount handles POST /api/v1/members/{id}/fcy/account — open the
 // member's Fund VII USD account (staff; idempotent: re-open returns 200).
+// The optional source_type/source_ref pair binds the regulatory source
+// account at open; otherwise the first contribution binds it.
 func (d *deps) fcyOpenAccount(w http.ResponseWriter, r *http.Request) {
 	if !requireStaff(w, r) {
 		return
 	}
 	id := r.PathValue("id")
 	if !d.fcyMemberExists(w, id) {
+		return
+	}
+	var in struct {
+		SourceType string `json:"source_type,omitempty"`
+		SourceRef  string `json:"source_ref,omitempty"`
+	}
+	// Body is optional (legacy empty-body callers keep working).
+	if r.ContentLength > 0 {
+		if err := decode(r, &in); err != nil {
+			httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
+			return
+		}
+	}
+	src, err := parseFCYSource(in.SourceType, in.SourceRef)
+	if err != nil {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_SOURCE", err)
 		return
 	}
 	tenant := httpsrv.TenantOf(r)
@@ -143,7 +212,7 @@ func (d *deps) fcyOpenAccount(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusInternalServerError, "LEDGER_ACCOUNT_FAILED", err)
 		return
 	}
-	err := d.ledger.OpenAccount(ledger.Account{
+	err = d.ledger.OpenAccount(ledger.Account{
 		ID: fcyMemberID(id), TenantID: tenant,
 		Name: "Fund VII FCY RSA (USD) " + id, Type: ledger.Liability, Currency: "USD",
 	})
@@ -151,12 +220,17 @@ func (d *deps) fcyOpenAccount(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusInternalServerError, "LEDGER_ACCOUNT_FAILED", err)
 		return
 	}
-	a, created := d.fcy.Open(tenant, id, time.Now().UTC())
+	a, created, err := d.fcy.Open(tenant, id, time.Now().UTC(), src)
+	if err != nil {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_SOURCE", err)
+		return
+	}
 	status := http.StatusOK
 	if created {
 		status = http.StatusCreated
 		d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "fcy.account.opened",
-			EntityType: "fcy_account", EntityID: id, After: map[string]any{"currency": "USD"}})
+			EntityType: "fcy_account", EntityID: id, After: map[string]any{
+				"currency": "USD", "source_type": string(src.Type), "source_ref": src.Ref}})
 	}
 	httpsrv.WriteJSON(w, status, map[string]any{
 		"account": fcyView(id, a), "created": created,
@@ -165,9 +239,11 @@ func (d *deps) fcyOpenAccount(w http.ResponseWriter, r *http.Request) {
 
 // fcyContribute handles POST /api/v1/members/{id}/fcy/contributions — a
 // diaspora FCY contribution into the member's Fund VII account (staff).
-// The 60/40 retirement/contingent split is applied by the engine; the
-// response flags NFIU-reportable amounts (strictly over $10,000, reported
-// to the NFIU within 24 hours).
+// The 60/40 contingent/retirement split (PenCom Sep-2025) is applied by
+// the engine; the response flags NFIU-reportable amounts (strictly over
+// $10,000, reported to the NFIU within 24 hours). The optional
+// source_type/source_ref pair declares the funding source account: once
+// the account is bound, a mismatched or missing source is rejected (422).
 func (d *deps) fcyContribute(w http.ResponseWriter, r *http.Request) {
 	if !requireStaff(w, r) {
 		return
@@ -179,6 +255,8 @@ func (d *deps) fcyContribute(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		AmountCents int64  `json:"amount_cents"`
 		TxID        string `json:"tx_id,omitempty"` // client idempotency key
+		SourceType  string `json:"source_type,omitempty"`
+		SourceRef   string `json:"source_ref,omitempty"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
@@ -187,6 +265,11 @@ func (d *deps) fcyContribute(w http.ResponseWriter, r *http.Request) {
 	if in.AmountCents <= 0 {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_AMOUNT",
 			errors.New("amount_cents must be positive (integer US cents)"))
+		return
+	}
+	src, err := parseFCYSource(in.SourceType, in.SourceRef)
+	if err != nil {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_SOURCE", err)
 		return
 	}
 	tenant := httpsrv.TenantOf(r)
@@ -215,16 +298,19 @@ func (d *deps) fcyContribute(w http.ResponseWriter, r *http.Request) {
 		})
 		return err
 	}
-	a, err := d.fcy.Contribute(tenant, id, fcy.Cents(in.AmountCents), time.Now().UTC(), post)
+	a, err := d.fcy.Contribute(tenant, id, fcy.Cents(in.AmountCents), time.Now().UTC(), src, post)
 	if err != nil {
 		status := http.StatusInternalServerError
 		code := "POST_FAILED"
-		if errors.Is(err, fcy.ErrNoAccount) {
-			status = http.StatusUnprocessableEntity
-			code = "NO_FCY_ACCOUNT"
-		} else if errors.Is(err, fcy.ErrNonPositive) {
-			status = http.StatusBadRequest
-			code = "BAD_AMOUNT"
+		switch {
+		case errors.Is(err, fcy.ErrNoAccount):
+			status, code = http.StatusUnprocessableEntity, "NO_FCY_ACCOUNT"
+		case errors.Is(err, fcy.ErrNonPositive):
+			status, code = http.StatusBadRequest, "BAD_AMOUNT"
+		case errors.Is(err, fcy.ErrSourceMismatch):
+			status, code = http.StatusUnprocessableEntity, "SOURCE_MISMATCH"
+		case errors.Is(err, fcy.ErrBadSource):
+			status, code = http.StatusBadRequest, "BAD_SOURCE"
 		}
 		httpsrv.WriteError(w, status, code, err)
 		return
@@ -233,6 +319,7 @@ func (d *deps) fcyContribute(w http.ResponseWriter, r *http.Request) {
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "fcy.contribution.posted",
 		EntityType: "fcy_account", EntityID: id, After: map[string]any{
 			"amount_cents": in.AmountCents, "tx_id": txID, "reference": ref, "nfiu_reportable": reportable,
+			"source_type": string(src.Type), "source_ref": src.Ref,
 		}})
 	httpsrv.WriteJSON(w, http.StatusCreated, map[string]any{
 		"account": fcyView(id, a), "tx_id": txID, "reference": ref,
@@ -240,9 +327,27 @@ func (d *deps) fcyContribute(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// fcyWithdrawError maps an engine withdrawal error onto the HTTP surface.
+func fcyWithdrawError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, fcy.ErrNoAccount):
+		httpsrv.WriteError(w, http.StatusUnprocessableEntity, "NO_FCY_ACCOUNT", err)
+	case errors.Is(err, fcy.ErrInsufficient), errors.Is(err, fcy.ErrInsufficientRet),
+		errors.Is(err, fcy.ErrSeasoning), errors.Is(err, fcy.ErrWithdrawalCap),
+		errors.Is(err, fcy.ErrRetirementNotice), errors.Is(err, fcy.ErrNoticeImmature),
+		errors.Is(err, fcy.ErrNonPositive):
+		httpsrv.WriteError(w, http.StatusUnprocessableEntity, "WITHDRAWAL_REJECTED", err)
+	default:
+		httpsrv.WriteError(w, http.StatusInternalServerError, "POST_FAILED", err)
+	}
+}
+
 // fcyWithdraw handles POST /api/v1/members/{id}/fcy/withdrawals — a
-// contingent-balance withdrawal under the engine rules (6-month first-
-// withdrawal seasoning, 2 per rolling year, contingent only; staff).
+// contingent-balance withdrawal under the engine rules (6-month minimum
+// holding, 2 per rolling year shared across sub-balances; staff).
+// Withdrawals within 5 years of the first contribution assess the
+// early-withdrawal tax on income (rate from internal/regx) and record
+// the PFC's 21-day remittance-due obligation.
 func (d *deps) fcyWithdraw(w http.ResponseWriter, r *http.Request) {
 	if !requireStaff(w, r) {
 		return
@@ -288,25 +393,158 @@ func (d *deps) fcyWithdraw(w http.ResponseWriter, r *http.Request) {
 		})
 		return err
 	}
-	a, err := d.fcy.Withdraw(tenant, id, fcy.Cents(in.AmountCents), time.Now().UTC(), post)
+	a, tax, err := d.fcy.Withdraw(tenant, id, fcy.Cents(in.AmountCents),
+		time.Now().UTC(), regx.FCYEarlyWithdrawalTaxMille(), post)
+	if err != nil {
+		fcyWithdrawError(w, err)
+		return
+	}
+	early := tax.TaxCents > 0
+	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "fcy.withdrawal.posted",
+		EntityType: "fcy_account", EntityID: id, After: map[string]any{
+			"amount_cents": in.AmountCents, "tx_id": txID, "reference": ref,
+			"early_withdrawal": early, "tax_cents": int64(tax.TaxCents),
+		}})
+	httpsrv.WriteJSON(w, http.StatusCreated, map[string]any{
+		"account": fcyView(id, a), "tx_id": txID, "reference": ref,
+		"early_withdrawal": early, "tax_remittance": fcyTaxView(tax),
+	})
+}
+
+// fcyRetirementNotice handles POST /api/v1/members/{id}/fcy/retirement-notice
+// — the member's recorded 1-month pre-retirement notice (staff). The
+// response carries the notice timestamp and its maturity date; a
+// retirement withdrawal before maturity is rejected (422).
+func (d *deps) fcyRetirementNotice(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !d.fcyMemberExists(w, id) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	now := time.Now().UTC()
+	a, err := d.fcy.RecordRetirementNotice(tenant, id, now)
+	if err != nil {
+		if errors.Is(err, fcy.ErrNoAccount) {
+			httpsrv.WriteError(w, http.StatusUnprocessableEntity, "NO_FCY_ACCOUNT", err)
+			return
+		}
+		httpsrv.WriteError(w, http.StatusInternalServerError, "NOTICE_FAILED", err)
+		return
+	}
+	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "fcy.retirement_notice.recorded",
+		EntityType: "fcy_account", EntityID: id, After: map[string]any{
+			"notice_at": now, "matures_at": a.RetirementNoticeMaturesAt(),
+		}})
+	httpsrv.WriteJSON(w, http.StatusCreated, map[string]any{
+		"account":    fcyView(id, a),
+		"notice_at":  now,
+		"matures_at": a.RetirementNoticeMaturesAt(),
+	})
+}
+
+// fcyRetirementWithdraw handles POST /api/v1/members/{id}/fcy/retirement-withdrawals
+// — a retirement sub-balance withdrawal (staff). Requires the 6-month
+// holding period AND a matured 1-month pre-retirement notice (consumed by
+// the withdrawal); shares the 2-per-rolling-year cap with contingent
+// withdrawals. The early-withdrawal tax rule applies identically.
+func (d *deps) fcyRetirementWithdraw(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !d.fcyMemberExists(w, id) {
+		return
+	}
+	var in struct {
+		AmountCents int64  `json:"amount_cents"`
+		TxID        string `json:"tx_id,omitempty"`
+	}
+	if err := decode(r, &in); err != nil {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
+		return
+	}
+	if in.AmountCents <= 0 {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_AMOUNT",
+			errors.New("amount_cents must be positive (integer US cents)"))
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	txID := in.TxID
+	if txID == "" {
+		txID = newFCYTxID()
+	}
+	ref := fcyRef(tenant, id, "ret-"+txID)
+	if ledgerReferences(d.ledger, "fcy:")[ref] {
+		a, _ := d.fcy.Account(tenant, id)
+		httpsrv.WriteJSON(w, http.StatusOK, map[string]any{
+			"account": fcyView(id, a), "tx_id": txID, "reference": ref, "duplicate": true,
+		})
+		return
+	}
+	post := func() error {
+		if err := d.ensureFCYCustody(tenant); err != nil {
+			return err
+		}
+		amt := money.Kobo(in.AmountCents)
+		_, err := d.ledger.Post(tenant, "FCY retirement withdrawal "+txID, ref, []ledger.Posting{
+			{AccountID: fcyMemberID(id), Debit: amt},
+			{AccountID: fcyCustodyID(tenant), Credit: amt},
+		})
+		return err
+	}
+	a, tax, err := d.fcy.WithdrawRetirement(tenant, id, fcy.Cents(in.AmountCents),
+		time.Now().UTC(), regx.FCYEarlyWithdrawalTaxMille(), post)
+	if err != nil {
+		fcyWithdrawError(w, err)
+		return
+	}
+	early := tax.TaxCents > 0
+	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "fcy.retirement_withdrawal.posted",
+		EntityType: "fcy_account", EntityID: id, After: map[string]any{
+			"amount_cents": in.AmountCents, "tx_id": txID, "reference": ref,
+			"early_withdrawal": early, "tax_cents": int64(tax.TaxCents),
+		}})
+	httpsrv.WriteJSON(w, http.StatusCreated, map[string]any{
+		"account": fcyView(id, a), "tx_id": txID, "reference": ref,
+		"early_withdrawal": early, "tax_remittance": fcyTaxView(tax),
+	})
+}
+
+// fcyTaxRemitted handles POST /api/v1/members/{id}/fcy/tax-remittances/{taxId}/remitted
+// — marks the PFC's 21-day remittance of one early-withdrawal tax record
+// as completed (staff; idempotent re-mark is a no-op read-back).
+func (d *deps) fcyTaxRemitted(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !d.fcyMemberExists(w, id) {
+		return
+	}
+	taxID := r.PathValue("taxId")
+	tenant := httpsrv.TenantOf(r)
+	now := time.Now().UTC()
+	tr, err := d.fcy.MarkTaxRemitted(tenant, id, taxID, now)
 	if err != nil {
 		switch {
 		case errors.Is(err, fcy.ErrNoAccount):
 			httpsrv.WriteError(w, http.StatusUnprocessableEntity, "NO_FCY_ACCOUNT", err)
-		case errors.Is(err, fcy.ErrInsufficient), errors.Is(err, fcy.ErrSeasoning),
-			errors.Is(err, fcy.ErrWithdrawalCap), errors.Is(err, fcy.ErrNonPositive):
-			httpsrv.WriteError(w, http.StatusUnprocessableEntity, "WITHDRAWAL_REJECTED", err)
+		case errors.Is(err, fcy.ErrNoTaxRemittance):
+			httpsrv.WriteError(w, http.StatusNotFound, "NOT_FOUND", err)
 		default:
-			httpsrv.WriteError(w, http.StatusInternalServerError, "POST_FAILED", err)
+			httpsrv.WriteError(w, http.StatusInternalServerError, "REMIT_FAILED", err)
 		}
 		return
 	}
-	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "fcy.withdrawal.posted",
+	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "fcy.tax_remitted",
 		EntityType: "fcy_account", EntityID: id, After: map[string]any{
-			"amount_cents": in.AmountCents, "tx_id": txID, "reference": ref,
+			"tax_id": taxID, "tax_cents": int64(tr.TaxCents), "remitted_at": now,
 		}})
-	httpsrv.WriteJSON(w, http.StatusCreated, map[string]any{
-		"account": fcyView(id, a), "tx_id": txID, "reference": ref,
+	httpsrv.WriteJSON(w, http.StatusOK, map[string]any{
+		"remittance": fcyTaxView(tr),
 	})
 }
 

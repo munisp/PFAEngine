@@ -23,6 +23,14 @@ const (
 	FilingMonthlySchedule FilingKind = "MONTHLY_SCHEDULE" // contribution schedule
 	FilingQuarterlyReturn FilingKind = "QUARTERLY_RETURN"
 	FilingAnnualStatement FilingKind = "ANNUAL_STATEMENT"
+	// PenCom securities-lending & repo circular (Sep 2025): the
+	// board-approved Securities Lending & Repo Policy must reach PenCom
+	// within 90 days of approval, and is reviewed annually. Due dates are
+	// computed by internal/investment (Policy.SubmissionDue/ReviewDue) and
+	// tracked here as ordinary obligations (DueSoon/Late flags give the
+	// compliance surface).
+	FilingSecLendPolicySubmission FilingKind = "SECLEND_POLICY_SUBMISSION"
+	FilingSecLendPolicyReview     FilingKind = "SECLEND_POLICY_REVIEW"
 )
 
 // Status is the filing lifecycle.
@@ -76,6 +84,18 @@ func (e *Engine) Schedule(tenantID string, kind FilingKind, period string, due t
 	e.filings[tenantID+"|"+f.ID] = f
 	persist.Save(e.sink, kindFiling, tenantID, f.ID, f)
 	return *f
+}
+
+// ScheduleSecLendPolicy registers the two obligations created when the
+// board approves the Securities Lending & Repo Policy (PenCom Sep-2025
+// circular): submission to PenCom within 90 days of approval, and the
+// annual review. Due dates come from internal/investment
+// (Policy.SubmissionDue / Policy.ReviewDue); period is the policy label
+// (e.g. "2025-board-approval"). Returns (submission, review) filings.
+func (e *Engine) ScheduleSecLendPolicy(tenantID, period string, submissionDue, reviewDue time.Time) (Filing, Filing) {
+	sub := e.Schedule(tenantID, FilingSecLendPolicySubmission, period, submissionDue)
+	rev := e.Schedule(tenantID, FilingSecLendPolicyReview, period, reviewDue)
+	return sub, rev
 }
 
 // Generate produces the submission payload (PENDING/LATE → GENERATED).

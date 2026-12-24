@@ -117,7 +117,8 @@ the structured-log stub mode used by the workflow testsuite).
 | `SubmitToRTS` | `POST $TRANSFER_SERVICE_URL/v1/transfers/{id}/submit-cycle` | 4xx → non-retryable, **read-back idempotency**: state `SUBMITTED_TO_RTS`/`QUEUED_FOR_CYCLE` ⇒ duplicate ⇒ success |
 | `SettleTransferValue` (money) | `POST $TRANSFER_SERVICE_URL/v1/transfers/{id}/settle` | fail-closed; 4xx → non-retryable with read-back (`SETTLED`/`NOTIFIED` ⇒ success) |
 | `InstructCustodianPayment` (money) | `POST $BENEFIT_SERVICE_URL/v1/claims/{id}/instruct-payment` | fail-closed; 4xx → non-retryable with read-back (`PAYMENT_INSTRUCTED`/`PAID` ⇒ success) |
-| `PayDeathBenefit` (money) | `POST $BENEFIT_SERVICE_URL/v1/death-claims/{id}/approve` | fail-closed; 4xx → non-retryable with read-back (`benefit_claim_id` set ⇒ success) |
+| `PayDeathBenefit` (money) | `POST $BENEFIT_SERVICE_URL/v1/death-claims/{id}/approve` | fail-closed; 4xx → non-retryable with read-back (`benefit_claim_id` set ⇒ success). Wave 8: executes the payout only after the claim is `PENCOM_APPROVED` — before that the route answers a clear 409 |
+| `SubmitDeathClaimToPenCas` (Wave 8, G4) | `POST $BENEFIT_SERVICE_URL/v1/death-claims/{id}/pencom-submit` | fail-closed: an unconfigured PenCas channel answers **503 `RAIL_UNCONFIGURED`** (5xx ⇒ Temporal retries with backoff; the claim stays blocked pre-payout); 4xx → non-retryable with read-back (`PENCOM_SUBMITTED`/`PENCOM_APPROVED` ⇒ success) |
 | `RunRetireeCampaign` | `POST $MEMBER_SERVICE_URL/api/v1/jobs/retiree-campaign` with `X-Workflow-Executor: direct` | 4xx → non-retryable; 5xx/network → retryable |
 | `SuspendRetiree` / `ReinstateRetiree` | same campaign route (member-svc exposes no finer-grained retiree endpoints; the engine re-derives per-retiree state idempotently) | as above |
 | `SendLivenessReminder` | `POST $NOTIFICATION_SERVICE_URL/v1/notifications/send` (`liveness-reminder` template) | 4xx → non-retryable; 5xx/network → retryable |
@@ -176,3 +177,36 @@ best-effort).
 | `NOTIFICATION_SERVICE_URL` | `http://localhost:8089` | reminder/alert activities base URL |
 | `SIGNING_SECRET` | required (strict mode) | HMAC secret shared with services for `svctoken` service tokens |
 | `WORKER_SERVICE_ACCOUNT` | `svc-temporal-worker` | subject/actor of service tokens |
+
+## 4. Death-claim PenCom stage (Wave 8, G4)
+
+`DeathClaimWorkflow` gained the PRA 2014 s.8(2) PenCom approval stage
+between internal maker-checker approval and payout — death-benefit
+applications are **not** covered by the PenCom delegated-approvals
+circular (1 Jun 2025):
+
+```
+SUBMITTED → DOCS_VERIFIED → (decision signal)
+  ├─ reject → REJECTED → NotifyNOK
+  └─ approve → APPROVED
+       → PENCOM_SUBMITTING  (SubmitDeathClaimToPenCas activity —
+       │   benefit-svc forwards the application over the unified PenCas
+       │   channel; unconfigured channel ⇒ 503 RAIL_UNCONFIGURED, a 5xx,
+       │   so Temporal retries and the claim stays blocked pre-payout)
+       → PENCOM_SUBMITTED → (pencom-decision signal, 30-day SLA)
+            ├─ SLA breach → ESCALATED_PENCOM_PENDING (no payout)
+            ├─ reject → PENCOM_REJECTED → NotifyNOK
+            └─ approve → PENCOM_APPROVED → PayDeathBenefit → PAID
+                 → NotifyNOK → NOK_NOTIFIED
+```
+
+- New signal `pencom-decision` carrying `PenComDecision{Ref, Approved,
+  Reason}` — the empty-Ref check distinguishes an SLA timer fire from a
+  real decision.
+- `PayDeathBenefit` still posts to `/v1/death-claims/{id}/approve`; the
+  benefit-svc route now executes the payout only when the claim is
+  `PENCOM_APPROVED` (or a pre-delegation legacy claim), returning a clear
+  409 before that — so the workflow cannot outrun the regulator.
+- Workflow input (`DeathClaimInput`) is unchanged; only the internal
+  state machine and the activity set grew, so in-flight histories remain
+  compatible and `register.go` stays compile-green.

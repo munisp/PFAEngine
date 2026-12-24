@@ -6,6 +6,7 @@
 //	batch statement generation (FR-501 artifacts)
 //	WORM audit-chain verification (SC-02; breaks open a compliance case)
 //	PRA s.11 penalty accrual (BR-12, idempotent monthly increments)
+//	PenCom FCY USD reports (Sep-2025 guidelines: daily + monthly rendition)
 //	analytics gold-model refresh (external shell command)
 //
 // Each tick calls the staff-gated job route on member-svc over HTTP. Every
@@ -45,6 +46,8 @@
 //	SCHED_STATEMENTS        default "23 5 2 * *"    (monthly 2nd 05:23)
 //	SCHED_AUDIT_VERIFY      default "11 */6 * * *"  (every 6h)
 //	SCHED_PENALTIES         default "29 6 3 * *"    (monthly 3rd 06:29)
+//	SCHED_FCY_USD_REPORT    default "37 1 * * *"    (daily 01:37 PenCom USD report)
+//	SCHED_FCY_USD_REPORT_MONTHLY default "47 2 1 * *" (monthly 1st 02:47)
 //	SCHED_ANALYTICS_REFRESH default "*/30 * * * *"  (every 30m)
 //	ANALYTICS_REFRESH_CMD   optional shell command executed on the
 //	                        analytics schedule (the refresh is the Python
@@ -80,6 +83,9 @@ var httpJobs = []httpJob{
 	{name: "statements-generate", env: "SCHED_STATEMENTS", spec: "23 5 2 * *", path: "/api/v1/jobs/statements-generate"},
 	{name: "audit-verify", env: "SCHED_AUDIT_VERIFY", spec: "11 */6 * * *", path: "/api/v1/jobs/audit-verify"},
 	{name: "penalties-accrue", env: "SCHED_PENALTIES", spec: "29 6 3 * *", path: "/api/v1/jobs/penalties-accrue"},
+	// Wave 8: PenCom FCY Guidelines (Sep 2025) — daily + monthly USD reports.
+	{name: "fcy-usd-report", env: "SCHED_FCY_USD_REPORT", spec: "37 1 * * *", path: "/api/v1/jobs/fcy-usd-report"},
+	{name: "fcy-usd-report-monthly", env: "SCHED_FCY_USD_REPORT_MONTHLY", spec: "47 2 1 * *", path: "/api/v1/jobs/fcy-usd-report?kind=monthly"},
 }
 
 // analyticsJobName is the job_run name for the analytics shell refresh.

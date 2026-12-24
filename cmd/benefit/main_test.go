@@ -15,6 +15,7 @@ import (
 	"github.com/munisp/pfaengine/internal/death"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/pencomrails"
 )
 
 // testSigningSecret backs the dev-mode fixture verifier; header-driven
@@ -25,6 +26,32 @@ type payoutFixture struct {
 	t   *testing.T
 	srv *httptest.Server
 	lg  *ledger.Ledger
+	cas *pencomrails.PenCasClient // fake PenCas channel (receipt echo)
+}
+
+// fakePenCas stands up an httptest PenCas rail that validates the Bearer
+// credential and echoes a well-formed receipt (matching envelope hash) for
+// the submitted s.8(2) application.
+func fakePenCas(t *testing.T) *pencomrails.PenCasClient {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-pencas-key" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		var env struct {
+			SHA256      string `json:"sha256"`
+			Ref         string `json:"ref"`
+			RecordCount int    `json:"record_count"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&env)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"receipt_id":"PC-TEST-1","operation":"DEATH_BENEFIT_APPROVAL","ref":%q,`+
+			`"status":"ACCEPTED","record_count":%d,"envelope_sha256":%q,"received_at":%q}`,
+			env.Ref, env.RecordCount, env.SHA256, time.Now().UTC().Format(time.RFC3339))
+	}))
+	t.Cleanup(srv.Close)
+	return &pencomrails.PenCasClient{BaseURL: srv.URL, APIKey: "test-pencas-key"}
 }
 
 func newPayoutFixture(t *testing.T) *payoutFixture {
@@ -45,10 +72,12 @@ func newPayoutFixture(t *testing.T) *payoutFixture {
 	// The mux shares the service ledger, mirroring production (single ledger
 	// authority; DATABASE_URL attaches the Postgres repo in main()). The
 	// full production chain is mounted: tenant resolution OUTSIDE
-	// verified-claims auth, dev-mode header bridge on (AUTH_DEV_MODE).
-	srv := httptest.NewServer(secure(authn.NewVerifier(testSigningSecret), true, newMux(svc, audit.NewStore(), lg, death.NewEngine())))
+	// verified-claims auth, dev-mode header bridge on (AUTH_DEV_MODE). The
+	// Wave-8 PenCom stage is exercised against a fake PenCas rail.
+	cas := fakePenCas(t)
+	srv := httptest.NewServer(secure(authn.NewVerifier(testSigningSecret), true, newMux(svc, audit.NewStore(), lg, death.NewEngine(), cas)))
 	t.Cleanup(srv.Close)
-	return &payoutFixture{t: t, srv: srv, lg: lg}
+	return &payoutFixture{t: t, srv: srv, lg: lg, cas: cas}
 }
 
 // do issues a request with optional legacy identity headers (dev bridge).
@@ -88,9 +117,12 @@ func (f *payoutFixture) reqActor(method, path, actor, body string) (int, map[str
 	return f.do(method, path, actor, "OPS", body)
 }
 
-// TestDeathClaimPayoutLifecycle drives FR-512/BR-20 over HTTP: submit ->
-// docs+NOK KYC verify -> maker-checker approve -> the deceased member's RSA
-// is debited via the standard payout clearing path.
+// TestDeathClaimPayoutLifecycle drives FR-512/BR-20 over HTTP with the
+// Wave-8 PenCom stage (G4, PRA 2014 s.8(2)): submit -> docs+NOK KYC verify
+// -> internal maker-checker approve (payout BLOCKED) -> PenCom submission
+// via the PenCas channel -> staff-recorded PenCom decision (dual control)
+// -> only then the deceased member's RSA is debited via the standard
+// payout clearing path.
 func TestDeathClaimPayoutLifecycle(t *testing.T) {
 	f := newPayoutFixture(t)
 
@@ -114,9 +146,21 @@ func TestDeathClaimPayoutLifecycle(t *testing.T) {
 	if got, _ := body["submitted_by"].(string); got != "maker1" {
 		t.Fatalf("submitted_by = %q, want the verified claims identity maker1", got)
 	}
+	// Post-delegation claims require PenCom approval.
+	if pr, _ := body["pencom_required"].(bool); !pr {
+		t.Fatalf("pencom_required must be true for new claims: %v", body)
+	}
 	// Approval before docs verification is blocked.
 	if code, _ := f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "checker1", `{}`); code != 422 {
 		t.Fatalf("approve before docs = %d, want 422", code)
+	}
+	// PenCom stage rejected before internal approval (409 state machine).
+	if code, _ := f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-submit", "ops1", `{}`); code != 409 {
+		t.Fatalf("pencom-submit before internal approval = %d, want 409", code)
+	}
+	if code, _ := f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-decision", "ops1",
+		`{"pencom_ref":"PENCOM-2026-0001","approved":true}`); code != 409 {
+		t.Fatalf("pencom-decision before submission = %d, want 409", code)
 	}
 	// Verify docs + NOK KYC.
 	code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/verify-docs", "ops1", `{"nok_kyc_passed":true}`)
@@ -131,10 +175,70 @@ func TestDeathClaimPayoutLifecycle(t *testing.T) {
 	if code, _ := f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "maker1", `{}`); code != 403 {
 		t.Fatalf("self-approve = %d, want 403", code)
 	}
-	// Approve: payout instructed, RSA debited, clearing credited.
+	// Internal approval: payout is now BLOCKED pending PenCom (G4) — no
+	// ledger movement, claim APPROVED with pencom_required.
 	code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "checker1", `{"custodian_ref":"PFC-D1"}`)
 	if code != 200 {
 		t.Fatalf("approve = %d %v", code, body)
+	}
+	claim, _ := body["claim"].(map[string]any)
+	if got, _ := claim["status"].(string); got != "APPROVED" {
+		t.Fatalf("claim after internal approval: %v", body)
+	}
+	payout, _ := body["payout"].(map[string]any)
+	if got, _ := payout["status"].(string); got != "PENCOM_APPROVAL_REQUIRED" {
+		t.Fatalf("payout must be blocked pending PenCom: %v", body)
+	}
+	if got := f.lg.Balance(benefit.RSAAccount("rsa-1")); got != money.NGN(500000) {
+		t.Fatalf("no ledger movement allowed before PenCom approval, balance = %s", got.Naira())
+	}
+	// Payout-instruction retry before PenCom approval: clear 409.
+	code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "checker1", `{}`)
+	if code != 409 {
+		t.Fatalf("payout retry before PenCom approval = %d, want 409", code)
+	}
+	// Lodge the s.8(2) application via the PenCas channel.
+	code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-submit", "ops1", `{}`)
+	if code != 200 {
+		t.Fatalf("pencom-submit = %d %v", code, body)
+	}
+	claim, _ = body["claim"].(map[string]any)
+	if got, _ := claim["status"].(string); got != "PENCOM_SUBMITTED" {
+		t.Fatalf("claim after pencom-submit: %v", body)
+	}
+	if got, _ := claim["pencom_receipt_id"].(string); got != "PC-TEST-1" {
+		t.Fatalf("pencom receipt not bound: %v", body)
+	}
+	receipt, _ := body["pencom_receipt"].(map[string]any)
+	if got, _ := receipt["receipt_id"].(string); got != "PC-TEST-1" {
+		t.Fatalf("pencom receipt missing: %v", body)
+	}
+	// Dual control: the internal approver may NOT record the PenCom decision.
+	if code, _ := f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-decision", "checker1",
+		`{"pencom_ref":"PENCOM-2026-0001","approved":true}`); code != 403 {
+		t.Fatalf("pencom-decision by internal approver = %d, want 403 PENCOM_DUAL_CONTROL", code)
+	}
+	// Reference is mandatory.
+	if code, _ := f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-decision", "ops2",
+		`{"approved":true}`); code != 400 {
+		t.Fatalf("pencom-decision without ref = %d, want 400", code)
+	}
+	// Record PenCom approval (recorder != internal approver): payout gate
+	// opens — RSA debited, clearing credited.
+	code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-decision", "ops2",
+		`{"pencom_ref":"PENCOM-2026-0001","approved":true,"decided_at":"2026-11-20T09:00:00Z","custodian_ref":"PFC-D1"}`)
+	if code != 200 {
+		t.Fatalf("pencom-decision = %d %v", code, body)
+	}
+	claim, _ = body["claim"].(map[string]any)
+	if got, _ := claim["status"].(string); got != "PENCOM_APPROVED" {
+		t.Fatalf("claim after pencom approval: %v", body)
+	}
+	if got, _ := claim["pencom_ref"].(string); got != "PENCOM-2026-0001" {
+		t.Fatalf("pencom ref not recorded: %v", body)
+	}
+	if got, _ := claim["pencom_recorded_by"].(string); got != "ops2" {
+		t.Fatalf("pencom recorder not attributed: %v", body)
 	}
 	if got := f.lg.Balance(benefit.RSAAccount("rsa-1")); got != money.NGN(300000) {
 		t.Fatalf("deceased RSA balance = %s, want ₦300,000.00", got.Naira())
@@ -142,7 +246,7 @@ func TestDeathClaimPayoutLifecycle(t *testing.T) {
 	if got := f.lg.Balance(benefit.PayoutClearingAccount); got != money.NGN(200000) {
 		t.Fatalf("clearing = %s, want ₦200,000.00", got.Naira())
 	}
-	payout, _ := body["payout"].(map[string]any)
+	payout, _ = body["payout"].(map[string]any)
 	bid, _ := payout["benefit_claim_id"].(string)
 	if bid == "" {
 		t.Fatalf("no benefit claim id: %v", body)
@@ -161,8 +265,87 @@ func TestDeathClaimPayoutLifecycle(t *testing.T) {
 	}
 }
 
+// TestDeathClaimPenComRejected: a PenCom rejection is terminal — no payout
+// ever executes and the claim cannot be re-approved.
+func TestDeathClaimPenComRejected(t *testing.T) {
+	f := newPayoutFixture(t)
+	code, body := f.reqActor("POST", "/v1/death-claims", "maker1",
+		`{"rsa_id":"rsa-1","deceased_name":"Late Member","doc_type":"WILL_PROBATE","nok_id":"nok-1","amount_kobo":20000000}`)
+	if code != 201 {
+		t.Fatalf("submit = %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+	_, _ = f.reqActor("POST", "/v1/death-claims/"+id+"/verify-docs", "ops1", `{"nok_kyc_passed":true}`)
+	if code, _ = f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "checker1", `{}`); code != 200 {
+		t.Fatalf("approve = %d", code)
+	}
+	if code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-submit", "ops1", `{}`); code != 200 {
+		t.Fatalf("pencom-submit = %d %v", code, body)
+	}
+	code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-decision", "ops2",
+		`{"pencom_ref":"PENCOM-2026-0002","approved":false}`)
+	if code != 200 {
+		t.Fatalf("pencom-decision = %d %v", code, body)
+	}
+	claim, _ := body["claim"].(map[string]any)
+	if got, _ := claim["status"].(string); got != "PENCOM_REJECTED" {
+		t.Fatalf("claim after pencom rejection: %v", body)
+	}
+	if n := len(f.lg.Entries()); n != 1 { // only the seed contribution
+		t.Fatalf("rejected claim must never post, entries = %d", n)
+	}
+	// Rejected claims cannot re-enter the approval path.
+	if code, _ := f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "checker2", `{}`); code == 200 {
+		t.Fatal("approve after PenCom rejection must be rejected")
+	}
+}
+
+// TestDeathClaimPenCasUnconfigured: fail-closed (G2) — with the PenCas
+// channel unconfigured the pencom-submit route answers 503
+// RAIL_UNCONFIGURED and the claim stays safely blocked pre-payout.
+func TestDeathClaimPenCasUnconfigured(t *testing.T) {
+	lg := ledger.New()
+	_ = lg.OpenAccount(ledger.Account{ID: "custody-cash", TenantID: "t1", Name: "Custody Cash", Type: ledger.Asset, Currency: "NGN"})
+	_ = lg.OpenAccount(ledger.Account{ID: benefit.RSAAccount("rsa-1"), TenantID: "t1", Name: "RSA rsa-1", Type: ledger.Liability, Currency: "NGN"})
+	if _, err := lg.Post("t1", "seed", "seed", []ledger.Posting{
+		{AccountID: "custody-cash", Debit: money.NGN(500000)},
+		{AccountID: benefit.RSAAccount("rsa-1"), Credit: money.NGN(500000)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc := benefit.NewService()
+	svc.AttachLedger(lg)
+	// nil PenCas client = unconfigured channel.
+	srv := httptest.NewServer(secure(authn.NewVerifier(testSigningSecret), true, newMux(svc, audit.NewStore(), lg, death.NewEngine(), nil)))
+	defer srv.Close()
+	f := &payoutFixture{t: t, srv: srv, lg: lg}
+
+	code, body := f.reqActor("POST", "/v1/death-claims", "maker1",
+		`{"rsa_id":"rsa-1","deceased_name":"Late Member","doc_type":"WILL_PROBATE","amount_kobo":20000000}`)
+	if code != 201 {
+		t.Fatalf("submit = %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+	_, _ = f.reqActor("POST", "/v1/death-claims/"+id+"/verify-docs", "ops1", `{"nok_kyc_passed":true}`)
+	if code, _ = f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "checker1", `{}`); code != 200 {
+		t.Fatalf("approve = %d", code)
+	}
+	code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-submit", "ops1", `{}`)
+	if code != 503 || body["code"] != "RAIL_UNCONFIGURED" {
+		t.Fatalf("pencom-submit unconfigured = %d %v, want 503 RAIL_UNCONFIGURED", code, body)
+	}
+	// The claim is still blocked: payout retry stays a clear 409.
+	if code, _ := f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "checker1", `{}`); code != 409 {
+		t.Fatalf("payout retry while channel down = %d, want 409", code)
+	}
+	if n := len(lg.Entries()); n != 1 {
+		t.Fatalf("blocked claim must never post, entries = %d", n)
+	}
+}
+
 // TestDeathClaimFullBalanceDefault: amount_kobo 0 pays out the full RSA
-// balance at approval time.
+// balance after the PenCom stage — an en-bloc (depleted-RSA) payout that
+// the s.8(2) application flags for PenCom.
 func TestDeathClaimFullBalanceDefault(t *testing.T) {
 	f := newPayoutFixture(t)
 	code, body := f.reqActor("POST", "/v1/death-claims", "maker1",
@@ -177,13 +360,26 @@ func TestDeathClaimFullBalanceDefault(t *testing.T) {
 	if code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "checker1", `{}`); code != 200 {
 		t.Fatalf("approve = %d %v", code, body)
 	}
+	// PenCom stage: submit (flags the en-bloc depletion) then decision.
+	code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-submit", "ops1", `{}`)
+	if code != 200 {
+		t.Fatalf("pencom-submit = %d %v", code, body)
+	}
+	if claim, _ := body["claim"].(map[string]any); claim["depleted_rsa"] != true {
+		t.Fatalf("full-balance payout must be flagged depleted_rsa: %v", body)
+	}
+	if code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-decision", "ops2",
+		`{"pencom_ref":"PENCOM-2026-0003","approved":true}`); code != 200 {
+		t.Fatalf("pencom-decision = %d %v", code, body)
+	}
 	if got := f.lg.Balance(benefit.RSAAccount("rsa-1")); got != 0 {
 		t.Fatalf("deceased RSA = %s, want zero after full payout", got.Naira())
 	}
 }
 
-// TestDeathClaimInsufficientBalance: approval stands but the payout fails
-// fail-closed when the RSA cannot cover the amount.
+// TestDeathClaimInsufficientBalance: PenCom approval stands but the payout
+// fails fail-closed when the RSA cannot cover the amount; the claim stays
+// PENCOM_APPROVED and un-paid-out so staff can remedy and retry.
 func TestDeathClaimInsufficientBalance(t *testing.T) {
 	f := newPayoutFixture(t)
 	code, body := f.reqActor("POST", "/v1/death-claims", "maker1",
@@ -193,16 +389,23 @@ func TestDeathClaimInsufficientBalance(t *testing.T) {
 	}
 	id, _ := body["id"].(string)
 	_, _ = f.reqActor("POST", "/v1/death-claims/"+id+"/verify-docs", "ops1", `{"nok_kyc_passed":true}`)
-	code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "checker1", `{}`)
+	if code, _ = f.reqActor("POST", "/v1/death-claims/"+id+"/approve", "checker1", `{}`); code != 200 {
+		t.Fatalf("approve = %d", code)
+	}
+	if code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-submit", "ops1", `{}`); code != 200 {
+		t.Fatalf("pencom-submit = %d %v", code, body)
+	}
+	code, body = f.reqActor("POST", "/v1/death-claims/"+id+"/pencom-decision", "ops2",
+		`{"pencom_ref":"PENCOM-2026-0004","approved":true}`)
 	if code != 422 || body["code"] != "INSUFFICIENT_BALANCE" {
-		t.Fatalf("approve = %d %v, want 422 INSUFFICIENT_BALANCE", code, body)
+		t.Fatalf("pencom-decision = %d %v, want 422 INSUFFICIENT_BALANCE", code, body)
 	}
 	if n := len(f.lg.Entries()); n != 1 { // only the seed contribution
 		t.Fatalf("failed payout must not post, entries = %d", n)
 	}
-	// The claim stays APPROVED and un-paid-out (staff read).
+	// The claim stays PENCOM_APPROVED and un-paid-out (staff read).
 	code, body = f.reqActor("GET", "/v1/death-claims/"+id, "ops1", "")
-	if code != 200 || body["status"] != "APPROVED" || body["benefit_claim_id"] != nil {
+	if code != 200 || body["status"] != "PENCOM_APPROVED" || body["benefit_claim_id"] != nil {
 		t.Fatalf("claim after failed payout: %d %v", code, body)
 	}
 }
@@ -312,7 +515,8 @@ func TestClaimReadMemberTokenRSAIDs(t *testing.T) {
 	}
 	svc := benefit.NewService()
 	svc.AttachLedger(lg)
-	srv := httptest.NewServer(secure(auth, false, newMux(svc, audit.NewStore(), lg, death.NewEngine())))
+	// No death-claim flow in this test — PenCas channel left unconfigured.
+	srv := httptest.NewServer(secure(auth, false, newMux(svc, audit.NewStore(), lg, death.NewEngine(), nil)))
 	defer srv.Close()
 
 	do := func(method, path, tok, body string) (int, map[string]any) {
@@ -517,7 +721,9 @@ func TestStrictModeDualControl(t *testing.T) {
 	}
 	svc := benefit.NewService()
 	svc.AttachLedger(lg)
-	srv := httptest.NewServer(secure(auth, false, newMux(svc, audit.NewStore(), lg, death.NewEngine())))
+	// Fake PenCas channel so the Wave-8 PenCom stage can be walked end to
+	// end in strict mode.
+	srv := httptest.NewServer(secure(auth, false, newMux(svc, audit.NewStore(), lg, death.NewEngine(), fakePenCas(t))))
 	defer srv.Close()
 
 	doTok := func(method, path, tok, body string, headers ...string) (int, map[string]any) {
@@ -593,10 +799,29 @@ func TestStrictModeDualControl(t *testing.T) {
 	if code, body := doTok("POST", "/v1/death-claims/"+id+"/approve", makerTok, `{}`); code != 403 || body["code"] != "MAKER_CHECKER" {
 		t.Fatalf("self-approve = %d %v, want 403 MAKER_CHECKER", code, body)
 	}
-	// A different staff token approves and the payout is instructed.
+	// A different staff token approves internally — but the Wave-8 PenCom
+	// stage (G4, PRA s.8(2)) blocks the payout until PenCom's decision is
+	// recorded by a THIRD staff identity (dual control).
 	code, body = doTok("POST", "/v1/death-claims/"+id+"/approve", checkerTok, `{"custodian_ref":"PFC-STRICT"}`)
 	if code != 200 {
 		t.Fatalf("checker approve = %d %v", code, body)
+	}
+	if got := lg.Balance(benefit.PayoutClearingAccount); got != 0 {
+		t.Fatalf("payout must be blocked before PenCom approval, clearing = %s", got.Naira())
+	}
+	if code, body := doTok("POST", "/v1/death-claims/"+id+"/pencom-submit", checkerTok, `{}`); code != 200 {
+		t.Fatalf("pencom-submit = %d %v", code, body)
+	}
+	// The internal approver cannot record the PenCom decision.
+	if code, body := doTok("POST", "/v1/death-claims/"+id+"/pencom-decision", checkerTok,
+		`{"pencom_ref":"PENCOM-STRICT-1","approved":true}`); code != 403 || body["code"] != "PENCOM_DUAL_CONTROL" {
+		t.Fatalf("pencom-decision by internal approver = %d %v, want 403 PENCOM_DUAL_CONTROL", code, body)
+	}
+	// A third staff identity records PenCom's approval — payout executes.
+	code, body = doTok("POST", "/v1/death-claims/"+id+"/pencom-decision", makerTok,
+		`{"pencom_ref":"PENCOM-STRICT-1","approved":true,"custodian_ref":"PFC-STRICT"}`)
+	if code != 200 {
+		t.Fatalf("pencom-decision = %d %v", code, body)
 	}
 	if got := lg.Balance(benefit.PayoutClearingAccount); got != money.NGN(100000) {
 		t.Fatalf("clearing = %s, want ₦100,000.00", got.Naira())

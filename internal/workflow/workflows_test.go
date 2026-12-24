@@ -86,7 +86,8 @@ func registerAll(env *testsuite.TestWorkflowEnvironment) {
 	}
 }
 
-// DeathClaimWorkflow: docs + approval reach payout and NOK notification.
+// DeathClaimWorkflow: docs + internal approval + PenCom approval (Wave 8 /
+// G4, PRA s.8(2)) reach payout and NOK notification.
 func TestDeathClaimWorkflowHappy(t *testing.T) {
 	ts := &testsuite.WorkflowTestSuite{}
 	env := ts.NewTestWorkflowEnvironment()
@@ -94,6 +95,9 @@ func TestDeathClaimWorkflowHappy(t *testing.T) {
 	env.RegisterDelayedCallback(func() { env.SignalWorkflow(SignalDocsVerified, nil) }, 0)
 	env.RegisterDelayedCallback(func() {
 		env.SignalWorkflow(SignalClaimDecision, ClaimDecision{Approver: "checker1", Approve: true})
+	}, 0)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalPenComDecision, PenComDecision{Ref: "PENCOM-2026-1", Approved: true})
 	}, 0)
 	env.ExecuteWorkflow(DeathClaimWorkflow, DeathClaimInput{
 		TenantID: "t1", ClaimID: "dc-1", RSAID: "rsa-1", NOKID: "nok-1", AmountKobo: 500000000})
@@ -108,6 +112,49 @@ func TestDeathClaimWorkflowHappy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if state != "NOK_NOTIFIED" {
+		t.Fatalf("state %s", state)
+	}
+}
+
+// DeathClaimWorkflow: no PenCom decision within the 30-day SLA escalates
+// and the payout never executes (fail-closed, PRA s.8(2)).
+func TestDeathClaimWorkflowPenComSLA(t *testing.T) {
+	ts := &testsuite.WorkflowTestSuite{}
+	env := ts.NewTestWorkflowEnvironment()
+	registerAll(env)
+	env.RegisterDelayedCallback(func() { env.SignalWorkflow(SignalDocsVerified, nil) }, 0)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalClaimDecision, ClaimDecision{Approver: "checker1", Approve: true})
+	}, 0)
+	env.ExecuteWorkflow(DeathClaimWorkflow, DeathClaimInput{TenantID: "t1", ClaimID: "dc-pc", NOKID: "nok-pc"})
+	var state string
+	if err := env.GetWorkflowResult(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "ESCALATED_PENCOM_PENDING" {
+		t.Fatalf("state %s", state)
+	}
+}
+
+// DeathClaimWorkflow: a PenCom rejection notifies the NOK and stops before
+// payout.
+func TestDeathClaimWorkflowPenComReject(t *testing.T) {
+	ts := &testsuite.WorkflowTestSuite{}
+	env := ts.NewTestWorkflowEnvironment()
+	registerAll(env)
+	env.RegisterDelayedCallback(func() { env.SignalWorkflow(SignalDocsVerified, nil) }, 0)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalClaimDecision, ClaimDecision{Approver: "checker1", Approve: true})
+	}, 0)
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalPenComDecision, PenComDecision{Ref: "PENCOM-2026-2", Approved: false, Reason: "probate contested"})
+	}, 0)
+	env.ExecuteWorkflow(DeathClaimWorkflow, DeathClaimInput{TenantID: "t1", ClaimID: "dc-pc2", NOKID: "nok-pc2"})
+	var state string
+	if err := env.GetWorkflowResult(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "PENCOM_REJECTED" {
 		t.Fatalf("state %s", state)
 	}
 }

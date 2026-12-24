@@ -310,6 +310,34 @@ func (a Activities) EscalateDeathClaim(ctx context.Context, tenant, claimID stri
 		"subject": "death-claim docs SLA breach", "claim_id": claimID})
 }
 
+// SubmitDeathClaimToPenCas lodges the death-benefit claim's PRA 2014
+// s.8(2) approval application with PenCom through the benefit service's
+// pencom-submit route, which forwards it over the unified PenCas channel
+// (Wave 8 / G2+G4). Fail-closed: when the PenCas channel is unconfigured
+// the route answers 503 RAIL_UNCONFIGURED — a 5xx, so Temporal retries
+// with backoff and the claim stays safely blocked pre-payout. A 4xx
+// duplicate is reconciled by read-back: a claim already PENCOM_SUBMITTED
+// or PENCOM_APPROVED means a previous attempt succeeded.
+func (a Activities) SubmitDeathClaimToPenCas(ctx context.Context, tenant, claimID string) error {
+	if a.BenefitBaseURL == "" {
+		actlog(ctx, "death.pencom.submitted id=%s (stub)", claimID)
+		return nil
+	}
+	err := a.call(ctx, http.MethodPost, a.BenefitBaseURL, "/v1/death-claims/"+claimID+"/pencom-submit", tenant, map[string]string{}, nil)
+	if err == nil || !temporal.IsApplicationError(err) {
+		return err // success, or retryable transport/5xx failure
+	}
+	var dc struct {
+		Status string `json:"status"`
+	}
+	if gerr := a.call(ctx, http.MethodGet, a.BenefitBaseURL, "/v1/death-claims/"+claimID, tenant, nil, &dc); gerr == nil &&
+		(dc.Status == "PENCOM_SUBMITTED" || dc.Status == "PENCOM_APPROVED") {
+		actlog(ctx, "death.pencom.submitted id=%s (idempotent replay, state=%s)", claimID, dc.Status)
+		return nil
+	}
+	return err
+}
+
 // PayDeathBenefit executes the death-benefit payout via the benefit
 // service's approve endpoint, which pays out through the standard clearing
 // path (money step — fail-closed). A 4xx duplicate is reconciled by

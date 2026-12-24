@@ -763,6 +763,11 @@ var apiRoutes = []routeEntry{
 	{"GET", "/api/v1/members/{id}/fcy/statement", func(d *deps) http.HandlerFunc { return d.fcyStatement }},
 	{"POST", "/api/v1/fcy/returns", func(d *deps) http.HandlerFunc { return d.fcyInitiateReturn }},
 	{"GET", "/api/v1/fcy/returns/{ref}", func(d *deps) http.HandlerFunc { return d.fcyReturnGet }},
+	// Wave 8: PenCom Sep-2025 FCY guidelines — pre-retirement notice,
+	// retirement sub-balance withdrawals, early-withdrawal tax remittance.
+	{"POST", "/api/v1/members/{id}/fcy/retirement-notice", func(d *deps) http.HandlerFunc { return d.fcyRetirementNotice }},
+	{"POST", "/api/v1/members/{id}/fcy/retirement-withdrawals", func(d *deps) http.HandlerFunc { return d.fcyRetirementWithdraw }},
+	{"POST", "/api/v1/members/{id}/fcy/tax-remittances/{taxId}/remitted", func(d *deps) http.HandlerFunc { return d.fcyTaxRemitted }},
 	{"POST", "/api/v1/agents", func(d *deps) http.HandlerFunc { return d.agentsAccredit }},
 	{"POST", "/api/v1/agents/enrolments", func(d *deps) http.HandlerFunc { return d.agentsEnrol }},
 	{"POST", "/api/v1/agents/commissions", func(d *deps) http.HandlerFunc { return d.agentsCommission }},
@@ -869,6 +874,8 @@ var apiRoutes = []routeEntry{
 	{"POST", "/api/v1/jobs/statements-generate", func(d *deps) http.HandlerFunc { return d.jobStatementsGenerate }},
 	{"POST", "/api/v1/jobs/audit-verify", func(d *deps) http.HandlerFunc { return d.jobAuditVerify }},
 	{"POST", "/api/v1/jobs/penalties-accrue", func(d *deps) http.HandlerFunc { return d.jobPenaltiesAccrue }},
+	// Wave 8: PenCom Sep-2025 FCY guidelines — daily/monthly USD rendition.
+	{"POST", "/api/v1/jobs/fcy-usd-report", func(d *deps) http.HandlerFunc { return d.jobFCYUSDReport }},
 	// Gap 10: pricing product surface + distribution partner network.
 	{"GET", "/api/v1/pricing/catalog", func(d *deps) http.HandlerFunc { return d.pricingCatalog }},
 	{"POST", "/api/v1/pricing/quote", func(d *deps) http.HandlerFunc { return d.pricingQuote }},

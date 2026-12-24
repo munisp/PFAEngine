@@ -14,6 +14,11 @@ import (
 const (
 	kindRetiree    = "retiree.retiree"
 	kindPayrollRun = "retiree.payroll_run"
+	// I-Am-Alive 2026: channel check-in evidence and awareness-campaign
+	// artifacts (liveness26.go). Restored additively — snapshots from
+	// before these kinds existed load unchanged.
+	kindCheckIn  = "retiree.checkin"
+	kindCampaign = "retiree.campaign"
 )
 
 // AttachSink wires write-through snapshot persistence (nil disables it,
@@ -56,6 +61,38 @@ func (r *Register) Restore(snaps []persist.Snapshot) error {
 		seen[run.ID] = true
 		bumpSeq(&r.seq, run.ID)
 		r.runs = append(r.runs, run)
+	}
+	seenChk := make(map[string]bool, len(r.checkIns))
+	for _, c := range r.checkIns {
+		seenChk[c.ID] = true
+	}
+	for _, sn := range persist.OfKind(snaps, kindCheckIn) {
+		var c CheckIn
+		if err := json.Unmarshal(sn.Payload, &c); err != nil {
+			return err
+		}
+		if seenChk[c.ID] {
+			continue
+		}
+		seenChk[c.ID] = true
+		bumpSeq(&r.checkInSeq, c.ID)
+		r.checkIns = append(r.checkIns, c)
+	}
+	seenCamp := make(map[string]bool, len(r.campaigns))
+	for _, c := range r.campaigns {
+		seenCamp[c.ID] = true
+	}
+	for _, sn := range persist.OfKind(snaps, kindCampaign) {
+		var c CampaignPlan
+		if err := json.Unmarshal(sn.Payload, &c); err != nil {
+			return err
+		}
+		if seenCamp[c.ID] {
+			continue
+		}
+		seenCamp[c.ID] = true
+		bumpSeq(&r.campaignSeq, c.ID)
+		r.campaigns = append(r.campaigns, c)
 	}
 	return nil
 }

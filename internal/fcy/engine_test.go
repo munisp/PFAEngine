@@ -38,19 +38,29 @@ func (f *fakeSink) snapshots() []persist.Snapshot {
 func TestEngineOpenIdempotent(t *testing.T) {
 	e := NewEngine()
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	a, created := e.Open("t1", "mem-1", at)
-	if !created || a.Retirement != 0 || a.Contingent != 0 {
-		t.Fatalf("first open: %+v created=%v", a, created)
+	a, created, err := e.Open("t1", "mem-1", at, Source{Type: SourceNRNOA, Ref: "GTB-123"})
+	if err != nil || !created || a.Retirement != 0 || a.Contingent != 0 {
+		t.Fatalf("first open: %+v created=%v err=%v", a, created, err)
 	}
-	a2, created2 := e.Open("t1", "mem-1", at.AddDate(1, 0, 0))
-	if created2 {
+	if a.SourceType != SourceNRNOA || a.SourceRef != "GTB-123" {
+		t.Fatalf("source binding at open: %+v", a)
+	}
+	a2, created2, err := e.Open("t1", "mem-1", at.AddDate(1, 0, 0), Source{Type: SourceDomiciliary, Ref: "ZB-9"})
+	if err != nil || created2 {
 		t.Fatal("re-open must be idempotent (created=false)")
 	}
 	if !a2.OpenedAt.Equal(at) {
 		t.Fatalf("re-open reset OpenedAt: %v", a2.OpenedAt)
 	}
+	if a2.SourceType != SourceNRNOA {
+		t.Fatal("re-open must not rebind the source account")
+	}
+	// Invalid source at open is rejected.
+	if _, _, err := e.Open("t1", "mem-x", at, Source{Type: "BANK", Ref: "x"}); !errors.Is(err, ErrBadSource) {
+		t.Fatalf("bad source: %v", err)
+	}
 	// Tenant scoping: same member ID under another tenant is distinct.
-	if _, created := e.Open("t2", "mem-1", at); !created {
+	if _, created, _ := e.Open("t2", "mem-1", at, Source{}); !created {
 		t.Fatal("tenant scoping lost")
 	}
 }
@@ -58,27 +68,42 @@ func TestEngineOpenIdempotent(t *testing.T) {
 func TestEngineContributeAtomicPost(t *testing.T) {
 	e := NewEngine()
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	e.Open("t1", "mem-1", at)
+	e.Open("t1", "mem-1", at, Source{})
 
 	postErr := errors.New("ledger down")
-	if _, err := e.Contribute("t1", "mem-1", 10000, at, func() error { return postErr }); !errors.Is(err, postErr) {
+	if _, err := e.Contribute("t1", "mem-1", 10000, at, Source{}, func() error { return postErr }); !errors.Is(err, postErr) {
 		t.Fatalf("expected post error, got %v", err)
 	}
 	a, _ := e.Account("t1", "mem-1")
 	if a.Retirement != 0 || a.Contingent != 0 {
 		t.Fatalf("failed post must leave account untouched: %+v", a)
 	}
-	if _, err := e.Contribute("t1", "mem-1", 10000, at, func() error { return nil }); err != nil {
+	if _, err := e.Contribute("t1", "mem-1", 10000, at, Source{Type: SourceNRNOA, Ref: "GTB-123"}, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	a, _ = e.Account("t1", "mem-1")
-	if a.Retirement != 6000 || a.Contingent != 4000 {
+	if a.Contingent != 6000 || a.Retirement != 4000 {
 		t.Fatalf("split: %+v", a)
 	}
-	if _, err := e.Contribute("t1", "ghost", 100, at, nil); !errors.Is(err, ErrNoAccount) {
+	if a.SourceType != SourceNRNOA || a.SourceRef != "GTB-123" {
+		t.Fatalf("first contribution must bind the source: %+v", a)
+	}
+	// Bound: same source passes, mixed source rejected BEFORE the ledger.
+	posted := false
+	if _, err := e.Contribute("t1", "mem-1", 10000, at, Source{Type: SourceDomiciliary, Ref: "ZB-9"},
+		func() error { posted = true; return nil }); !errors.Is(err, ErrSourceMismatch) {
+		t.Fatalf("mixed source: %v", err)
+	}
+	if posted {
+		t.Fatal("source mismatch must never reach the ledger")
+	}
+	if _, err := e.Contribute("t1", "mem-1", 10000, at, Source{Type: SourceNRNOA, Ref: "GTB-123"}, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Contribute("t1", "ghost", 100, at, Source{}, nil); !errors.Is(err, ErrNoAccount) {
 		t.Fatalf("missing account: %v", err)
 	}
-	if _, err := e.Contribute("t1", "mem-1", 0, at, nil); !errors.Is(err, ErrNonPositive) {
+	if _, err := e.Contribute("t1", "mem-1", 0, at, Source{}, nil); !errors.Is(err, ErrNonPositive) {
 		t.Fatalf("non-positive: %v", err)
 	}
 }
@@ -86,12 +111,12 @@ func TestEngineContributeAtomicPost(t *testing.T) {
 func TestEngineWithdrawAtomicRules(t *testing.T) {
 	e := NewEngine()
 	opened := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	e.Open("t1", "mem-1", opened)
-	e.Contribute("t1", "mem-1", 100000, opened, nil)
+	e.Open("t1", "mem-1", opened, Source{})
+	e.Contribute("t1", "mem-1", 100000, opened, Source{}, nil)
 
 	// Seasoning violation: no ledger post attempted, account untouched.
 	posted := false
-	_, err := e.Withdraw("t1", "mem-1", 1000, opened.AddDate(0, 3, 0), func() error { posted = true; return nil })
+	_, _, err := e.Withdraw("t1", "mem-1", 1000, opened.AddDate(0, 3, 0), 0, func() error { posted = true; return nil })
 	if !errors.Is(err, ErrSeasoning) {
 		t.Fatalf("expected seasoning, got %v", err)
 	}
@@ -100,21 +125,80 @@ func TestEngineWithdrawAtomicRules(t *testing.T) {
 	}
 	// Ledger failure after validation: withdrawal not committed.
 	postErr := errors.New("post failed")
-	_, err = e.Withdraw("t1", "mem-1", 1000, opened.AddDate(0, 6, 0), func() error { return postErr })
+	_, _, err = e.Withdraw("t1", "mem-1", 1000, opened.AddDate(0, 6, 0), 0, func() error { return postErr })
 	if !errors.Is(err, postErr) {
 		t.Fatalf("expected post error, got %v", err)
 	}
 	a, _ := e.Account("t1", "mem-1")
-	if a.Contingent != 40000 || a.TotalWithdrawals != 0 {
+	if a.Contingent != 60000 || a.TotalWithdrawals != 0 {
 		t.Fatalf("failed post committed withdrawal: %+v", a)
 	}
-	// Happy path.
-	if _, err := e.Withdraw("t1", "mem-1", 1000, opened.AddDate(0, 6, 0), func() error { return nil }); err != nil {
+	// Happy path (inside the 5-year window, 10% rate: tax recorded).
+	_, tax, err := e.Withdraw("t1", "mem-1", 1000, opened.AddDate(0, 6, 0), 100, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tax.TaxCents != 100 || tax.DueAt.IsZero() {
+		t.Fatalf("early-withdrawal tax: %+v", tax)
+	}
+	a, _ = e.Account("t1", "mem-1")
+	if a.Contingent != 59000 || a.TotalWithdrawals != 1 {
+		t.Fatalf("withdraw: %+v", a)
+	}
+	// The remittance record is visible to the rendition and can be remitted.
+	rems := e.TaxRemittances("t1")
+	if len(rems) != 1 || rems[0].MemberID != "mem-1" || rems[0].TaxCents != 100 {
+		t.Fatalf("tax remittances: %+v", rems)
+	}
+	done, err := e.MarkTaxRemitted("t1", "mem-1", rems[0].ID, opened.AddDate(0, 6, 10))
+	if err != nil || !done.Remitted {
+		t.Fatalf("mark remitted: %+v %v", done, err)
+	}
+	// Idempotent re-mark.
+	if _, err := e.MarkTaxRemitted("t1", "mem-1", rems[0].ID, opened.AddDate(0, 6, 11)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.MarkTaxRemitted("t1", "mem-1", "ghost", opened); !errors.Is(err, ErrNoTaxRemittance) {
+		t.Fatalf("missing remittance: %v", err)
+	}
+}
+
+func TestEngineRetirementNoticeAndWithdrawal(t *testing.T) {
+	e := NewEngine()
+	opened := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	e.Open("t1", "mem-1", opened, Source{})
+	e.Contribute("t1", "mem-1", 1000000, opened, Source{}, nil)
+
+	// Notice on a missing account.
+	if _, err := e.RecordRetirementNotice("t1", "ghost", opened); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("notice missing account: %v", err)
+	}
+	at := opened.AddDate(0, 7, 0)
+	// Retirement withdrawal without notice: rejected, nothing posted.
+	posted := false
+	_, _, err := e.WithdrawRetirement("t1", "mem-1", 1000, at, 0, func() error { posted = true; return nil })
+	if !errors.Is(err, ErrRetirementNotice) {
+		t.Fatalf("expected notice error, got %v", err)
+	}
+	if posted {
+		t.Fatal("rule violation reached the ledger")
+	}
+	a, err := e.RecordRetirementNotice("t1", "mem-1", at)
+	if err != nil || !a.RetirementNoticeSet {
+		t.Fatalf("notice: %+v %v", a, err)
+	}
+	// Immature notice: rejected.
+	if _, _, err := e.WithdrawRetirement("t1", "mem-1", 1000, at.AddDate(0, 0, 15), 0, nil); !errors.Is(err, ErrNoticeImmature) {
+		t.Fatalf("expected immature, got %v", err)
+	}
+	// Matured: posts and consumes the notice.
+	_, _, err = e.WithdrawRetirement("t1", "mem-1", 1000, at.AddDate(0, 1, 0), 0, func() error { return nil })
+	if err != nil {
 		t.Fatal(err)
 	}
 	a, _ = e.Account("t1", "mem-1")
-	if a.Contingent != 39000 || a.TotalWithdrawals != 1 {
-		t.Fatalf("withdraw: %+v", a)
+	if a.Retirement != 399000 || a.RetirementNoticeSet {
+		t.Fatalf("retirement withdrawal: %+v", a)
 	}
 }
 
@@ -148,6 +232,40 @@ func TestEngineReturnLifecycle(t *testing.T) {
 	if _, err := e.MarkReturned("t1", "ghost", at); !errors.Is(err, ErrNoReturn) {
 		t.Fatalf("missing return: %v", err)
 	}
+	// Returns listing is tenant-scoped.
+	if rets := e.Returns("t1"); len(rets) != 1 || rets[0].Ref != "r1" {
+		t.Fatalf("returns: %+v", rets)
+	}
+	if rets := e.Returns("t2"); len(rets) != 0 {
+		t.Fatalf("tenant leak: %+v", rets)
+	}
+}
+
+func TestEngineAccountsAndTaxListings(t *testing.T) {
+	e := NewEngine()
+	opened := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	e.Open("t1", "mem-1", opened, Source{})
+	e.Open("t1", "mem-2", opened, Source{})
+	e.Open("t2", "mem-3", opened, Source{})
+	e.Contribute("t1", "mem-1", 100000, opened, Source{}, nil)
+	e.Contribute("t1", "mem-2", 50000, opened, Source{}, nil)
+
+	accts := e.Accounts("t1")
+	if len(accts) != 2 {
+		t.Fatalf("accounts: %d", len(accts))
+	}
+	if accts["mem-1"].Contingent != 60000 || accts["mem-2"].Retirement != 20000 {
+		t.Fatalf("account copies: %+v", accts)
+	}
+	if got := e.Accounts("t2"); len(got) != 1 {
+		t.Fatalf("tenant scoping: %+v", got)
+	}
+	// Returned copies are detached from engine state.
+	a := accts["mem-1"]
+	a.Contingent = 0
+	if again := e.Accounts("t1")["mem-1"]; again.Contingent != 60000 {
+		t.Fatal("Accounts must return copies")
+	}
 }
 
 func TestEnginePersistenceRoundTrip(t *testing.T) {
@@ -155,9 +273,10 @@ func TestEnginePersistenceRoundTrip(t *testing.T) {
 	e := NewEngine()
 	e.AttachSink(sink)
 	opened := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	e.Open("t1", "mem-1", opened)
-	e.Contribute("t1", "mem-1", 100000, opened, nil)
-	e.Withdraw("t1", "mem-1", 1000, opened.AddDate(0, 6, 0), nil)
+	e.Open("t1", "mem-1", opened, Source{Type: SourceNRNOA, Ref: "GTB-123"})
+	e.Contribute("t1", "mem-1", 100000, opened, Source{Type: SourceNRNOA, Ref: "GTB-123"}, nil)
+	e.Withdraw("t1", "mem-1", 1000, opened.AddDate(0, 6, 0), 100, nil)
+	e.RecordRetirementNotice("t1", "mem-1", opened.AddDate(0, 6, 0))
 	e.InitiateReturn("t1", "r1", 500, opened, nil)
 
 	// Rehydrate a fresh engine from the same snapshots.
@@ -166,8 +285,17 @@ func TestEnginePersistenceRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, ok := e2.Account("t1", "mem-1")
-	if !ok || a.Retirement != 60000 || a.Contingent != 39000 || a.TotalWithdrawals != 1 {
+	if !ok || a.Retirement != 40000 || a.Contingent != 59000 || a.TotalWithdrawals != 1 {
 		t.Fatalf("restored account: %+v ok=%v", a, ok)
+	}
+	if a.SourceType != SourceNRNOA || a.SourceRef != "GTB-123" {
+		t.Fatalf("restored source binding: %+v", a)
+	}
+	if !a.RetirementNoticeSet {
+		t.Fatal("restored notice lost")
+	}
+	if len(a.TaxRemittances) != 1 || a.TaxRemittances[0].TaxCents != 100 {
+		t.Fatalf("restored tax remittances: %+v", a.TaxRemittances)
 	}
 	ret, ok := e2.Return("t1", "r1")
 	if !ok || ret.State != ReturnInitiated || ret.AmountCents != 500 {

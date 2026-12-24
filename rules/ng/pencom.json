@@ -6,6 +6,23 @@
     "params": {"employee_pct": 8, "employer_pct": 10}
   },
   {
+    "uri": "rules://ng/pencom/ppp@PPP-2025-09",
+    "jurisdiction": "NG", "kind": "ppp-plan",
+    "version": "PPP-2025-09", "effective_from": "2025-09-01",
+    "params": {
+      "contingent_pct": 50,
+      "retirement_pct": 50,
+      "seasoning_anchor": "account_opening",
+      "seasoning_months": 3,
+      "withdrawal_cadence_days": 7,
+      "vc_deemed_into_ppp": true,
+      "vc_grandfather_cutover": "2025-09-01",
+      "supplementary_formal_sector": ["direct", "employer_with_authorization"],
+      "cps_conversion_remittance_months": 1,
+      "supersedes": "Micro Pension Plan 40/60 contingent/retirement split (retired by PenCom PPP Guidelines, Sep 2025)"
+    }
+  },
+  {
     "uri": "assump/retire-proj@2026-11",
     "jurisdiction": "NG", "kind": "retire-projection",
     "version": "2026-11", "effective_from": "2026-11-01",

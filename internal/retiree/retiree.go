@@ -25,6 +25,9 @@ type Retiree struct {
 	// evidence retention (recordings retained >= 5 years).
 	NextOfKinID           string    `json:"next_of_kin_id,omitempty"`
 	EvidenceRetainedUntil time.Time `json:"evidence_retained_until,omitempty"`
+	// I-Am-Alive 2026: exercise two-factor registration (RSA PIN + linked
+	// phone/email second factor); see liveness26.go.
+	TwoFactor *TwoFactor `json:"two_factor,omitempty"`
 }
 
 // EvidenceRetentionYears is the minimum liveness-evidence retention (FR-513).
@@ -53,6 +56,12 @@ type Register struct {
 	seq      int
 	bus      events.Publisher // nil = no-op (SetBus)
 	sink     persist.Sink     // nil = in-memory only (AttachSink)
+	// I-Am-Alive 2026 (liveness26.go): channel check-in evidence and
+	// awareness-campaign artifacts, durable via the snapshot pattern.
+	checkIns    []CheckIn
+	campaigns   []CampaignPlan
+	checkInSeq  int
+	campaignSeq int
 }
 
 func NewRegister() *Register { return &Register{retirees: map[string]*Retiree{}} }

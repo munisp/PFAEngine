@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -18,9 +19,11 @@ import (
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/blobstore"
 	"github.com/munisp/pfaengine/internal/casemgmt"
+	"github.com/munisp/pfaengine/internal/fcy"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/penalty"
+	"github.com/munisp/pfaengine/internal/reporting"
 	"github.com/munisp/pfaengine/internal/statement"
 	wf "github.com/munisp/pfaengine/internal/workflow"
 )
@@ -341,6 +344,170 @@ func (d *deps) jobAuditVerify(w http.ResponseWriter, r *http.Request) {
 		summary["compliance_case_merged"] = merged
 	}
 	d.writeJob(w, tenant, "audit-verify", started, summary)
+}
+
+// jobFCYUSDReport handles POST /api/v1/jobs/fcy-usd-report?kind=daily|
+// monthly&period=YYYY-MM-DD|YYYY-MM — the PenCom FCY Guidelines (Sep
+// 2025) daily/monthly USD rendition for Fund VII accounts: account
+// counts and closing sub-balances, window inflows/outflows, NFIU-
+// reportable lodgments (>$10,000), BR-22 return activity, and the
+// early-withdrawal tax remittances due (21-day PFC obligation). The
+// rendition is deterministic (ledger journal + engine snapshots); when a
+// blob store is configured the JSON + CSV artifacts persist under the
+// canonical key (idempotent re-rendition per period).
+func (d *deps) jobFCYUSDReport(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
+	if kind == "" {
+		kind = "daily"
+	}
+	period := strings.TrimSpace(r.URL.Query().Get("period"))
+	var start, end time.Time
+	switch kind {
+	case "daily":
+		if period == "" {
+			period = started.Format("2006-01-02")
+		}
+		day, err := time.Parse("2006-01-02", period)
+		if err != nil {
+			httpsrv.WriteError(w, http.StatusBadRequest, "BAD_PERIOD",
+				errors.New("daily period must be YYYY-MM-DD"))
+			return
+		}
+		start, end = day, day.AddDate(0, 0, 1)
+	case "monthly":
+		if period == "" {
+			period = started.Format("2006-01")
+		}
+		month, err := time.Parse("2006-01", period)
+		if err != nil {
+			httpsrv.WriteError(w, http.StatusBadRequest, "BAD_PERIOD",
+				errors.New("monthly period must be YYYY-MM"))
+			return
+		}
+		start, end = month, month.AddDate(0, 1, 0)
+	default:
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_KIND",
+			errors.New("kind must be daily or monthly"))
+		return
+	}
+
+	// Window events come from the ledger journal (the deterministic money
+	// record). Ref shape: fcy:{tenant}|{memberID}|{txid} ("returns" for the
+	// BR-22 unapplied-funds legs); the memo discriminates the event kind.
+	custody := fcyCustodyID(tenant)
+	inWindow := func(t time.Time) bool { return !t.Before(start) && t.Before(end) }
+	// Early-withdrawal tax assessed in the window, matched to withdrawal
+	// events by member + amount (cap of 2 withdrawals/year makes the match
+	// unambiguous in practice).
+	remInWindow := map[string][]fcy.MemberTaxRemittance{}
+	for _, tr := range d.fcy.TaxRemittances(tenant) {
+		if inWindow(tr.WithdrawalAt) {
+			remInWindow[tr.MemberID] = append(remInWindow[tr.MemberID], tr)
+		}
+	}
+	matchTax := func(memberID string, amount int64) int64 {
+		list := remInWindow[memberID]
+		for i, tr := range list {
+			if int64(tr.BaseCents) == amount {
+				remInWindow[memberID] = append(list[:i], list[i+1:]...)
+				return int64(tr.TaxCents)
+			}
+		}
+		return 0
+	}
+	events := []reporting.FCYUSDEvent{}
+	for _, e := range d.ledger.Entries() {
+		if e.TenantID != tenant || !strings.HasPrefix(e.Reference, "fcy:") || !inWindow(e.PostedAt) {
+			continue
+		}
+		parts := strings.Split(e.Reference, "|")
+		memberID := ""
+		if len(parts) == 3 {
+			memberID = parts[1]
+		}
+		var amount int64
+		for _, p := range e.Postings {
+			if p.AccountID == custody {
+				amount = int64(p.Debit)
+				if p.Credit > 0 {
+					amount = int64(p.Credit)
+				}
+			}
+		}
+		switch {
+		case strings.HasPrefix(e.Memo, "FCY contribution "):
+			events = append(events, reporting.FCYUSDEvent{
+				Kind: reporting.FCYUSDContribution, AmountCents: amount,
+				NFIUReportable: fcy.NFIUReportable(fcy.Cents(amount)),
+			})
+		case strings.HasPrefix(e.Memo, "FCY retirement withdrawal "):
+			events = append(events, reporting.FCYUSDEvent{
+				Kind: reporting.FCYUSDRetirementWithdrawal, AmountCents: amount,
+				TaxCents: matchTax(memberID, amount),
+			})
+		case strings.HasPrefix(e.Memo, "FCY withdrawal "):
+			events = append(events, reporting.FCYUSDEvent{
+				Kind: reporting.FCYUSDWithdrawal, AmountCents: amount,
+				TaxCents: matchTax(memberID, amount),
+			})
+		case strings.HasPrefix(e.Memo, "FCY return "):
+			events = append(events, reporting.FCYUSDEvent{
+				Kind: reporting.FCYUSDReturnInitiated, AmountCents: amount,
+			})
+		}
+	}
+	// Completed returns are engine-side (no ledger leg on completion).
+	for _, ret := range d.fcy.Returns(tenant) {
+		if ret.State == fcy.ReturnReturned && inWindow(ret.ReturnedAt) {
+			events = append(events, reporting.FCYUSDEvent{
+				Kind: reporting.FCYUSDReturnCompleted, AmountCents: int64(ret.AmountCents),
+			})
+		}
+	}
+	balances := []reporting.FCYUSDBalance{}
+	for _, a := range d.fcy.Accounts(tenant) {
+		balances = append(balances, reporting.FCYUSDBalance{
+			RetirementCents: int64(a.Retirement), ContingentCents: int64(a.Contingent),
+		})
+	}
+	taxes := []reporting.FCYUSDTaxRemittance{}
+	for _, tr := range d.fcy.TaxRemittances(tenant) {
+		taxes = append(taxes, reporting.FCYUSDTaxRemittance{
+			TaxCents: int64(tr.TaxCents), DueAt: tr.DueAt, Remitted: tr.Remitted,
+		})
+	}
+	rep := reporting.BuildFCYUSDReport(tenant, period, kind == "daily", started, balances, events, taxes)
+
+	summary := map[string]any{"report": rep, "csv": string(rep.CSV())}
+	// Durable artifacts (JSON + CSV) when the blob store is configured;
+	// keyed per (code, period) so a re-run is an idempotent overwrite.
+	if d.blob != nil {
+		payload, _ := json.Marshal(rep)
+		jkey, jerr := blobstore.Key(tenant, rep.Code+"-"+period, "json")
+		ckey, kerr := blobstore.Key(tenant, rep.Code+"-"+period, "csv")
+		if jerr != nil || kerr != nil {
+			httpsrv.WriteError(w, http.StatusInternalServerError, "BLOB_KEY_FAILED",
+				fmt.Errorf("blob key: %v %v", jerr, kerr))
+			return
+		}
+		if err := d.blob.Put(r.Context(), jkey, bytes.NewReader(payload), int64(len(payload)), "application/json"); err != nil {
+			httpsrv.WriteError(w, http.StatusInternalServerError, "BLOB_PUT_FAILED", err)
+			return
+		}
+		csv := rep.CSV()
+		if err := d.blob.Put(r.Context(), ckey, bytes.NewReader(csv), int64(len(csv)), "text/csv"); err != nil {
+			httpsrv.WriteError(w, http.StatusInternalServerError, "BLOB_PUT_FAILED", err)
+			return
+		}
+		summary["json_artifact"] = jkey
+		summary["csv_artifact"] = ckey
+	}
+	d.writeJob(w, tenant, "fcy-usd-report", started, summary)
 }
 
 // jobPenaltiesAccrue handles POST /api/v1/jobs/penalties-accrue?period=

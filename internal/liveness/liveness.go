@@ -114,6 +114,9 @@ type Engine struct {
 	now             func() time.Time
 	rand            io.Reader
 	provider        Provider
+	// photoValidator validates live photos against PenCom's database
+	// (I-Am-Alive 2026); defaults to fail-closed (photovalidator.go).
+	photoValidator PhotoValidator
 }
 
 // New builds an engine. A threshold <= 0 or > 1 falls back to
@@ -129,6 +132,7 @@ func New(threshold float64) *Engine {
 		ttl:             DefaultTTL,
 		now:             func() time.Time { return time.Now().UTC() },
 		rand:            rand.Reader,
+		photoValidator:  failClosedValidator{},
 	}
 }
 

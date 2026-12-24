@@ -19,7 +19,8 @@ func ActivityRegistry(a Activities) map[string]any {
 		"SendLivenessReminder":    a.SendLivenessReminder, "SuspendRetiree": a.SuspendRetiree,
 		"ReinstateRetiree":   a.ReinstateRetiree,
 		"EscalateDeathClaim": a.EscalateDeathClaim, "PayDeathBenefit": a.PayDeathBenefit,
-		"NotifyNOK": a.NotifyNOK, "InitiateFCYReturn": a.InitiateFCYReturn,
+		"SubmitDeathClaimToPenCas": a.SubmitDeathClaimToPenCas,
+		"NotifyNOK":                a.NotifyNOK, "InitiateFCYReturn": a.InitiateFCYReturn,
 		"RaiseFCYSLAAlarm": a.RaiseFCYSLAAlarm, "RunRetireeCampaign": a.RunRetireeCampaign,
 	}
 }

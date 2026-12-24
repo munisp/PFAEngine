@@ -53,10 +53,15 @@ Verification: `go vet` clean, `go build` clean, **41/41 Go test packages pass**,
 - Multi-fund 2025 (internal/fund, FR-503/BR-14/15/16): 8 fund codes,
   age-at-last-birthday defaults, movement prohibitions (III→I, II→III
   non-return, Fund I age bar, micro-only V), one free move per 365 days.
-- Micro-pension (internal/micropension, FR-504/BR-17): 40/60 split,
-  3-month seasoning, weekly contingent cadence.
-- Voluntary contributions (internal/vc, FR-505/BR-18): 50/50 split,
-  1-year contingent lock, <5-year taxable income, ₦5m EFCC flag.
+- Micro-pension / PPP (internal/micropension, FR-504/BR-17): 50/50 split
+  (Sep-2025 PPP Guidelines), 3-month seasoning anchored at account
+  opening, weekly contingent cadence, supplementary formal-sector
+  contributions, auto-conversion to CPS after 1 month of formal-sector
+  remittances.
+- Voluntary contributions (internal/vc, FR-505/BR-18): 50/50 split;
+  post-2025-09-01 lodgments deemed PPP sub-balances (3-month seasoning),
+  pre-cutover lodgments grandfathered (1-year contingent lock, <5-year
+  taxable income), ₦5m EFCC flag.
 - Fund VII FCY (internal/fcy, FR-508/BR-22): integer US cents, 60/40
   split, 6-month seasoning + 2-withdrawals/rolling-year cap, >$10k NFIU.
 - SRBC (internal/benefit/srbc.go, FR-506/507/BR-19): 25–50% lump-sum

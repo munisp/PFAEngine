@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
@@ -23,6 +24,7 @@ import (
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/pencomrails"
 	"github.com/munisp/pfaengine/internal/persist"
 	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/stream"
@@ -94,6 +96,19 @@ func main() {
 	// the deceased member's RSA against PAYOUT-CLEARING).
 	dth := death.NewEngine()
 
+	// Wave 8 (G2/G4): PenCom approval channel for non-delegated s.8(2)
+	// applications (death benefits, depleted-RSA en-bloc claims) via the
+	// unified PenCas platform. Fail-closed: when unconfigured the
+	// pencom-submit route answers 503 RAIL_UNCONFIGURED and claims stay
+	// safely blocked pre-payout.
+	var cas *pencomrails.PenCasClient
+	if pc, err := pencomrails.NewPenCasFromEnv(); err != nil {
+		log.Printf("benefit: PenCas channel unconfigured (set PENCAS_URL/PENCAS_KEY[/PENCAS_PFA_CODE]) — s.8(2) PenCom submissions fail closed (503 RAIL_UNCONFIGURED)")
+	} else {
+		cas = pc
+		log.Printf("benefit: PenCom approval channel: PenCas (%s)", pc.BaseURL)
+	}
+
 	// Wave 3 event backbone: Kafka-backed bus when KAFKA_BROKERS is set,
 	// in-process bus otherwise. Engines publish after their locks release.
 	var bus events.Publisher = events.NewBus()
@@ -104,7 +119,7 @@ func main() {
 	svc.SetBus(bus)
 	dth.SetBus(bus)
 
-	appx.Serve("benefit", appx.Env("PORT", "8092"), secure(verifier, devMode, newMux(svc, aud, lg, dth)))
+	appx.Serve("benefit", appx.Env("PORT", "8092"), secure(verifier, devMode, newMux(svc, aud, lg, dth, cas)))
 }
 
 // benefitPublicPath is the anonymous allowlist: the health/readiness
@@ -125,7 +140,7 @@ func secure(v authn.Verifier, devMode bool, next http.Handler) http.Handler {
 	return appx.TenantMiddleware(httpsrv.RequireAuth(v, devMode, benefitPublicPath)(next))
 }
 
-func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *death.Engine) *http.ServeMux {
+func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *death.Engine, cas *pencomrails.PenCasClient) *http.ServeMux {
 	mux := http.NewServeMux()
 	appx.Health(mux, "benefit")
 
@@ -408,39 +423,160 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 			}
 			return
 		}
-		// Payout: debit the deceased member's RSA via the shared ledger
-		// (INT-05) through the standard benefit clearing path.
+		// Wave 8 (G4): death-benefit applications are NOT delegated under
+		// the PenCom circular (PRA 2014 s.8(2)) — a claim under the
+		// post-delegation regime stops here at internal approval until the
+		// PenCom stage clears. Payout-instruction before a recorded
+		// PENCOM_APPROVED decision is rejected with a clear 409.
+		if c.PenComRequired && !c.Payable() {
+			aud.Append(audit.Record{TenantID: tenant, Actor: approver, Action: "death_claim.approved", EntityType: "death_claim", EntityID: id, After: c})
+			code := 200
+			if err != nil { // retry of an already-approved, PenCom-blocked claim
+				code = 409
+			}
+			appx.JSON(w, code, map[string]any{
+				"claim": c,
+				"payout": map[string]any{
+					"status": "PENCOM_APPROVAL_REQUIRED",
+					"next":   "POST /v1/death-claims/{id}/pencom-submit then /pencom-decision",
+				},
+			})
+			return
+		}
+		// Legacy (pre-delegation) claims and PenCom-cleared claims pay out
+		// through the standard benefit clearing path.
+		bc, paid := payoutDeathClaim(w, r, svc, lg, dth, tenant, id, in.CustodianRef)
+		if !paid {
+			return
+		}
+		c, _ = dth.Get(tenant, id)
+		aud.Append(audit.Record{TenantID: tenant, Actor: approver, Action: "death_claim.payout_instructed", EntityType: "death_claim", EntityID: id, After: c})
+		appx.JSON(w, 200, map[string]any{
+			"claim": c,
+			"payout": map[string]string{
+				"benefit_claim_id": bc.ID, "ledger_entry_id": bc.LedgerEntryID,
+				"status": "PAYMENT_INSTRUCTED",
+			},
+		})
+	})
+
+	// Wave 8 (G4/G2): lodge the PRA 2014 s.8(2) approval application with
+	// PenCom through the unified PenCas channel. Fail-closed: when PenCas
+	// is unconfigured the route answers 503 RAIL_UNCONFIGURED and the claim
+	// stays blocked pre-payout (never a mock submission).
+	mux.HandleFunc("POST /v1/death-claims/{id}/pencom-submit", func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := staffActor(w, r)
+		if !ok {
+			return
+		}
+		tenant := appx.TenantOf(r)
+		id := appx.Path(r, "id")
+		c, ok := dth.Get(tenant, id)
+		if !ok {
+			appx.Err(w, 404, "NOT_FOUND", errS("death claim not found"))
+			return
+		}
+		if cas == nil || !cas.Configured() {
+			appx.Err(w, 503, "RAIL_UNCONFIGURED", errS("PenCas channel unconfigured (set PENCAS_URL/PENCAS_KEY[/PENCAS_PFA_CODE]) — PenCom submission blocked, claim remains unpaid"))
+			return
+		}
+		// Depleted-RSA detection (PRA s.8(2) en-bloc rule): flag whether the
+		// payout would exhaust the RSA so the PenCom application says so.
 		if n, rerr := lg.Restore(r.Context(), tenant); rerr != nil {
 			log.Printf("benefit: ledger restore: %v", rerr)
 		} else if n > 0 {
 			log.Printf("benefit: ledger restore: merged %d durable entries", n)
 		}
-		amount := c.AmountKobo
-		if amount <= 0 {
-			amount = lg.Balance(benefit.RSAAccount(c.RSA)) // full RSA balance
+		depleted := death.RequiresPenComApproval(c.AmountKobo, lg.Balance(benefit.RSAAccount(c.RSA)))
+		if _, err := dth.FlagDepletedRSA(tenant, id, depleted); err != nil {
+			appx.Err(w, 422, "SUBMIT_FAILED", err)
+			return
 		}
-		bc, err := svc.Submit(tenant, c.RSA, benefit.Death, amount, amount, 0, 0, "death-claim/v1", c.SubmittedBy)
+		receipt, err := cas.SubmitDeathBenefitApproval(r.Context(), pencomrails.DeathBenefitApplication{
+			ClaimID:      c.ID,
+			PIN:          c.RSA,
+			DeceasedName: c.DeceasedName,
+			DocType:      docTypeName(c.DocType),
+			NOKID:        c.NOKID,
+			AmountKobo:   int64(c.AmountKobo),
+			DepletedRSA:  depleted,
+		})
 		if err != nil {
-			appx.Err(w, 422, "PAYOUT_FAILED", err)
+			appx.Err(w, 502, "RAIL_SUBMISSION_FAILED", err)
 			return
 		}
-		if _, err := svc.Decide(bc.ID, c.ApprovedBy, true, "death claim "+c.ID+" approved"); err != nil {
-			appx.Err(w, 422, "PAYOUT_FAILED", err)
+		c, err = dth.SubmitPenCom(tenant, id, receipt.ReceiptID)
+		switch {
+		case errors.Is(err, death.ErrNotFound):
+			appx.Err(w, 404, "NOT_FOUND", err)
+			return
+		case err != nil:
+			appx.Err(w, 409, "PENCOM_BAD_STATE", err)
 			return
 		}
-		if err := svc.InstructPayment(bc.ID, in.CustodianRef); err != nil {
-			switch {
-			case errors.Is(err, benefit.ErrInsufficientBalance):
-				appx.Err(w, 422, "INSUFFICIENT_BALANCE", err)
-			case errors.Is(err, benefit.ErrBadState):
-				appx.Err(w, 409, "BAD_STATE", err)
-			default:
-				appx.Err(w, 422, "PAYOUT_FAILED", err)
+		aud.Append(audit.Record{TenantID: tenant, Actor: actor, Action: "death_claim.pencom_submitted", EntityType: "death_claim", EntityID: id, After: c})
+		appx.JSON(w, 200, map[string]any{"claim": c, "pencom_receipt": receipt})
+	})
+
+	// Wave 8 (G4): record PenCom's decision on the submitted application.
+	// Dual control: the recorder must differ from the internal approver.
+	// An approval is the final authorization gate — it executes the payout
+	// inline; a rejection is terminal.
+	mux.HandleFunc("POST /v1/death-claims/{id}/pencom-decision", func(w http.ResponseWriter, r *http.Request) {
+		recorder, ok := staffActor(w, r)
+		if !ok {
+			return
+		}
+		var in struct {
+			PenComRef    string `json:"pencom_ref"`
+			Approved     bool   `json:"approved"`
+			DecidedAt    string `json:"decided_at"` // RFC3339; default now
+			CustodianRef string `json:"custodian_ref"`
+		}
+		if err := appx.Decode(r, &in); err != nil {
+			appx.Err(w, 400, "BAD_REQUEST", err)
+			return
+		}
+		if strings.TrimSpace(in.PenComRef) == "" {
+			appx.Err(w, 400, "PENCOM_REF_REQUIRED", errS("pencom_ref is required"))
+			return
+		}
+		decidedAt := time.Now().UTC()
+		if in.DecidedAt != "" {
+			ts, err := time.Parse(time.RFC3339, in.DecidedAt)
+			if err != nil {
+				appx.Err(w, 400, "BAD_REQUEST", errS("decided_at must be RFC3339"))
+				return
 			}
+			decidedAt = ts.UTC()
+		}
+		tenant := appx.TenantOf(r)
+		id := appx.Path(r, "id")
+		c, err := dth.RecordPenComDecision(tenant, id, in.PenComRef, in.Approved, decidedAt, recorder)
+		switch {
+		case errors.Is(err, death.ErrNotFound):
+			appx.Err(w, 404, "NOT_FOUND", err)
+			return
+		case errors.Is(err, death.ErrPenComDualControl):
+			appx.Err(w, 403, "PENCOM_DUAL_CONTROL", err)
+			return
+		case err != nil:
+			appx.Err(w, 409, "PENCOM_BAD_STATE", err)
 			return
 		}
-		c, _ = dth.RecordPayout(tenant, id, bc.ID, bc.LedgerEntryID)
-		aud.Append(audit.Record{TenantID: tenant, Actor: approver, Action: "death_claim.approved", EntityType: "death_claim", EntityID: id, After: c})
+		if !in.Approved {
+			aud.Append(audit.Record{TenantID: tenant, Actor: recorder, Action: "death_claim.pencom_rejected", EntityType: "death_claim", EntityID: id, After: c})
+			appx.JSON(w, 200, map[string]any{"claim": c, "payout": map[string]string{"status": "PENCOM_REJECTED"}})
+			return
+		}
+		// PenCom approval is the payout gate (PRA s.8(2)): execute the
+		// payout through the standard benefit clearing path.
+		bc, paid := payoutDeathClaim(w, r, svc, lg, dth, tenant, id, in.CustodianRef)
+		if !paid {
+			return
+		}
+		c, _ = dth.Get(tenant, id)
+		aud.Append(audit.Record{TenantID: tenant, Actor: recorder, Action: "death_claim.pencom_approved", EntityType: "death_claim", EntityID: id, After: c})
 		appx.JSON(w, 200, map[string]any{
 			"claim": c,
 			"payout": map[string]string{
@@ -451,6 +587,67 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 	})
 
 	return mux
+}
+
+// payoutDeathClaim executes the INT-05 payout for a PenCom-cleared (or
+// pre-delegation legacy) death claim: the deceased member's RSA is debited
+// via the shared ledger through the standard benefit clearing path. On
+// failure it writes the error response and returns paid=false; the claim
+// keeps its state so staff can retry (exactly-once via RecordPayout).
+func payoutDeathClaim(w http.ResponseWriter, r *http.Request, svc *benefit.Service, lg *ledger.Ledger, dth *death.Engine, tenant, id, custodianRef string) (*benefit.Claim, bool) {
+	c, ok := dth.Get(tenant, id)
+	if !ok {
+		appx.Err(w, 404, "NOT_FOUND", errS("death claim not found"))
+		return nil, false
+	}
+	if n, rerr := lg.Restore(r.Context(), tenant); rerr != nil {
+		log.Printf("benefit: ledger restore: %v", rerr)
+	} else if n > 0 {
+		log.Printf("benefit: ledger restore: merged %d durable entries", n)
+	}
+	amount := c.AmountKobo
+	if amount <= 0 {
+		amount = lg.Balance(benefit.RSAAccount(c.RSA)) // full RSA balance
+	}
+	bc, err := svc.Submit(tenant, c.RSA, benefit.Death, amount, amount, 0, 0, "death-claim/v1", c.SubmittedBy)
+	if err != nil {
+		appx.Err(w, 422, "PAYOUT_FAILED", err)
+		return nil, false
+	}
+	if _, err := svc.Decide(bc.ID, c.ApprovedBy, true, "death claim "+c.ID+" approved"); err != nil {
+		appx.Err(w, 422, "PAYOUT_FAILED", err)
+		return nil, false
+	}
+	if err := svc.InstructPayment(bc.ID, custodianRef); err != nil {
+		switch {
+		case errors.Is(err, benefit.ErrInsufficientBalance):
+			appx.Err(w, 422, "INSUFFICIENT_BALANCE", err)
+		case errors.Is(err, benefit.ErrBadState):
+			appx.Err(w, 409, "BAD_STATE", err)
+		default:
+			appx.Err(w, 422, "PAYOUT_FAILED", err)
+		}
+		return nil, false
+	}
+	if _, err := dth.RecordPayout(tenant, id, bc.ID, bc.LedgerEntryID); err != nil {
+		switch {
+		case errors.Is(err, death.ErrPenComApprovalRequired):
+			appx.Err(w, 409, "PENCOM_APPROVAL_REQUIRED", err)
+		default:
+			appx.Err(w, 422, "PAYOUT_FAILED", err)
+		}
+		return nil, false
+	}
+	return bc, true
+}
+
+// docTypeName maps the domain DocType onto the wire name used on the
+// PenCom (PenCas) s.8(2) application.
+func docTypeName(dt death.DocType) string {
+	if dt == death.LetterOfAdmin {
+		return "LETTER_OF_ADMIN"
+	}
+	return "WILL_PROBATE"
 }
 
 // requireStaff gates a route to verified staff claims (RequireAuth has
