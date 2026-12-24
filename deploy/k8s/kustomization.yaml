@@ -1,0 +1,32 @@
+# PFAEngine app-tier kustomize root (DR wave 3 expansion).
+#
+#   kubectl apply -k deploy/k8s/
+#
+# Data tier is NOT in this overlay — do not hand-roll StatefulSets. Use
+# operators, which own HA, failover, and (critically for DR) backups:
+#   postgres  -> CloudNativePG: continuous WAL archiving + scheduled base
+#                backups + PITR (docs/DR.md §RPO). Our backup-cronjob.yaml
+#                complements it with portable pg_dump archives.
+#   kafka     -> Strimzi operator (Topic/User CRDs; MirrorMaker2 for DR).
+#   minio     -> MinIO Operator (enable bucket versioning + lifecycle —
+#                docs/DR.md §Object storage).
+#   temporal  -> temporalio Helm chart (own datastore, visibility store).
+#   falkordb / opensearch / ollama: stateful sidecars — Helm charts from
+#   their vendors; they are rebuildable from postgres (docs/DR.md §Rebuild).
+#
+# Network security: install Cilium first, then apply
+# deploy/k8s/cilium/ (zero-trust CNPs + Tetragon) on top of this overlay —
+# see deploy/k8s/cilium/README.md and docs/CILIUM-EBPF.md.
+#
+# Secrets: external-secrets.yaml requires ESO + the vault-backend
+# ClusterSecretStore; apply it only after those exist, or comment it out and
+# create the pfaengine-secrets Secret out-of-band (never commit it).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - base.yaml               # namespace + api-gateway Deployment/Service/HPA
+  - services.yaml           # all other app Deployments + ClusterIP Services
+  - backup-cronjob.yaml     # nightly pg_dump + retention + storage-svc upload
+  - ingress.yaml            # public edge + vendor webhook fan-out
+  - external-secrets.yaml   # ESO contract for the pfaengine-secrets Secret

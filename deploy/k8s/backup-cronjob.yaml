@@ -1,0 +1,69 @@
+# Backup CronJob (DR wave 3) — runs scripts/backup.sh on a schedule.
+# The image is deploy/backup.Dockerfile (postgres:16-alpine + the two
+# scripts). In k8s the native CronJob replaces the image's embedded crond —
+# BACKUP_CRON here must match the compose BACKUP_CRON (default 02:17 UTC).
+#
+# DATABASE_URL points at the operator-managed Postgres primary (CloudNativePG
+# rw Service in production). For a zero-load primary, point this at the
+# CloudNativePG replica Service instead — pg_dump is snapshot-consistent.
+#
+# DR posture: the local /backups PVC is the fast copy; STORAGE_SVC_URL +
+# STORAGE_SVC_TOKEN (via the shared pfaengine-secrets Secret) push the
+# archive to the OpenDAL gateway (MinIO/S3) as the off-box copy. Restore
+# drills run scripts/restore-verify.sh from the same image — docs/DR.md.
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: backupdata
+  namespace: pfaengine
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 50Gi # size for RETENTION_DAYS of daily dumps + WAL base copies
+  # storageClassName: <your-class> # EKS: ebs-sc / gp3; on-prem: ceph-rbd/longhorn
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup
+  namespace: pfaengine
+spec:
+  schedule: "17 2 * * *" # 02:17 UTC daily — keep in sync with compose BACKUP_CRON
+  concurrencyPolicy: Forbid # never overlap two dumps
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600 # a dump taking >1h is itself an incident
+      template:
+        metadata:
+          labels: { app: backup } # Cilium: backup-egress policy in cilium/network-policies.yaml
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: backup
+              image: ghcr.io/munisp/pfaengine/backup:v1.0.0 # deploy/backup.Dockerfile
+              command: ["/usr/local/bin/backup.sh"]
+              env:
+                - { name: BACKUP_DIR, value: /backups }
+                - { name: RETENTION_DAYS, value: "14" }
+              envFrom:
+                # DATABASE_URL (superuser or pg_read_all_data role) +
+                # STORAGE_SVC_URL/STORAGE_SVC_TOKEN come from the shared
+                # ESO-materialised Secret — never literals here.
+                - secretRef: { name: pfaengine-secrets }
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 10001
+                allowPrivilegeEscalation: false
+              resources:
+                requests: { cpu: 100m, memory: 256Mi }
+                limits: { cpu: "1", memory: 1Gi }
+              volumeMounts:
+                - { name: backupdata, mountPath: /backups }
+          volumes:
+            - name: backupdata
+              persistentVolumeClaim: { claimName: backupdata }

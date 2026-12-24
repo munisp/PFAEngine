@@ -116,6 +116,13 @@ services:
 
   api-gateway:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: api-gateway } }
+    environment:
+      # Wave 3 — edge TLS (docs/TLS.md). Generate dev certs:
+      # bash scripts/gen-dev-certs.sh
+      TLS_CERT_FILE: /certs/dev-cert.pem
+      TLS_KEY_FILE: /certs/dev-key.pem
+      KAFKA_BROKERS: kafka:9092
+    volumes: ["./dev-certs:/certs:ro"]
     ports: ["8080:8080"]
     depends_on:
       postgres:
@@ -389,6 +396,10 @@ services:
     environment:
       KYC_SERVICE_URL: http://kyc-service:8105
       OLLAMA_URL: http://ollama:11434
+      # Wave 3 — sidecar bearer tokens (docs/TLS.md):
+      KYC_SERVICE_TOKEN: ${KYC_SERVICE_TOKEN:?set KYC_SERVICE_TOKEN in .env}
+      # ML_SCORE_URL: http://ml-serve:8077
+      # ML_SERVICE_TOKEN: ${ML_SERVICE_TOKEN:?set ML_SERVICE_TOKEN in .env}
       # Gap 2 — live vendor adapters (leave unset for mock/dev mode):
       # SMILE_ID_PARTNER_ID / SMILE_ID_API_KEY / SMILE_ID_BASE_URL
       # DOJAH_APP_ID / DOJAH_SECRET_KEY / DOJAH_BASE_URL
@@ -451,6 +462,8 @@ services:
       dockerfile: deploy/kyc-service.Dockerfile
     environment:
       PORT: "8105"
+      KYC_SERVICE_TOKEN: ${KYC_SERVICE_TOKEN:?set KYC_SERVICE_TOKEN in .env}
+      # KYC_AUTH_REQUIRED: "true"  # or ENV=production — fail-closed without token
       # Optional VLM cross-validation pass (MiniCPM-V / Qwen2.5-VL on the
       # shared ollama service). VLM-extracted digits are only accepted when
       # they also appear in the PaddleOCR text (never trusted unverified).
@@ -466,6 +479,9 @@ services:
       dockerfile: deploy/ml-serve.Dockerfile
     environment:
       ML_REGISTRY_ROOT: /models
+      # Wave 3 — bearer auth on /score, /reload, /registry (docs/TLS.md):
+      ML_SERVICE_TOKEN: ${ML_SERVICE_TOKEN:?set ML_SERVICE_TOKEN in .env}
+      # ML_AUTH_REQUIRED: "true"  # or ENV=production — fail-closed without token
     volumes: ["mlmodels:/models"]
     ports: ["8077:8077"]
 
@@ -644,6 +660,44 @@ services:
     restart: unless-stopped
 
   # ---- Temporal durable worker (cmd/worker, §7.1) ----
+  # ---- Wave 3: operations scheduler (cmd/scheduler, docs/COMPLETION.md) ----
+  scheduler:
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: scheduler } }
+    environment:
+      MEMBER_SVC_URL: http://member-svc:8096
+      # Staff-role bearer token minted by identity (authn RoleOps/Compliance);
+      # job routes are claims-gated. In AUTH_DEV_MODE dev only it may be left
+      # empty (scheduler sends X-Actor/X-Actor-Role dev bridge headers).
+      SCHEDULER_TOKEN: ${SCHEDULER_TOKEN:?set SCHEDULER_TOKEN in .env}
+      SCHED_TENANT_ID: ${SCHED_TENANT_ID:-default}
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
+      # Optional cron overrides (standard 5-field specs):
+      # SCHED_RETIREE_CAMPAIGN / SCHED_RETIREE_PAYROLL / SCHED_STATEMENTS /
+      # SCHED_AUDIT_VERIFY / SCHED_PENALTIES / SCHED_ANALYTICS_REFRESH
+      # ANALYTICS_REFRESH_CMD: "python /app/analytics/run.py --incremental"
+    ports: ["8098:8098"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      migrate:  { condition: service_completed_successfully }
+      member-svc: { condition: service_started }
+
+  # ---- Wave 3: backup sidecar (scripts/backup.sh, docs/DR.md) ----
+  backup:
+    build: { context: .., dockerfile: deploy/backup.Dockerfile }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      BACKUP_DIR: /backups
+      RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      BACKUP_CRON: ${BACKUP_CRON:-17 2 * * *}
+      # optional off-box copy via the OpenDAL gateway:
+      # STORAGE_SVC_URL: http://storage-svc:8110
+      # STORAGE_SVC_TOKEN: ${STORAGE_SVC_TOKEN}
+    volumes: ["backupdata:/backups"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+
   worker:
     # Polls the pfaengine-core task queue for transfer/claim/liveness-
     # campaign workflows. Headless poller: no ports, no HTTP healthcheck.
@@ -683,3 +737,4 @@ volumes:
   lakedata:
   grafanadata:
   storage-data:
+  backupdata:

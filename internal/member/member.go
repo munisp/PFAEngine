@@ -207,6 +207,21 @@ func (r *Registry) SetCategory(personID string, c Category) error {
 	return nil
 }
 
+// ListPersons returns the tenant's registered persons (any lifecycle
+// category) — used by the scheduled statement-generation job to iterate
+// the member registry.
+func (r *Registry) ListPersons(tenantID string) []*Person {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []*Person
+	for _, p := range r.persons {
+		if p.TenantID == tenantID {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func (r *Registry) List(tenantID string) []*RSA {
 	r.mu.Lock()
 	defer r.mu.Unlock()

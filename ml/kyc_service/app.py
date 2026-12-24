@@ -19,8 +19,14 @@ Architecture (openKYC/Ballerine-inspired, assembled from license-clean OSS):
 Fail-closed contract: every endpoint returns {"ok": false, ...} on any
 error or missing model — the Go caller falls back to manual review.
 
+Auth: all endpoints except /healthz require "Authorization: Bearer
+$KYC_SERVICE_TOKEN" when that env var is set (production requirement under
+NDPA — these endpoints process biometric data). Unset = dev mode with a
+loud warning; KYC_AUTH_REQUIRED=true or ENV=production with no token
+refuses to start (fail-closed).
+
 Endpoints:
-  GET  /healthz
+  GET  /healthz           (public)
   POST /ocr            {"image_b64": ...}                     → texts/boxes
   POST /parse          {"doc_b64": ..., "filename": ...}      → docling text
   POST /extract        {"image_b64":..., "doc_type":...}      → fields JSON
@@ -29,6 +35,7 @@ Endpoints:
 """
 
 import base64
+import hmac
 import io
 import json
 import os
@@ -40,6 +47,45 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MODELS_DIR = os.environ.get("KYC_MODELS_DIR", os.path.join(os.path.dirname(__file__), "weights"))
 MAX_BODY = 20 << 20  # 20MB
+
+# ---------------------------------------------------------------- bearer auth (NDPA: biometric endpoints must never be anonymous)
+#
+# Every endpoint except GET /healthz requires "Authorization: Bearer
+# $KYC_SERVICE_TOKEN" when the token is configured. The Go callers
+# (internal/ekyc) read the same env var. Dev mode (token unset) leaves the
+# sidecar open with a loud startup warning; production must fail closed.
+TOKEN_ENV = "KYC_SERVICE_TOKEN"
+
+
+def _auth_required():
+    return (os.environ.get("KYC_AUTH_REQUIRED", "").lower() == "true"
+            or os.environ.get("ENV", "").lower() == "production")
+
+
+def _auth_or_exit():
+    """Startup gate: fail closed when auth is mandatory but unconfigured."""
+    if os.environ.get(TOKEN_ENV, ""):
+        print("kyc_service: bearer auth ENABLED (KYC_SERVICE_TOKEN set)", flush=True)
+        return
+    if _auth_required():
+        print("kyc_service: FATAL: KYC_SERVICE_TOKEN is unset but auth is "
+              "required (KYC_AUTH_REQUIRED=true or ENV=production); "
+              "refusing to start", file=sys.stderr, flush=True)
+        sys.exit(1)
+    print("kyc_service: WARNING: KYC_SERVICE_TOKEN unset — all endpoints are "
+          "UNAUTHENTICATED (dev mode only; biometric data requires auth in "
+          "production)", flush=True)
+
+
+def _authorized(headers):
+    """True when no token is configured (dev) or the bearer token matches."""
+    token = os.environ.get(TOKEN_ENV, "")
+    if not token:
+        return True
+    h = headers.get("Authorization", "")
+    if not h.startswith("Bearer "):
+        return False
+    return hmac.compare_digest(h[len("Bearer "):].strip(), token)
 
 # ---------------------------------------------------------------- lazily loaded engines
 _ocr = None
@@ -350,10 +396,16 @@ class Handler(BaseHTTPRequestHandler):
                                  "minifasnet_v1se": os.path.exists(os.path.join(MODELS_DIR, "MiniFASNetV1SE.onnx")),
                              }})
             return
+        if not _authorized(self.headers):
+            self._send(401, {"ok": False, "error": "unauthorized: bearer token required"})
+            return
         self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
         t0 = time.time()
+        if not _authorized(self.headers):
+            self._send(401, {"ok": False, "error": "unauthorized: bearer token required"})
+            return
         try:
             body = self._body()
             if self.path == "/ocr":
@@ -378,6 +430,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    _auth_or_exit()
     port = int(os.environ.get("PORT", "8105"))
     print(f"kyc_service listening on :{port} (models: {MODELS_DIR})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

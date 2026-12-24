@@ -80,17 +80,25 @@ func (s *Store) Append(r Record) Event {
 
 // Verify recomputes the whole chain (run nightly, SC-02).
 func (s *Store) Verify() error {
+	_, err := s.VerifyAt()
+	return err
+}
+
+// VerifyAt recomputes the whole chain like Verify but reports the index of
+// the first corrupt entry (-1 when the chain is intact) so operators and
+// the audit-verify job can point at the tamper evidence without a rescan.
+func (s *Store) VerifyAt() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev := ""
 	for i := range s.events {
 		e := &s.events[i]
 		if e.PrevHash != prev || e.Hash != computeHash(prev, e) {
-			return fmt.Errorf("%w at seq %d", ErrChainBroken, e.Seq)
+			return i, fmt.Errorf("%w at seq %d", ErrChainBroken, e.Seq)
 		}
 		prev = e.Hash
 	}
-	return nil
+	return -1, nil
 }
 
 // Events returns the chain (for inspection/replay).

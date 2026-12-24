@@ -204,7 +204,9 @@ func (s *Server) Run() error {
 	errCh := make(chan error, 1)
 	go func() {
 		log.Printf("[%s] listening on %s", s.name, s.srv.Addr)
-		errCh <- s.srv.ListenAndServe()
+		// TLS when TLS_CERT_FILE/TLS_KEY_FILE are set, plaintext (dev,
+		// loud warning) otherwise — see tls.go and docs/TLS.md.
+		errCh <- s.listenAndServe()
 	}()
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)

@@ -32,6 +32,19 @@ spec:
           readinessProbe: { httpGet: { path: /readyz, port: 8080 } }
           livenessProbe: { httpGet: { path: /healthz, port: 8080 } }
 ---
+# ClusterIP Service for the gateway (in-cluster edge target; the public
+# entrypoint is the Ingress in ingress.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: api-gateway }
+  ports:
+    - { name: http, port: 8080, targetPort: 8080 }
+---
 # HPA: linear scale-out per service (NFR-03: 1M+ RSAs)
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/money"
 )
 
@@ -49,9 +50,21 @@ type Register struct {
 	retirees map[string]*Retiree
 	runs     []PayrollRun
 	seq      int
+	bus      events.Publisher // nil = no-op (SetBus)
 }
 
 func NewRegister() *Register { return &Register{retirees: map[string]*Retiree{}} }
+
+// SetBus attaches the event backbone (nil-safe no-op). The liveness
+// campaign emits retiree.suspended for every newly suspended retiree and
+// retiree.liveness.due for every retiree entering the grace window;
+// RecordLiveness emits retiree.liveness.completed. Envelopes carry RSA IDs
+// and statuses only.
+func (r *Register) SetBus(b events.Publisher) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bus = b
+}
 
 func (r *Register) Enroll(tenantID, rsaID string, monthly money.Kobo, bankRef string, verifiedAt time.Time) *Retiree {
 	r.mu.Lock()
@@ -68,14 +81,22 @@ func (r *Register) Enroll(tenantID, rsaID string, monthly money.Kobo, bankRef st
 // RecordLiveness resets the 12-month clock on a successful check.
 func (r *Register) RecordLiveness(rsaID string, at time.Time) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	rt, ok := r.retirees[rsaID]
 	if !ok {
+		r.mu.Unlock()
 		return false
 	}
 	rt.LastLivenessAt = at
 	rt.NextLivenessDue = at.AddDate(1, 0, 0)
 	rt.Status = "ACTIVE"
+	tenantID := rt.TenantID
+	bus := r.bus
+	r.mu.Unlock()
+	if bus != nil {
+		bus.Publish(events.New(events.TopicLivenessCompleted, tenantID, rsaID, "retiree", map[string]any{
+			"rsa_id": rsaID, "status": "ACTIVE",
+		}))
+	}
 	return true
 }
 
@@ -122,7 +143,7 @@ func (r *Register) NOKNotifications(tenantID string, now time.Time) []string {
 // Returns (dueSoon, suspended) RSA IDs for notification and payroll gating.
 func (r *Register) Campaign(tenantID string, now time.Time) (dueSoon, suspended []string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	var envs []events.Envelope
 	for _, rt := range r.retirees {
 		if rt.TenantID != tenantID {
 			continue
@@ -133,10 +154,26 @@ func (r *Register) Campaign(tenantID string, now time.Time) (dueSoon, suspended 
 			if rt.Status != "SUSPENDED" {
 				rt.Status = "SUSPENDED"
 				suspended = append(suspended, rt.RSAID)
+				envs = append(envs, events.New(events.TopicRetireeSuspended, tenantID, rt.RSAID, "retiree", map[string]any{
+					"rsa_id": rt.RSAID, "status": "SUSPENDED",
+				}))
 			}
 		case now.After(rt.NextLivenessDue):
+			if rt.Status != "GRACE" {
+				envs = append(envs, events.New(events.TopicLivenessDue, tenantID, rt.RSAID, "retiree", map[string]any{
+					"rsa_id": rt.RSAID, "status": "GRACE",
+					"next_liveness_due": rt.NextLivenessDue,
+				}))
+			}
 			rt.Status = "GRACE"
 			dueSoon = append(dueSoon, rt.RSAID)
+		}
+	}
+	bus := r.bus
+	r.mu.Unlock()
+	if bus != nil {
+		for _, ev := range envs {
+			bus.Publish(ev)
 		}
 	}
 	return dueSoon, suspended
@@ -160,6 +197,20 @@ func (r *Register) RunPayroll(tenantID, period string, now time.Time) PayrollRun
 	}
 	r.runs = append(r.runs, run)
 	return run
+}
+
+// List returns a snapshot of the tenant's retirees (any status) so
+// schedulers and job routes can reconcile payroll paid/skipped counts.
+func (r *Register) List(tenantID string) []Retiree {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []Retiree
+	for _, rt := range r.retirees {
+		if rt.TenantID == tenantID {
+			out = append(out, *rt)
+		}
+	}
+	return out
 }
 
 func (r *Register) Get(rsaID string) (*Retiree, bool) {

@@ -1,0 +1,56 @@
+# Public ingress (DR wave 3 expansion).
+#
+# cert-manager annotation is a PLACEHOLDER: create the ClusterIssuer
+# (letsencrypt-prod / internal CA per docs/SECURITY.md) before applying.
+# The TLS cert Secret (pfaengine-tls) is minted by cert-manager, never
+# committed.
+#
+# Vendor webhook fan-out (bypasses the gateway because the vendor gateways
+# POST to fixed public paths):
+#   /webhooks/whatsapp     -> notification:8089 (Meta Cloud API challenge +
+#                           inbound deliveries; signature-verified app-side,
+#                           fail-closed on WHATSAPP_APP_SECRET — cmd/notification)
+#   /api/v1/ussd/callback  -> member-svc:8096   (Africa's Talking USSD
+#                           session callback — cmd/member-svc/ussd.go)
+#   everything else        -> api-gateway:8080  (incl. POST /v1/webhooks,
+#                           the platform's own webhook registration API)
+#
+# Network: cilium/network-policies.yaml (ingress-controller-webhooks) opens
+# notification:8089 + member-svc:8096 to the ingress-controller namespace;
+# everything else stays behind default-deny.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pfaengine
+  namespace: pfaengine
+  annotations:
+    # PLACEHOLDER — replace with the real issuer and ingress class:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/limit-rps: "50"
+spec:
+  ingressClassName: nginx # PLACEHOLDER: traefik on k3s / alb on EKS
+  tls:
+    - hosts: [api.pfaengine.example.com] # PLACEHOLDER hostname
+      secretName: pfaengine-tls
+  rules:
+    - host: api.pfaengine.example.com # PLACEHOLDER hostname
+      http:
+        paths:
+          - path: /webhooks/whatsapp
+            pathType: Exact
+            backend:
+              service:
+                name: notification
+                port: { number: 8089 }
+          - path: /api/v1/ussd/callback
+            pathType: Exact
+            backend:
+              service:
+                name: member-svc
+                port: { number: 8096 }
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway
+                port: { number: 8080 }

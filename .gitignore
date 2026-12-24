@@ -9,6 +9,8 @@ dist/
 
 # build artifacts
 /member-svc
+/api-gateway
+/scheduler
 /migrate
 __pycache__/
 *.pyc
@@ -18,3 +20,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+
+# dev TLS material minted by scripts/gen-dev-certs.sh — keys must never be committed
+deploy/dev-certs/
+*.key

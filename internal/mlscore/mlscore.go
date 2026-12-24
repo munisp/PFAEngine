@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"time"
 )
 
@@ -41,14 +42,25 @@ type ScoreResponse struct {
 }
 
 type Client struct {
-	base string
-	hc   *http.Client
+	base  string
+	token string
+	hc    *http.Client
 }
 
 // New builds a client; timeout of 800ms keeps ML scoring off the critical
-// path latency budget.
+// path latency budget. The shared-secret bearer token is read from
+// ML_SERVICE_TOKEN at construction time and sent on every call (the
+// sidecar enforces it; an empty token means both sides are in dev mode).
 func New(base string) *Client {
-	return &Client{base: base, hc: &http.Client{Timeout: 800 * time.Millisecond}}
+	return &Client{base: base, token: os.Getenv("ML_SERVICE_TOKEN"),
+		hc: &http.Client{Timeout: 800 * time.Millisecond}}
+}
+
+// authorize attaches the sidecar bearer token, when configured.
+func (c *Client) authorize(req *http.Request) {
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 }
 
 // Score returns the fusion model's fraud probability for txn.
@@ -63,6 +75,7 @@ func (c *Client) Score(ctx context.Context, memberID string, txn Txn, history []
 		return ScoreResponse{}, false
 	}
 	req.Header.Set("Content-Type", "application/json")
+	c.authorize(req)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return ScoreResponse{}, false
@@ -87,6 +100,7 @@ func (c *Client) Health(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	c.authorize(req)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return "", err

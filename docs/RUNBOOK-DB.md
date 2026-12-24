@@ -147,9 +147,25 @@ RESET ROLE;
 
 ## Backup / restore / PITR
 
-Point-in-time recovery (WAL archiving + `restore_command`) is delivered by
-the Wave-3 backup workstream — see the backup/PITR runbook when it lands.
-Until then, treat `pgdata` volume snapshots as crash-consistent backups
-only. Note for PITR design: WORM triggers are replayed during WAL redo
-like any other DDL/DML, so a restored cluster retains enforcement; a
-base backup taken before 0013 must have migrations re-applied.
+Nightly `pg_dump -Fc` backups + quarterly restore drills are live since the
+Wave-3 DR workstream — **the full procedure, RPO/RTO targets, and fidelity
+matrix are in [DR.md](DR.md)**. Tooling: `scripts/backup.sh` (cron via
+`deploy/backup.Dockerfile` / `deploy/k8s/backup-cronjob.yaml`) and
+`scripts/restore-verify.sh` (restore + per-table row-count verification
+against the backup-time manifest). `pgdata` volume snapshots remain
+crash-consistent fallbacks only.
+
+### Restore summary (details in DR.md §Restore drill)
+
+1. Provision a scratch cluster/database — never restore over production.
+2. `scripts/restore-verify.sh <archive> <target-DSN>` — verifies the sha256
+   sidecar, restores (`pg_restore` for `.dump`, replay for `.sql.gz`), and
+   compares per-table row counts to the manifest; exit non-zero on mismatch.
+3. COPY-mode fallback archives carry PKs/data only: re-apply
+   `db/migrations/*.sql` afterwards to restore triggers, indexes and
+   functions. WORM triggers are replayed during WAL redo like any other
+   DDL/DML, so a PITR-restored cluster retains enforcement; a base backup
+   taken before 0013 must have migrations re-applied.
+
+Point-in-time recovery (WAL archiving + `restore_command`) setup notes are
+in DR.md §"Optional: WAL archiving" (RPO ~5 min target).

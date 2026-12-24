@@ -901,6 +901,37 @@ paths:
       parameters:
         - { name: period, in: query, schema: { type: string, example: "2026-11" } }
       responses: { '200': { description: Default report (employer, due date, days late, amount due, penalty, status) }, '403': { description: Staff role required } }
+  /v1/jobs/retiree-campaign:
+    post:
+      summary: "Scheduler job: FR-108 retiree liveness campaign (12mo + 3mo grace → SUSPENDED transitions, FR-513 NOK notify list)"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with due_soon/suspended/NOK counts" }, '403': { description: Staff role required } }
+  /v1/jobs/retiree-payroll-run:
+    post:
+      summary: "Scheduler job: FR-403 monthly pension payroll (SUSPENDED retirees gated out, integer kobo)"
+      tags: [Jobs]
+      parameters:
+        - { name: period, in: query, schema: { type: string, example: "2026-11" } }
+      responses: { '200': { description: "{job, started_at, summary} with paid/skipped counts + total kobo" }, '400': { description: Bad period }, '403': { description: Staff role required } }
+  /v1/jobs/statements-generate:
+    post:
+      summary: "Scheduler job: batch FR-501 statement generation for all tenant members; idempotent per (member, period)"
+      tags: [Jobs]
+      parameters:
+        - { name: period, in: query, schema: { type: string, example: "2026-11" } }
+      responses: { '200': { description: "{job, started_at, summary} with generated/skipped/failure counts" }, '400': { description: Bad period }, '403': { description: Staff role required } }
+  /v1/jobs/audit-verify:
+    post:
+      summary: "Scheduler job: SC-02 WORM audit-chain verification; on a break returns first_bad_index and opens a P1 compliance case"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with ok/entries/first_bad_index" }, '403': { description: Staff role required } }
+  /v1/jobs/penalties-accrue:
+    post:
+      summary: "Scheduler job: PRA s.11 late-remittance penalty accrual trigger (BR-12); idempotent monthly increments"
+      tags: [Jobs]
+      parameters:
+        - { name: period, in: query, schema: { type: string, example: "2026-11" } }
+      responses: { '200': { description: "{job, started_at, summary} with employers/charges_posted/totals in kobo" }, '400': { description: Bad period }, '403': { description: Staff role required } }
   /v1/geo/branches/nearest:
     get:
       summary: "Geo: nearest branches by lat/lng (PostGIS KNN, haversine fallback)"

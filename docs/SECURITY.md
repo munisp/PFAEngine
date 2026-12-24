@@ -18,6 +18,34 @@ export, and tenant isolation.
 
 All errors use the canonical envelope `{"error", "code"}`.
 
+## Transport security (TLS)
+
+Full model and rotation runbook: **docs/TLS.md**. Summary:
+
+- **Edge:** every `httpsrv`-based service (api-gateway, member-svc) serves
+  HTTPS when `TLS_CERT_FILE`/`TLS_KEY_FILE` are set (TLS 1.2+ floor,
+  `internal/httpsrv/tls.go`); plaintext with a loud warning is a dev-only
+  fallback. Dev certs come from `scripts/gen-dev-certs.sh` (self-signed,
+  SANs `localhost`/`*.localhost`/`host.docker.internal`/`gateway`, 825
+  days, output git-ignored). Production terminates TLS at the k8s Ingress
+  (`deploy/k8s/ingress.yaml`) with cert-manager/Let's Encrypt, or at a
+  cloud NLB/ALB with ACM; the gateway can additionally mount the same
+  Secret for defence in depth.
+- **East-west:** in-cluster HTTP runs behind Cilium WireGuard transparent
+  encryption (enabled in `deploy/k8s/cilium/values.yaml`) plus default-deny
+  NetworkPolicies; Hubble flow logs are the NDPA audit evidence.
+- **Biometric/ML sidecars:** kyc-service (:8105) and ml-serve (:8077)
+  require `Authorization: Bearer $KYC_SERVICE_TOKEN` /
+  `Bearer $ML_SERVICE_TOKEN` on every route except `/healthz`
+  (constant-time compare, 401 JSON envelope otherwise). With
+  `KYC_AUTH_REQUIRED`/`ML_AUTH_REQUIRED=true` or `ENV=production` and no
+  token configured, the sidecars **refuse to start** (fail-closed); unset
+  in dev they start with a loud warning. The Go clients (`internal/ekyc`,
+  `internal/mlscore`) read the same env vars and send the token on every
+  call; a 401 fails closed (manual review / rules-engine fallback).
+- **Grafana → Postgres:** datasource `sslmode` is `disable` in-cluster;
+  use `require`/`verify-full` against TLS-enabled Postgres.
+
 ## Authentication flow
 
 - `internal/authn` issues HMAC-SHA256-signed session tokens only after

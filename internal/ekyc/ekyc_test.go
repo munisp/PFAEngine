@@ -3,6 +3,8 @@ package ekyc
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -409,5 +411,76 @@ func TestChallengeReissueInvalidatesPrior(t *testing.T) {
 	s, err = e.SubmitChallengeResponse("t1", s.ID, v2.ID, v2.Nonce, passAll(v2, 0.9), "t")
 	if err != nil || !s.ChallengePassed {
 		t.Fatalf("fresh challenge should pass, got %+v err=%v", s, err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar bearer-token auth (Wave 3 transport security)
+// ---------------------------------------------------------------------------
+
+func TestClientSendsBearerToken(t *testing.T) {
+	t.Setenv("KYC_SERVICE_TOKEN", "sidecar-secret")
+	var gotAuth, gotHealthAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/extract":
+			gotAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok": true, "fields": {}, "confidence": 0.9}`))
+		case "/healthz":
+			gotHealthAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok": true, "models_present": {}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	if _, err := c.Extract(context.Background(), "aW1hZ2U=", false); err != nil {
+		t.Fatal(err)
+	}
+	if gotAuth != "Bearer sidecar-secret" {
+		t.Fatalf("extract Authorization = %q", gotAuth)
+	}
+	if _, err := c.Health(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if gotHealthAuth != "Bearer sidecar-secret" {
+		t.Fatalf("healthz Authorization = %q", gotHealthAuth)
+	}
+}
+
+func TestClientNoTokenSendsNoAuthHeader(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok": true, "fields": {}, "confidence": 0.9}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	if _, err := c.Extract(context.Background(), "aW1hZ2U=", false); err != nil {
+		t.Fatal(err)
+	}
+	if gotAuth != "" {
+		t.Fatalf("dev-mode client must not send Authorization, got %q", gotAuth)
+	}
+}
+
+func TestClientUnauthorizedFailsClosed(t *testing.T) {
+	t.Setenv("KYC_SERVICE_TOKEN", "wrong")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"ok": false, "error": "unauthorized"}`))
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL)
+	if _, err := c.Extract(context.Background(), "aW1hZ2U=", false); err == nil {
+		t.Fatal("401 sidecar response must surface as an error (fail-closed)")
 	}
 }

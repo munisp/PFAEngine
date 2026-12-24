@@ -6,17 +6,22 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/httpsrv"
+	"github.com/munisp/pfaengine/internal/stream"
 	"github.com/munisp/pfaengine/internal/webhk"
 )
 
@@ -135,12 +140,26 @@ func main() {
 	}
 	verifier := authn.NewVerifier(signingSecret)
 
+	// Event backbone (AR-01): the four topics the gateway fans out to
+	// tenant webhooks. With KAFKA_BROKERS set, stream consumers drive
+	// dispatch (lazy connect, retry-with-backoff — a down broker at boot
+	// only warns); otherwise the in-process bus is used (dev/tests).
 	bus := events.NewBus()
-	disp := webhk.NewDispatcher(nil) // nil sender = log-only mode
-	bus.Subscribe(events.TopicContributionPosted, func(e events.Envelope) { disp.Dispatch(e) })
-	bus.Subscribe(events.TopicKYCVerified, func(e events.Envelope) { disp.Dispatch(e) })
-	bus.Subscribe(events.TopicClaimDecided, func(e events.Envelope) { disp.Dispatch(e) })
-	bus.Subscribe(events.TopicTransferStateChanged, func(e events.Envelope) { disp.Dispatch(e) })
+	disp := webhk.NewDispatcher(nil) // nil = production HMAC-signed HTTP sender
+	brokers := httpsrv.Getenv("KAFKA_BROKERS", "")
+	var kafkaPub *stream.Publisher
+	if brokers != "" {
+		kafkaPub = stream.NewPublisher(brokers)
+		defer kafkaPub.Close()
+		log.Printf("api-gateway: KAFKA_BROKERS set — consuming %d topics for webhook dispatch", len(dispatchedTopics))
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		for _, t := range dispatchedTopics {
+			stream.Subscribe(ctx, brokers, t, "api-gateway", func(e events.Envelope) { disp.Dispatch(e) })
+		}
+	} else {
+		wireDispatch(bus, disp)
+	}
 	limiter := newBucket(50, 100)
 
 	mux := http.NewServeMux()
@@ -171,7 +190,8 @@ func main() {
 	tenantMux.HandleFunc("GET /v1/webhooks/deliveries", func(w http.ResponseWriter, r *http.Request) {
 		appx.JSON(w, 200, disp.Deliveries())
 	})
-	// Dev event ingress (in production: Kafka consumers drive dispatch).
+	// Dev event ingress: publishes onto the configured backbone (Kafka in
+	// production, in-process bus in dev).
 	tenantMux.HandleFunc("POST /v1/events", func(w http.ResponseWriter, r *http.Request) {
 		var e events.Envelope
 		if err := appx.Decode(r, &e); err != nil {
@@ -179,7 +199,16 @@ func main() {
 			return
 		}
 		e.TenantID = appx.TenantOf(r)
-		bus.Publish(e)
+		if kafkaPub != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			if err := kafkaPub.Publish(ctx, e); err != nil {
+				appx.Err(w, http.StatusBadGateway, "EVENT_BUS_UNAVAILABLE", err)
+				return
+			}
+		} else {
+			bus.Publish(e)
+		}
 		appx.JSON(w, 202, map[string]string{"status": "published"})
 	})
 	mux.Handle("/v1/", httpsrv.Tenant(rateLimited(limiter, tenantMux)))
@@ -194,6 +223,24 @@ func main() {
 	srv := httpsrv.New("api-gateway", ":"+httpsrv.Getenv("PORT", "8080"), handler,
 		httpsrv.WithReady(allReady(bs)))
 	log.Fatal(srv.Run())
+}
+
+// dispatchedTopics are the backbone topics the gateway fans out to tenant
+// webhooks (Kafka consumer group "api-gateway" in production, in-process
+// bus subscriptions in dev).
+var dispatchedTopics = []string{
+	events.TopicContributionPosted,
+	events.TopicKYCVerified,
+	events.TopicClaimDecided,
+	events.TopicTransferStateChanged,
+}
+
+// wireDispatch subscribes the webhook dispatcher to the dispatched topics
+// on the in-process bus (dev mode; Kafka consumers do the same in prod).
+func wireDispatch(bus *events.Bus, disp *webhk.Dispatcher) {
+	for _, t := range dispatchedTopics {
+		bus.Subscribe(t, func(e events.Envelope) { disp.Dispatch(e) })
+	}
 }
 
 // Routes returns the gateway's route table for the OpenAPI contract test:

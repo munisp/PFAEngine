@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/casemgmt"
+	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/persist"
 )
 
@@ -69,11 +70,23 @@ type Engine struct {
 	seq   int
 	cases *casemgmt.Engine // nil-tolerant (unit tests without casemgmt)
 	sink  persist.Sink     // nil in pure in-memory mode
+	bus   events.Publisher // nil = no-op (SetBus)
 }
 
 // New wires the engine to the case engine (may be nil in tests).
 func New(cases *casemgmt.Engine) *Engine {
 	return &Engine{docs: map[string]*Document{}, cases: cases}
+}
+
+// SetBus attaches the event backbone (nil-safe no-op). Review emits
+// kyc.verified when a document is approved — the closest canonical topic
+// (document verification is the KYC evidence path); rejections and
+// submissions are silent (no canonical topic). Envelopes carry IDs and
+// statuses only, never document content.
+func (e *Engine) SetBus(b events.Publisher) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.bus = b
 }
 
 // AttachSink wires write-through snapshot persistence (NFR-10).
@@ -159,6 +172,7 @@ func (e *Engine) Review(tenantID, id, reviewer string, approve bool, note string
 	}
 	caseID := d.CaseID
 	out := *d
+	bus := e.bus
 	e.mu.Unlock()
 
 	if e.cases != nil && caseID != "" {
@@ -167,6 +181,12 @@ func (e *Engine) Review(tenantID, id, reviewer string, approve bool, note string
 			code = "REJECTED"
 		}
 		_, _ = e.cases.Resolve(tenantID, caseID, fmt.Sprintf("Document %s: %s", d.Kind, note), code, reviewer)
+	}
+	if bus != nil && out.Status == Approved {
+		bus.Publish(events.New(events.TopicKYCVerified, out.TenantID, out.ID, reviewer, map[string]any{
+			"member_id": out.MemberID, "document_id": out.ID,
+			"kind": string(out.Kind), "status": string(out.Status),
+		}))
 	}
 	persist.Save(e.sink, "docupload.doc", tenantID, out.ID, out)
 	return out, nil

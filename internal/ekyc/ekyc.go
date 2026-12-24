@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/munisp/pfaengine/internal/casemgmt"
 	"github.com/munisp/pfaengine/internal/docupload"
+	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/kyc"
 	"github.com/munisp/pfaengine/internal/liveness"
 	"github.com/munisp/pfaengine/internal/persist"
@@ -87,15 +89,28 @@ type DocIntel interface {
 
 // Client is a fail-closed HTTP client for the Python kyc-service sidecar.
 type Client struct {
-	base string
-	hc   *http.Client
+	base  string
+	token string
+	hc    *http.Client
 }
 
 // NewClient builds a client; an empty baseURL disables it (Enabled()==false).
+// The shared-secret bearer token is read from KYC_SERVICE_TOKEN at
+// construction time and sent on every call (the sidecar enforces it; an
+// empty token means both sides are in dev mode). Rotate by restarting with
+// a new env value.
 func NewClient(baseURL string) *Client {
 	return &Client{
-		base: strings.TrimRight(baseURL, "/"),
-		hc:   &http.Client{Timeout: 90 * time.Second},
+		base:  strings.TrimRight(baseURL, "/"),
+		token: os.Getenv("KYC_SERVICE_TOKEN"),
+		hc:    &http.Client{Timeout: 90 * time.Second},
+	}
+}
+
+// authorize attaches the sidecar bearer token, when configured.
+func (c *Client) authorize(req *http.Request) {
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 }
 
@@ -111,6 +126,7 @@ func (c *Client) call(ctx context.Context, path string, payload any) (map[string
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	c.authorize(req)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("ekyc: kyc-service unreachable: %w", err)
@@ -202,6 +218,7 @@ func (c *Client) Health(ctx context.Context) (HealthResult, error) {
 	if err != nil {
 		return HealthResult{}, err
 	}
+	c.authorize(req)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return HealthResult{OK: false}, err
@@ -344,6 +361,7 @@ type Engine struct {
 	// challenge passes.
 	liveness         *liveness.Engine
 	requireChallenge bool
+	bus              events.Publisher // nil = no-op (SetBus)
 }
 
 func New(intel DocIntel, ks *kyc.Service, ce *casemgmt.Engine) *Engine {
@@ -352,6 +370,43 @@ func New(intel DocIntel, ks *kyc.Service, ce *casemgmt.Engine) *Engine {
 		sessions: map[string]*Session{},
 		now:      func() time.Time { return time.Now().UTC() },
 	}
+}
+
+// SetBus attaches the event backbone (nil-safe no-op). Decide emits
+// kyc.verified on AUTO_APPROVE and kyc.review on MANUAL_REVIEW; REJECT is
+// silent (no canonical topic). Envelopes carry IDs, the decision and the
+// risk score only — never document or biometric material.
+func (e *Engine) SetBus(b events.Publisher) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.bus = b
+}
+
+// publish emits an envelope outside the engine lock; a nil bus is a no-op.
+func (e *Engine) publish(env events.Envelope) {
+	e.mu.Lock()
+	bus := e.bus
+	e.mu.Unlock()
+	if bus != nil {
+		bus.Publish(env)
+	}
+}
+
+// decisionEvent maps a session decision to its backbone topic.
+func decisionEvent(s *Session) (events.Envelope, bool) {
+	switch s.Decision {
+	case DecisionAutoApprove:
+		return events.New(events.TopicKYCVerified, s.TenantID, s.ID, "ekyc", map[string]any{
+			"member_id": s.MemberID, "session_id": s.ID,
+			"decision": string(s.Decision), "risk_score": s.RiskScore,
+		}), true
+	case DecisionManualReview:
+		return events.New(events.TopicKYCReview, s.TenantID, s.ID, "ekyc", map[string]any{
+			"member_id": s.MemberID, "session_id": s.ID, "case_id": s.CaseID,
+			"decision": string(s.Decision), "risk_score": s.RiskScore,
+		}), true
+	}
+	return events.Envelope{}, false
 }
 
 // SetLiveness wires the Gap-9 challenge-response liveness engine.
@@ -769,13 +824,30 @@ func (e *Engine) SubmitChallengeResponse(tenantID, id, challengeID, nonce string
 func (e *Engine) Decide(tenantID, id, actor string) (sess Session, err error) {
 	defer func() { e.persistAfter(&sess, &err) }()
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	env, hasEnv, s, derr := e.decideLocked(tenantID, id, actor)
+	if derr == nil {
+		sess = *s
+	}
+	e.mu.Unlock()
+	if derr != nil {
+		return Session{}, derr
+	}
+	if hasEnv {
+		e.publish(env)
+	}
+	return sess, nil
+}
+
+// decideLocked scores the accumulated risk and reaches a decision (the
+// caller holds e.mu). The returned envelope is published by the caller
+// after the lock is released.
+func (e *Engine) decideLocked(tenantID, id, actor string) (events.Envelope, bool, *Session, error) {
 	s, err := e.get(tenantID, id)
 	if err != nil {
-		return Session{}, err
+		return events.Envelope{}, false, nil, err
 	}
 	if s.State != StateBiometric {
-		return Session{}, ErrBadTransition
+		return events.Envelope{}, false, nil, ErrBadTransition
 	}
 
 	// Gap 9 fail-closed: a session whose policy demands active liveness but
@@ -831,7 +903,8 @@ func (e *Engine) Decide(tenantID, id, actor string) (sess Session, err error) {
 	}
 	e.logLocked(s, actor, "DECIDED", fmt.Sprintf("decision=%s risk=%d flags=%v case=%s",
 		s.Decision, s.RiskScore, s.RiskFlags, s.CaseID))
-	return *s, nil
+	env, hasEnv := decisionEvent(s)
+	return env, hasEnv, s, nil
 }
 
 // Override lets staff approve or reject a manual-review session, resolving

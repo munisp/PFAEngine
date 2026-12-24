@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/contribution"
+	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
 )
@@ -93,6 +94,7 @@ type Engine struct {
 	// detection per tenant/employer/period.
 	scheduled map[periodKey]money.Kobo
 	remitted  map[periodKey]money.Kobo
+	bus       events.Publisher // nil = no-op (SetBus)
 }
 
 func NewEngine() *Engine {
@@ -100,6 +102,16 @@ func NewEngine() *Engine {
 		exceptions: map[string]*Exception{}, suspense: map[string]money.Kobo{},
 		scheduled: map[periodKey]money.Kobo{}, remitted: map[periodKey]money.Kobo{},
 	}
+}
+
+// SetBus attaches the event backbone (nil-safe no-op). Reconcile emits
+// recon.exception.raised for every new exception; Resolve emits
+// recon.exception.resolved. Envelopes carry IDs, reasons and kobo amounts
+// only (no raw schedule/receipt lines).
+func (e *Engine) SetBus(b events.Publisher) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.bus = b
 }
 
 // AttachLedger wires the double-entry ledger used for resolution postings
@@ -126,7 +138,7 @@ func matchKey(pin string, amount money.Kobo) string {
 // within the value-date window auto-matches; remainder raise exceptions.
 func (e *Engine) Reconcile(sched *contribution.Schedule, receipts []Receipt) MatchResult {
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	var envs []events.Envelope
 	res := MatchResult{TotalLines: len(sched.Lines)}
 	// Record the upload aggregates for employer-default detection (FR-305).
 	agg := periodKey{sched.TenantID, sched.EmployerID, sched.Period}
@@ -177,6 +189,7 @@ func (e *Engine) Reconcile(sched *contribution.Schedule, receipts []Receipt) Mat
 		e.suspense[sched.EmployerID] += ex.Expected - ex.Received
 		res.ExceptionCnt++
 		res.ExceptionIDs = append(res.ExceptionIDs, ex.ID)
+		envs = append(envs, exceptionRaisedEvent(ex))
 	}
 	// Receipts never consumed: unmatched inflows into suspense.
 	for i, r := range receipts {
@@ -192,8 +205,24 @@ func (e *Engine) Reconcile(sched *contribution.Schedule, receipts []Receipt) Mat
 		e.exceptions[ex.ID] = ex
 		e.suspense[r.EmployerID] += r.Amount
 		res.ExceptionIDs = append(res.ExceptionIDs, ex.ID)
+		envs = append(envs, exceptionRaisedEvent(ex))
+	}
+	bus := e.bus
+	e.mu.Unlock()
+	if bus != nil {
+		for _, ev := range envs {
+			bus.Publish(ev)
+		}
 	}
 	return res
+}
+
+// exceptionRaisedEvent builds the recon.exception.raised envelope.
+func exceptionRaisedEvent(ex *Exception) events.Envelope {
+	return events.New(events.TopicReconException, ex.TenantID, ex.ID, "recon", map[string]any{
+		"exception_id": ex.ID, "employer_id": ex.EmployerID, "reason": string(ex.Reason),
+		"expected_kobo": int64(ex.Expected), "received_kobo": int64(ex.Received),
+	})
 }
 
 // Resolve applies a maker-checker resolution (§6.2 endpoint). When a
@@ -204,18 +233,33 @@ func (e *Engine) Reconcile(sched *contribution.Schedule, receipts []Receipt) Mat
 // one. The posted entry IDs are recorded on the exception for audit.
 func (e *Engine) Resolve(id, resolution, actor string) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
+	ex, err := e.resolveLocked(id, resolution, actor)
+	bus := e.bus
+	e.mu.Unlock()
+	if err != nil || bus == nil {
+		return err
+	}
+	bus.Publish(events.New(events.TopicReconResolved, ex.TenantID, ex.ID, actor, map[string]any{
+		"exception_id": ex.ID, "resolution": ex.Resolution,
+		"resolved_by": ex.ResolvedBy, "ledger_entries": ex.LedgerEntries,
+	}))
+	return nil
+}
+
+// resolveLocked applies the resolution (caller holds e.mu) and returns the
+// resolved exception for the post-unlock event publish.
+func (e *Engine) resolveLocked(id, resolution, actor string) (*Exception, error) {
 	ex, ok := e.exceptions[id]
 	if !ok {
-		return fmt.Errorf("recon: exception %s not found", id)
+		return nil, fmt.Errorf("recon: exception %s not found", id)
 	}
 	if ex.ResolvedAt.IsZero() == false {
-		return fmt.Errorf("recon: exception already resolved")
+		return nil, fmt.Errorf("recon: exception already resolved")
 	}
 	if e.lg != nil {
 		entryID, err := e.postResolutionLocked(ex, resolution)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if entryID != "" {
 			ex.LedgerEntries = append(ex.LedgerEntries, entryID)
@@ -225,7 +269,7 @@ func (e *Engine) Resolve(id, resolution, actor string) error {
 	ex.ResolvedBy = actor
 	ex.ResolvedAt = time.Now().UTC()
 	e.suspense[ex.EmployerID] -= ex.Expected - ex.Received
-	return nil
+	return ex, nil
 }
 
 // postResolutionLocked posts the resolution's double-entry movement. It is

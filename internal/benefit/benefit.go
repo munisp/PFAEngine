@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
 )
@@ -99,10 +100,29 @@ type Service struct {
 	mu     sync.Mutex
 	claims map[string]*Claim
 	seq    int
-	ledger Ledger // nil = legacy state-only mode (tests); injected at boot
+	ledger Ledger           // nil = legacy state-only mode (tests); injected at boot
+	bus    events.Publisher // nil = no-op (SetBus)
 }
 
 func NewService() *Service { return &Service{claims: map[string]*Claim{}} }
+
+// SetBus attaches the event backbone (nil-safe no-op). Submit emits
+// claim.submitted and Decide emits claim.decided; envelopes carry claim
+// IDs, types, kobo amounts and states only. Payment instruction and
+// settlement are silent — they move money through the ledger, which
+// already emits ledger.entry.posted.
+func (s *Service) SetBus(b events.Publisher) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bus = b
+}
+
+func claimEvent(topic string, c *Claim, actor string) events.Envelope {
+	return events.New(topic, c.TenantID, c.ID, actor, map[string]any{
+		"claim_id": c.ID, "rsa_id": c.RSAID, "type": string(c.Type),
+		"amount_kobo": int64(c.Amount), "state": string(c.State),
+	})
+}
 
 // AttachLedger injects the shared double-entry engine (in-process; the
 // lead wires the Postgres-backed repo here at boot). Once attached,
@@ -137,7 +157,6 @@ func (s *Service) Submit(tenantID, rsaID string, ct ClaimType, amount, rsaBalanc
 		}
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.seq++
 	c := &Claim{
 		ID: fmt.Sprintf("clm-%d", s.seq), TenantID: tenantID, RSAID: rsaID,
@@ -145,6 +164,11 @@ func (s *Service) Submit(tenantID, rsaID string, ct ClaimType, amount, rsaBalanc
 		TermMonths: termMonths, RuleVersion: ruleVersion, SubmittedAt: time.Now().UTC(),
 	}
 	s.claims[c.ID] = c
+	bus := s.bus
+	s.mu.Unlock()
+	if bus != nil {
+		bus.Publish(claimEvent(events.TopicClaimSubmitted, c, actor))
+	}
 	return c, nil
 }
 
@@ -155,15 +179,17 @@ func (s *Service) VerifyDocs(id string) error {
 // Decide applies maker-checker (FR-401): approver ≠ submitter.
 func (s *Service) Decide(id, approver string, approve bool, reason string) (*Claim, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	c, ok := s.claims[id]
 	if !ok {
+		s.mu.Unlock()
 		return nil, ErrNotFound
 	}
 	if c.State != StateSubmitted && c.State != StateDocsVerified {
+		s.mu.Unlock()
 		return nil, ErrBadState
 	}
 	if approver == c.SubmittedBy {
+		s.mu.Unlock()
 		return nil, ErrMakerChecker
 	}
 	c.DecidedBy = approver
@@ -173,6 +199,12 @@ func (s *Service) Decide(id, approver string, approve bool, reason string) (*Cla
 		c.State = StateApproved
 	} else {
 		c.State = StateRejected
+	}
+	snap := *c
+	bus := s.bus
+	s.mu.Unlock()
+	if bus != nil {
+		bus.Publish(claimEvent(events.TopicClaimDecided, &snap, approver))
 	}
 	return c, nil
 }

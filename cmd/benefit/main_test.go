@@ -36,7 +36,7 @@ func newPayoutFixture(t *testing.T) *payoutFixture {
 	}
 	svc := benefit.NewService()
 	svc.AttachLedger(lg)
-	srv := httptest.NewServer(appx.TenantMiddleware(newMux(svc, audit.NewStore())))
+	srv := httptest.NewServer(appx.TenantMiddleware(newMux(svc, audit.NewStore(), ledger.New())))
 	t.Cleanup(srv.Close)
 	return &payoutFixture{t: t, srv: srv, lg: lg}
 }

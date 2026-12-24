@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/money"
 )
 
@@ -70,9 +71,19 @@ type Ledger struct {
 	entries  []Entry
 	seq      int
 	repo     Repo
+	bus      events.Publisher // nil = no-op (SetBus)
 }
 
 func New() *Ledger { return &Ledger{accounts: map[string]Account{}} }
+
+// SetBus attaches the event backbone (nil-safe: publishing becomes a
+// no-op). Post emits ledger.entry.posted after the entry is durably
+// appended, carrying IDs and kobo amounts only.
+func (l *Ledger) SetBus(b events.Publisher) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.bus = b
+}
 
 func (l *Ledger) OpenAccount(a Account) error {
 	l.mu.Lock()
@@ -94,9 +105,30 @@ func (l *Ledger) Post(tenantID, memo, reference string, postings []Posting) (Ent
 
 // post is Post with an optional reversal link (reversal-only corrections,
 // ErrImmutable semantics). Validation and append semantics are unchanged.
+// ledger.entry.posted is published after the journal lock is released so a
+// subscriber can never deadlock the hot path.
 func (l *Ledger) post(tenantID, memo, reference string, postings []Posting, reversalOf string) (Entry, error) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
+	e, err := l.postLocked(tenantID, memo, reference, postings, reversalOf)
+	bus := l.bus
+	l.mu.Unlock()
+	if err != nil || bus == nil {
+		return e, err
+	}
+	ps := make([]map[string]any, 0, len(e.Postings))
+	for _, p := range e.Postings {
+		ps = append(ps, map[string]any{
+			"account_id": p.AccountID, "debit_kobo": int64(p.Debit), "credit_kobo": int64(p.Credit),
+		})
+	}
+	bus.Publish(events.New(events.TopicLedgerPosted, e.TenantID, e.ID, "ledger", map[string]any{
+		"entry_id": e.ID, "reference": e.Reference, "postings": ps,
+		"posted_at": e.PostedAt, "reversal_of": e.ReversalOf,
+	}))
+	return e, nil
+}
+
+func (l *Ledger) postLocked(tenantID, memo, reference string, postings []Posting, reversalOf string) (Entry, error) {
 	var deb, cred int64
 	for _, p := range postings {
 		if _, ok := l.accounts[p.AccountID]; !ok {

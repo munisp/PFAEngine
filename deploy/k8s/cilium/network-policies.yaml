@@ -8,9 +8,16 @@
 #   contribution 8084  reconciliation 8085 ledger 8086    statement 8087
 #   reporting 8088     notification 8089  audit 8090      employer-portal 8091
 #   benefit 8092       transfer 8093      fund-pricing 8094 member-svc 8096
+#   analytics-svc 8097 storage-svc 8110
 #   kyc-service 8105   ml-serve 8077      ollama 11434    falkordb 6379
 #   postgres 5432      kafka 9092         temporal 7233   minio 9000
 #   opensearch 9200    worker (no listener — Temporal task-queue client)
+#   backup (no listener — CronJob dump client, postgres:5432 egress only)
+#
+# PORT NOTE (audit Wave-3): reconciliation LISTENS on container 8085; the
+# "8095" in deploy/docker-compose.yml is a host-side publish remap only
+# (host 8085 is taken by keycloak 8085:8080). In-cluster every reference —
+# Service, probes, and these policies — is 8085. Nothing should open 8095.
 #
 # Posture: default-deny ingress AND egress for every pod in pfaengine;
 # traffic is opened per-dependency below (L3/L4 everywhere, L7 HTTP where it
@@ -114,7 +121,7 @@ metadata:
   name: api-gateway-egress
   namespace: pfaengine
 spec:
-  description: "api-gateway -> Go backends (8081-8096), postgres:5432, kafka:9092."
+  description: "api-gateway -> Go backends (8081-8097), postgres:5432, kafka:9092."
   endpointSelector:
     matchLabels: { app: api-gateway }
   egress:
@@ -138,6 +145,7 @@ spec:
                 - transfer
                 - fund-pricing
                 - member-svc
+                - analytics-svc
       toPorts:
         - ports:
             - { port: "8081", protocol: TCP }
@@ -155,6 +163,7 @@ spec:
             - { port: "8093", protocol: TCP }
             - { port: "8094", protocol: TCP }
             - { port: "8096", protocol: TCP }
+            - { port: "8097", protocol: TCP }
     - toEndpoints:
         - matchLabels: { app: postgres }
       toPorts:
@@ -196,6 +205,7 @@ spec:
           - transfer
           - fund-pricing
           - member-svc
+          - analytics-svc
   ingress:
     - fromEndpoints:
         - matchLabels: { app: api-gateway }
@@ -217,6 +227,7 @@ spec:
             - { port: "8093", protocol: TCP }
             - { port: "8094", protocol: TCP }
             - { port: "8096", protocol: TCP }
+            - { port: "8097", protocol: TCP }
 ---
 # ===========================================================================
 # 2. Shared datastore egress for the Go services
@@ -252,6 +263,7 @@ spec:
           - transfer
           - fund-pricing
           - member-svc
+          - analytics-svc
           - worker
   egress:
     - toEndpoints:
@@ -359,7 +371,7 @@ metadata:
   name: member-svc-egress
   namespace: pfaengine
 spec:
-  description: "member-svc -> kyc-service/ml-serve (L7-scoped), ollama, falkordb."
+  description: "member-svc -> kyc-service/ml-serve (L7-scoped), ollama, falkordb, storage-svc, minio."
   endpointSelector:
     matchLabels: { app: member-svc }
   egress:
@@ -395,6 +407,20 @@ spec:
       toPorts:
         - ports:
             - { port: "6379", protocol: TCP }
+    # Audit Wave-3 fix: KYC document blobs. member-svc uses the OpenDAL
+    # storage gateway (storage-svc:8110) as PRIMARY blob backend when
+    # STORAGE_SVC_URL is set, with direct MinIO (S3_ENDPOINT) as fallback —
+    # both are wired in deploy/docker-compose.yml (S3_* + STORAGE_SVC_*).
+    - toEndpoints:
+        - matchLabels: { app: storage-svc }
+      toPorts:
+        - ports:
+            - { port: "8110", protocol: TCP }
+    - toEndpoints:
+        - matchLabels: { app: minio }
+      toPorts:
+        - ports:
+            - { port: "9000", protocol: TCP }
 ---
 # ===========================================================================
 # 4. AI/ML + sidecar ingress (who may talk to the models)
@@ -537,7 +563,9 @@ spec:
                 - transfer
                 - fund-pricing
                 - member-svc
+                - analytics-svc # audit Wave-3 fix: analytics-svc reads the analytics schema
                 - worker
+                - backup        # DR wave 3: backup CronJob (pg_dump) — deploy/k8s/backup-cronjob.yaml
       toPorts:
         - ports:
             - { port: "5432", protocol: TCP }
@@ -589,19 +617,21 @@ spec:
         - ports:
             - { port: "7233", protocol: TCP }
 ---
-# minio:9000 — statement service only.
+# minio:9000 — statement (generated statements) + member-svc (KYC document
+# blobs; audit Wave-3 fix — direct S3 fallback when storage-svc is not used).
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
   name: minio-ingress
   namespace: pfaengine
 spec:
-  description: "minio:9000 accepts statement only."
+  description: "minio:9000 accepts statement + member-svc only."
   endpointSelector:
     matchLabels: { app: minio }
   ingress:
     - fromEndpoints:
         - matchLabels: { app: statement }
+        - matchLabels: { app: member-svc }
       toPorts:
         - ports:
             - { port: "9000", protocol: TCP }
@@ -687,6 +717,123 @@ spec:
       toPorts:
         - ports:
             - { port: "443", protocol: TCP }
+# member-svc USSD/SMS channel (Africa's Talking, INT-08 — AT_API_KEY /
+# AT_BASE_URL; production api.africastalking.com, sandbox
+# api.sandbox.africastalking.com). Audit Wave-3 fix: this egress was missing,
+# so the live AT adapter would have been dropped by default-deny.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: member-svc-egress-africastalking
+  namespace: pfaengine
+spec:
+  description: "member-svc -> Africa's Talking USSD/SMS API on 443, FQDN-pinned."
+  endpointSelector:
+    matchLabels: { app: member-svc }
+  egress:
+    - toFQDNs:
+        - matchName: api.africastalking.com
+        - matchName: api.sandbox.africastalking.com
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+---
+# storage-svc (OpenDAL object gateway): consumers are member-svc (primary
+# KYC blob path) and the backup CronJob (off-box DR copies). statement uses
+# minio directly (compose depends_on), so it is NOT a caller here.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: storage-svc-ingress
+  namespace: pfaengine
+spec:
+  description: "storage-svc:8110 accepts member-svc + backup only."
+  endpointSelector:
+    matchLabels: { app: storage-svc }
+  ingress:
+    - fromEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: In
+              values: [member-svc, backup]
+      toPorts:
+        - ports:
+            - { port: "8110", protocol: TCP }
+---
+# DR wave 3: backup CronJob (deploy/k8s/backup-cronjob.yaml) egress —
+# pg_dump client to postgres:5432 plus the storage-svc upload path.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: backup-egress
+  namespace: pfaengine
+spec:
+  description: "backup -> postgres:5432 (pg_dump) + storage-svc:8110 (off-box copy)."
+  endpointSelector:
+    matchLabels: { app: backup }
+  egress:
+    - toEndpoints:
+        - matchLabels: { app: postgres }
+      toPorts:
+        - ports:
+            - { port: "5432", protocol: TCP }
+    - toEndpoints:
+        - matchLabels: { app: storage-svc }
+      toPorts:
+        - ports:
+            - { port: "8110", protocol: TCP }
+---
+# ollama model pulls: ollama fetches model manifests/blobs from
+# registry.ollama.ai on first `ollama pull` (KYC_VLM_MODEL, chatbot model).
+# DOCUMENTED EXCEPTION (audit Wave-3): preferred posture is to PRE-PULL and
+# bake models into the ollama image / an initContainer from an internal
+# registry, then delete this policy — internet egress for a model runtime is
+# a supply-chain surface. Keep it only while models are pulled at runtime.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ollama-egress-model-pulls
+  namespace: pfaengine
+spec:
+  description: "ollama -> registry.ollama.ai on 443 for model pulls (pre-pull preferred, see comment)."
+  endpointSelector:
+    matchLabels: { app: ollama }
+  egress:
+    - toFQDNs:
+        - matchName: registry.ollama.ai
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+---
+# Vendor webhook fan-out from the ingress controller (deploy/k8s/ingress.yaml
+# routes /webhooks/whatsapp -> notification and /api/v1/ussd/callback ->
+# member-svc directly, bypassing the gateway). Only the controller namespace
+# may take this path; member-svc keeps its internal callers via
+# go-services-ingress-internal above.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: ingress-controller-webhooks
+  namespace: pfaengine
+spec:
+  description: "ingress-nginx controller -> notification:8089 + member-svc:8096 webhook paths."
+  endpointSelector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values: [notification, member-svc]
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            # PLACEHOLDER: label of the ingress-controller pods. nginx helm
+            # default shown; adjust for traefik/alb (or use fromNamespaces
+            # with the controller namespace label).
+            k8s:io.kubernetes.pod.namespace: ingress-nginx
+      toPorts:
+        - ports:
+            - { port: "8089", protocol: TCP }
+            - { port: "8096", protocol: TCP }
+---
 # NOTE: PenCom rails (PENCAP/RTS/PSSP base URLs) get their own toFQDNs rules
 # once the bilateral specs land — see docs/PENCOM-RAILS.md. Everything else
 # to the world stays denied by default-deny-all.

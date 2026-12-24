@@ -744,3 +744,57 @@ e2e-onboarding ALL PASS (e2e expectations updated: recon resolve now posts).
   DATABASE_URL, innovateRepo rehydrate, identity route auth, Flutter
   rebuild, gateway coverage, PII snapshot encryption, analytics schema
   grants for reader role, ml-train DSN.
+
+## Wave 3 (Events, Scheduling, TLS, Backup/DR) — remediation (2026-12-24)
+Closes the audit's event/scheduling/transport/DR blockers. Verified: full
+go build/vet/test green incl live-DB (0014 migration), analytics 43/43,
+ml 32/32, kyc_service 23/23, smoke + e2e + e2e-onboarding ALL PASS.
+
+- Event backbone: engines publish on real state transitions via nil-safe
+  SetBus (events.Publisher) — ledger.entry.posted, member.created,
+  tenant.provisioned, rsa.opened, consent.recorded, kyc.verified,
+  kyc.review (new), recon.exception.raised/resolved, claim.submitted/
+  decided, retiree.liveness.due/suspended/completed. Bus = Kafka
+  (stream.Publisher.BusAdapter, KAFKA_BROKERS) or in-process dev bus;
+  wired in member-svc + benefit-svc. webhk real sender: HMAC-SHA256
+  signature, 5s timeout, 3 attempts backoff, 4xx terminal — Delivered
+  only on 2xx (Delivered=true lie eliminated). embedded.Dispatch records
+  real HTTP status. Gateway consumes the 4 subscribed topics from Kafka
+  when KAFKA_BROKERS set (lazy connect, no boot crash).
+- Scheduler (cmd/scheduler, robfig/cron v1.2.0 — seconds-first parser
+  normalized to standard 5-field semantics, regression-tested):
+  job-trigger routes (staff-gated, idempotent): retiree-campaign
+  (12mo+3mo grace → SUSPENDED + NOK list), retiree-payroll-run,
+  statements-generate (batch, per-(member,period) idempotent),
+  audit-verify (chain break opens P1 compliance case), penalties-accrue
+  (monthly increments, idempotent). job_run ledger (migration 0014),
+  single-run guard, GET /v1/jobs/runs, optional ANALYTICS_REFRESH_CMD.
+  Default schedule table in docs.
+- TLS + sidecar auth: httpsrv TLS auto-enable (TLS_CERT_FILE/TLS_KEY_FILE
+  — gateway + member-svc; TLS 1.2 floor), scripts/gen-dev-certs.sh
+  (self-signed dev SANs, gitignored); kyc-service + ml-serve bearer
+  tokens (KYC_SERVICE_TOKEN / ML_SERVICE_TOKEN; fail-closed with
+  *_AUTH_REQUIRED or ENV=production); Go clients (internal/ekyc,
+  internal/mlscore) send tokens. docs/TLS.md: edge TLS + Cilium
+  WireGuard east-west + cert-manager/NLB options.
+- Backup/DR: scripts/backup.sh (pg_dump -Fc preferred, python COPY
+  fallback; retention prune; sha256; optional storage-svc/OpenDAL
+  off-box copy) + scripts/restore-verify.sh (manifest row-count diff,
+  verified PASS 48/48 on live drill); deploy/backup.Dockerfile + compose
+  backup service + k8s CronJob; docs/DR.md (RPO 24h / ~5min WAL, RTO 4h,
+  drill procedure, MinIO versioning, lake rebuild).
+- k8s: services.yaml (21 Deployments + 20 Services, envFrom
+  pfaengine-secrets), external-secrets.yaml (ESO skeleton),
+  ingress.yaml (gateway + whatsapp webhook + USSD callback, cert-manager
+  annotation), kustomization.yaml with CloudNativePG/Strimzi/MinIO
+  operator data-tier notes, backup CronJob; Cilium fixes: member-svc
+  egress +storage-svc/+minio/+africastalking FQDN, postgres ingress
+  +analytics-svc +backup, storage-svc ingress, ollama model-pull egress.
+- benefit-svc: ledger repo attach + Restore read-through before
+  InstructPayment balance validation; SetBus wired.
+- Remaining (Wave 4): KYC-approval→member activation, RSA PIN flow
+  connection, death-benefit service, Flutter rebuild, gateway route
+  coverage (~20%), retiree engine persistence (no AttachSink yet),
+  claim store persistence, identity route auth, 12 services not reading
+  DATABASE_URL, innovateRepo rehydrate, PII snapshot encryption,
+  analytics reader role, kafka-topics.yaml provisioning, metrics.

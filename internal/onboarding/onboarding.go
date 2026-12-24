@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/events"
 )
 
 var (
@@ -155,11 +156,79 @@ type Store struct {
 	audit *audit.Store
 	cases map[string]*Case
 	seq   int
+	bus   events.Publisher // nil = no-op (SetBus)
 }
 
 // NewStore returns a Store writing audit records to a (must be non-nil).
 func NewStore(a *audit.Store) *Store {
 	return &Store{audit: a, cases: map[string]*Case{}}
+}
+
+// SetBus attaches the event backbone (nil-safe: publishing becomes a
+// no-op). The store emits member.created / tenant.provisioned on
+// activation, rsa.opened and consent.recorded when those pipeline steps
+// complete. Envelopes carry IDs and statuses only.
+func (s *Store) SetBus(b events.Publisher) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.bus = b
+}
+
+// fire publishes the collected envelopes outside the store lock.
+func (s *Store) fire(envs []events.Envelope) {
+	if len(envs) == 0 {
+		return
+	}
+	s.mu.Lock()
+	bus := s.bus
+	s.mu.Unlock()
+	if bus == nil {
+		return
+	}
+	for _, e := range envs {
+		bus.Publish(e)
+	}
+}
+
+// activationEvent maps a newly ACTIVE case to its backbone topic:
+// person-facing activations provision the member; tenant activations
+// provision the PFA tenant.
+func activationEvent(c *Case, actor string) (events.Envelope, bool) {
+	agg := c.RefID
+	if agg == "" {
+		agg = c.ID
+	}
+	switch c.Stakeholder {
+	case StakeholderMember, StakeholderMicroMember:
+		return events.New(events.TopicMemberCreated, c.TenantID, agg, actor, map[string]any{
+			"case_id": c.ID, "stakeholder": string(c.Stakeholder), "ref_id": c.RefID,
+			"status": string(c.Status),
+		}), true
+	case StakeholderTenant:
+		return events.New(events.TopicTenantProvisioned, c.TenantID, agg, actor, map[string]any{
+			"case_id": c.ID, "ref_id": c.RefID, "status": string(c.Status),
+		}), true
+	}
+	return events.Envelope{}, false
+}
+
+// stepEvent maps a completed pipeline step to its backbone topic.
+func stepEvent(c *Case, step, actor string) (events.Envelope, bool) {
+	agg := c.RefID
+	if agg == "" {
+		agg = c.ID
+	}
+	switch step {
+	case "rsa_open":
+		return events.New(events.TopicRSAOpened, c.TenantID, agg, actor, map[string]any{
+			"case_id": c.ID, "ref_id": c.RefID,
+		}), true
+	case "consent_record":
+		return events.New(events.TopicConsentRecorded, c.TenantID, agg, actor, map[string]any{
+			"case_id": c.ID, "ref_id": c.RefID,
+		}), true
+	}
+	return events.Envelope{}, false
 }
 
 // Create opens a case in DRAFT with the stakeholder's pipeline.
@@ -222,13 +291,21 @@ func (s *Store) List(tenantID string, sh Stakeholder, st Status) []*Case {
 // APPROVAL_PENDING (maker-checker stakeholders) or ACTIVE (auto-approve).
 func (s *Store) Advance(caseID, step string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	envs, err := s.advanceLocked(caseID, step)
+	s.mu.Unlock()
+	if err == nil {
+		s.fire(envs)
+	}
+	return err
+}
+
+func (s *Store) advanceLocked(caseID, step string) ([]events.Envelope, error) {
 	c, ok := s.cases[caseID]
 	if !ok {
-		return ErrCaseNotFound
+		return nil, ErrCaseNotFound
 	}
 	if terminal(c.Status) {
-		return ErrCaseClosed
+		return nil, ErrCaseClosed
 	}
 	idx := -1
 	for i := range c.Steps {
@@ -238,17 +315,17 @@ func (s *Store) Advance(caseID, step string) error {
 		}
 	}
 	if idx < 0 {
-		return fmt.Errorf("%w: %q", ErrUnknownStep, step)
+		return nil, fmt.Errorf("%w: %q", ErrUnknownStep, step)
 	}
 	if !c.Steps[idx].Required {
-		return fmt.Errorf("%w: %q", ErrStepNotRequired, step)
+		return nil, fmt.Errorf("%w: %q", ErrStepNotRequired, step)
 	}
 	if c.Steps[idx].Done {
-		return fmt.Errorf("%w: %q", ErrStepDone, step)
+		return nil, fmt.Errorf("%w: %q", ErrStepDone, step)
 	}
 	for i := 0; i < idx; i++ {
 		if c.Steps[i].Required && !c.Steps[i].Done {
-			return fmt.Errorf("%w: %q before %q", ErrStepOrder, c.Steps[i].Name, step)
+			return nil, fmt.Errorf("%w: %q before %q", ErrStepOrder, c.Steps[i].Name, step)
 		}
 	}
 	now := time.Now().UTC()
@@ -261,12 +338,19 @@ func (s *Store) Advance(caseID, step string) error {
 		Action: "onboarding.step.completed", EntityType: "onboarding_case", EntityID: c.ID,
 		Before: map[string]any{"status": string(prev)},
 		After:  map[string]any{"step": step, "status": string(c.Status)}})
+	var envs []events.Envelope
+	if ev, ok := stepEvent(c, step, actorOr(c.SubmittedBy)); ok {
+		envs = append(envs, ev)
+	}
 	if c.Status == StatusActive && prev != StatusActive {
 		s.appendLocked(audit.Record{TenantID: c.TenantID, Actor: c.SubmittedBy,
 			Action: "onboarding.auto_approved", EntityType: "onboarding_case", EntityID: c.ID,
 			After: map[string]any{"stakeholder": string(c.Stakeholder)}})
+		if ev, ok := activationEvent(c, actorOr(c.SubmittedBy)); ok {
+			envs = append(envs, ev)
+		}
 	}
-	return nil
+	return envs, nil
 }
 
 // Approve moves an APPROVAL_PENDING case to ACTIVE under maker-checker
@@ -274,19 +358,27 @@ func (s *Store) Advance(caseID, step string) error {
 // marker step, when present in the pipeline, is stamped done.
 func (s *Store) Approve(caseID, approver string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	envs, err := s.approveLocked(caseID, approver)
+	s.mu.Unlock()
+	if err == nil {
+		s.fire(envs)
+	}
+	return err
+}
+
+func (s *Store) approveLocked(caseID, approver string) ([]events.Envelope, error) {
 	c, ok := s.cases[caseID]
 	if !ok {
-		return ErrCaseNotFound
+		return nil, ErrCaseNotFound
 	}
 	if approver == "" {
-		return ErrApproverRequired
+		return nil, ErrApproverRequired
 	}
 	if approver == c.SubmittedBy {
-		return ErrMakerChecker
+		return nil, ErrMakerChecker
 	}
 	if c.Status != StatusApprovalPending {
-		return fmt.Errorf("%w (status %s)", ErrNotApprovable, c.Status)
+		return nil, fmt.Errorf("%w (status %s)", ErrNotApprovable, c.Status)
 	}
 	now := time.Now().UTC()
 	c.Status = StatusActive
@@ -301,7 +393,11 @@ func (s *Store) Approve(caseID, approver string) error {
 	s.appendLocked(audit.Record{TenantID: c.TenantID, Actor: approver,
 		Action: "onboarding.approved", EntityType: "onboarding_case", EntityID: c.ID,
 		After: map[string]any{"stakeholder": string(c.Stakeholder), "approved_by": approver}})
-	return nil
+	var envs []events.Envelope
+	if ev, ok := activationEvent(c, approver); ok {
+		envs = append(envs, ev)
+	}
+	return envs, nil
 }
 
 // Reject moves a non-terminal case to REJECTED under maker-checker control

@@ -7,31 +7,55 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"log"
 	"net/http"
+	"os"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/benefit"
+	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/store"
+	"github.com/munisp/pfaengine/internal/stream"
 )
 
 func main() {
 	svc := benefit.NewService()
 	aud := audit.NewStore()
-	// Shared ledger engine. INJECTION POINT for the lead: replace
-	// ledger.New() with the Postgres-backed repo/engine shared with
-	// member-svc so payout debits hit the same member-rsa:{id} accounts
-	// contributions credit. The benefit.Ledger interface already matches
-	// the engine's existing public API (OpenAccount/Post/Balance).
+	// Shared ledger engine backed by the Postgres durable journal
+	// (Wave 2 single ledger authority): payout debits hit the same
+	// member-rsa:{id} accounts contributions credit.
 	lg := ledger.New()
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		db, err := store.Open(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("benefit: store: %v", err)
+		}
+		lg.AttachRepo(store.NewLedgerRepo(db))
+		ledger.OnError = func(err error) { log.Printf("benefit: ledger write-through: %v", err) }
+		log.Printf("benefit: ledger write-through to Postgres (single ledger authority)")
+	} else {
+		log.Printf("benefit: DATABASE_URL unset — ledger is in-memory only")
+	}
 	svc.AttachLedger(lg)
 
-	appx.Serve("benefit", appx.Env("PORT", "8092"), appx.TenantMiddleware(newMux(svc, aud)))
+	// Wave 3 event backbone: Kafka-backed bus when KAFKA_BROKERS is set,
+	// in-process bus otherwise. Engines publish after their locks release.
+	var bus events.Publisher = events.NewBus()
+	if brokers := os.Getenv("KAFKA_BROKERS"); brokers != "" {
+		bus = stream.NewPublisher(brokers).BusAdapter()
+		log.Printf("benefit: event backbone: Kafka publisher (%s)", brokers)
+	}
+	svc.SetBus(bus)
+
+	appx.Serve("benefit", appx.Env("PORT", "8092"), appx.TenantMiddleware(newMux(svc, aud, lg)))
 }
 
-func newMux(svc *benefit.Service, aud *audit.Store) *http.ServeMux {
+func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger) *http.ServeMux {
 	mux := http.NewServeMux()
 	appx.Health(mux, "benefit")
 
@@ -86,6 +110,13 @@ func newMux(svc *benefit.Service, aud *audit.Store) *http.ServeMux {
 			return
 		}
 		id := appx.Path(r, "id")
+		// Read-through: merge durable entries from other services (e.g.
+		// contributions posted by member-svc) before balance validation.
+		if n, err := lg.Restore(r.Context(), appx.TenantOf(r)); err != nil {
+			log.Printf("benefit: ledger restore: %v", err)
+		} else if n > 0 {
+			log.Printf("benefit: ledger restore: merged %d durable entries", n)
+		}
 		if err := svc.InstructPayment(id, in.CustodianRef); err != nil {
 			switch {
 			case errors.Is(err, benefit.ErrNotFound):

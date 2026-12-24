@@ -5,13 +5,18 @@
 package embedded
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
+
+	"github.com/munisp/pfaengine/internal/webhk"
 )
 
 // Scope is an API permission.
@@ -62,6 +67,34 @@ type Delivery struct {
 	At        time.Time `json:"at"`
 }
 
+// Sender posts a signed payload to a webhook URL and returns the HTTP
+// status code (0 on transport failure). The payload is signed with the
+// webhook's per-endpoint secret (X-PFA-Signature, HMAC-SHA256).
+type Sender func(url string, payload []byte, secret string) (status int, err error)
+
+// NewHTTPSender returns the production sender: one JSON POST with the
+// X-PFA-Signature header and a 5s timeout. A nil client uses a default
+// timeout client.
+func NewHTTPSender(client *http.Client) Sender {
+	if client == nil {
+		client = &http.Client{Timeout: 5 * time.Second}
+	}
+	return func(url string, payload []byte, secret string) (int, error) {
+		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(webhk.SignatureHeader, webhk.Sign(secret, payload))
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode, nil
+	}
+}
+
 // Engine manages keys, webhooks and deliveries.
 type Engine struct {
 	mu         sync.Mutex
@@ -69,10 +102,22 @@ type Engine struct {
 	webhooks   map[string]*Webhook
 	deliveries []Delivery
 	seq        int
+	sender     Sender
 }
 
 func NewEngine() *Engine {
-	return &Engine{keys: map[string]*Key{}, webhooks: map[string]*Webhook{}}
+	return &Engine{keys: map[string]*Key{}, webhooks: map[string]*Webhook{}, sender: NewHTTPSender(nil)}
+}
+
+// SetSender overrides the webhook transport (tests); nil restores the
+// production HTTP sender.
+func (e *Engine) SetSender(s Sender) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if s == nil {
+		s = NewHTTPSender(nil)
+	}
+	e.sender = s
 }
 
 // IssueKey creates a key and returns the plaintext token once — only the
@@ -140,23 +185,40 @@ func (e *Engine) Subscribe(tenantID, url string, events []string, at time.Time) 
 	return *w
 }
 
-// Dispatch fans an event out to matching active webhooks, recording
-// deliveries (transport is performed by the caller/notifier).
+// Dispatch fans an event out to matching active webhooks: each match gets
+// a real signed HTTP POST (HMAC-SHA256 over the body with the webhook
+// secret) and the delivery log records the actual HTTP status — 0 when the
+// endpoint was unreachable. Sends run outside the registry lock so a slow
+// endpoint never blocks key/webhook management.
 func (e *Engine) Dispatch(tenantID, event string, at time.Time) []Delivery {
+	payload, _ := json.Marshal(map[string]any{"event": event, "at": at})
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	var out []Delivery
+	var targets []*Webhook
 	for _, w := range e.webhooks {
 		if w.TenantID != tenantID || !w.Active {
 			continue
 		}
 		for _, ev := range w.Events {
 			if ev == event {
-				d := Delivery{WebhookID: w.ID, Event: event, Status: 202, At: at}
-				e.deliveries = append(e.deliveries, d)
-				out = append(out, d)
+				targets = append(targets, w)
+				break
 			}
 		}
+	}
+	sender := e.sender
+	e.mu.Unlock()
+
+	var out []Delivery
+	for _, w := range targets {
+		status, err := sender(w.URL, payload, w.Secret)
+		d := Delivery{WebhookID: w.ID, Event: event, Status: status, At: at}
+		if err != nil {
+			d.Status = 0 // transport failure: no honest status to record
+		}
+		e.mu.Lock()
+		e.deliveries = append(e.deliveries, d)
+		e.mu.Unlock()
+		out = append(out, d)
 	}
 	return out
 }

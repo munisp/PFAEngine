@@ -38,6 +38,7 @@ import (
 	"github.com/munisp/pfaengine/internal/embedded"
 	"github.com/munisp/pfaengine/internal/escalation"
 	"github.com/munisp/pfaengine/internal/esg"
+	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/fraud"
 	"github.com/munisp/pfaengine/internal/funds"
 	"github.com/munisp/pfaengine/internal/geo"
@@ -72,6 +73,7 @@ import (
 	"github.com/munisp/pfaengine/internal/roundup"
 	"github.com/munisp/pfaengine/internal/statement"
 	"github.com/munisp/pfaengine/internal/store"
+	"github.com/munisp/pfaengine/internal/stream"
 	"github.com/munisp/pfaengine/internal/succession"
 	"github.com/munisp/pfaengine/internal/tenancy"
 	"github.com/munisp/pfaengine/internal/vendors"
@@ -182,6 +184,11 @@ type deps struct {
 	// Geospatial engine: PostGIS-backed when DATABASE_URL is set, in-memory
 	// haversine otherwise. Wraps the branch registry.
 	geo *geo.Engine
+	// Wave-3 scheduler jobs: idempotency ledger for batch statement
+	// generation, keyed tenant|member|period (durable artifact is the
+	// blobstore PDF when a store is configured).
+	stmtJobsMu sync.Mutex
+	stmtJobs   map[string]bool
 	// stmtSecret signs statement verification codes.
 	stmtSecret []byte
 }
@@ -359,6 +366,7 @@ func main() {
 	// PSSP). All env-configured; absent credentials leave nil clients and
 	// the routes answer 503 RAIL_UNCONFIGURED.
 	d.paySchedules = map[string]payroll.Schedule{}
+	d.stmtJobs = map[string]bool{}
 	if c, ok := payroll.NewERPNextFromEnv(); ok {
 		d.erpnext = &c
 		log.Printf("member-svc: payroll: ERPNext adapter configured (%s)", httpsrv.Getenv("ERPNEXT_BASE_URL", ""))
@@ -404,6 +412,26 @@ func main() {
 		log.Printf("member-svc: ledger write-through to Postgres (single ledger authority)")
 	} else {
 		log.Printf("member-svc: DATABASE_URL unset — ledger is in-memory only (state evaporates on restart)")
+	}
+
+	// Wave 3 event backbone: one bus attached to every engine. Kafka-backed
+	// when KAFKA_BROKERS is set (failures logged, never fatal); in-process
+	// bus otherwise (dev/tests). Engines publish after their locks release.
+	{
+		var bus events.Publisher = events.NewBus()
+		if brokers := httpsrv.Getenv("KAFKA_BROKERS", ""); brokers != "" {
+			kp := stream.NewPublisher(brokers)
+			bus = kp.BusAdapter()
+			log.Printf("member-svc: event backbone: Kafka publisher (%s)", brokers)
+		} else {
+			log.Printf("member-svc: event backbone: in-process bus (set KAFKA_BROKERS for Kafka)")
+		}
+		d.ledger.SetBus(bus)
+		d.recon.SetBus(bus)
+		d.retirees.SetBus(bus)
+		d.onb.SetBus(bus)
+		d.docupload.SetBus(bus)
+		d.ekyc.SetBus(bus)
 	}
 	if snapRepo != nil {
 		d.docslib.AttachSink(snapRepo)
@@ -701,6 +729,12 @@ var apiRoutes = []routeEntry{
 	{"GET", "/api/v1/pencom/pssp/schedules/{ref}", func(d *deps) http.HandlerFunc { return d.psspStatus }},
 	// Wave-2 money path: PRA s.11 late-remittance penalty report (BR-12).
 	{"GET", "/api/v1/pencom/penalties/report", func(d *deps) http.HandlerFunc { return d.pencomPenaltyReport }},
+	// Wave-3 scheduler job triggers (staff-gated; called by cmd/scheduler).
+	{"POST", "/api/v1/jobs/retiree-campaign", func(d *deps) http.HandlerFunc { return d.jobRetireeCampaign }},
+	{"POST", "/api/v1/jobs/retiree-payroll-run", func(d *deps) http.HandlerFunc { return d.jobRetireePayrollRun }},
+	{"POST", "/api/v1/jobs/statements-generate", func(d *deps) http.HandlerFunc { return d.jobStatementsGenerate }},
+	{"POST", "/api/v1/jobs/audit-verify", func(d *deps) http.HandlerFunc { return d.jobAuditVerify }},
+	{"POST", "/api/v1/jobs/penalties-accrue", func(d *deps) http.HandlerFunc { return d.jobPenaltiesAccrue }},
 	// Gap 10: pricing product surface + distribution partner network.
 	{"GET", "/api/v1/pricing/catalog", func(d *deps) http.HandlerFunc { return d.pricingCatalog }},
 	{"POST", "/api/v1/pricing/quote", func(d *deps) http.HandlerFunc { return d.pricingQuote }},
@@ -1238,29 +1272,20 @@ func (d *deps) resolveException(w http.ResponseWriter, r *http.Request) {
 // balance for the member's RSA.
 func (d *deps) statementJSON(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	p, ok := d.members.Person(id)
-	if !ok {
-		httpsrv.WriteError(w, http.StatusNotFound, "NOT_FOUND", errors.New("member not found"))
-		return
-	}
 	tenant := httpsrv.TenantOf(r)
 	period := r.URL.Query().Get("period")
 	if period == "" {
 		period = time.Now().UTC().Format("2006-01")
 	}
-	closing := d.ledger.Balance(rsaAccount(id))
 	// Wave-2 statement completeness: opening balance at period start,
 	// per-fund unit holdings valued at the latest NAV, and the period's
-	// ledger-derived transactions with running balances.
-	opening, txns := memberStatementActivity(d.ledger, rsaAccount(id), period)
-	payload := statement.Payload{
-		ID: "stmt-" + id + "-" + period, TenantID: tenant, RSAID: id,
-		MemberName: p.FullName, RSAPIN: id, Period: period,
-		OpeningBalance: opening, ClosingBalance: closing,
-		Holdings: d.enrichedHoldings(id), Transactions: txns,
-		GeneratedAt: time.Now().UTC(),
+	// ledger-derived transactions with running balances (buildStatement is
+	// the shared core with the batch statements-generate job).
+	payload, err := d.buildStatement(tenant, id, period)
+	if err != nil {
+		httpsrv.WriteError(w, http.StatusNotFound, "NOT_FOUND", err)
+		return
 	}
-	payload.VerifyCode = statement.Sign(d.stmtSecret, tenant, id, period, closing)
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "statement.generated",
 		EntityType: "statement", EntityID: payload.ID})
 	httpsrv.WriteJSON(w, http.StatusOK, payload)

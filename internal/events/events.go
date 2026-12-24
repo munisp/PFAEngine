@@ -34,7 +34,17 @@ const (
 	TopicTenantProvisioned     = "tenant.provisioned"
 	TopicEmployerDefault       = "employer.default.detected"
 	TopicScreeningFlag         = "aml.screening.flagged"
+	// TopicKYCReview fires when eKYC routes a session to human review
+	// (casemgmt KYC_REVIEW); complements kyc.verified (auto-approve).
+	TopicKYCReview = "kyc.review"
 )
+
+// Publisher is the minimal publish surface engines take via their SetBus
+// hooks. *Bus satisfies it for the in-process backbone; stream.BusAdapter
+// satisfies it for Kafka. Engines must treat a nil Publisher as a no-op.
+type Publisher interface {
+	Publish(e Envelope)
+}
 
 // Envelope is the canonical event envelope carried on the backbone.
 type Envelope struct {

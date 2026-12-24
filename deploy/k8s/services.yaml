@@ -1,0 +1,941 @@
+# Kubernetes workloads for every PFAEngine app service (DR wave 3 expansion).
+#
+# Mirrors deploy/docker-compose.yml 1:1 for the app tier. api-gateway lives in
+# base.yaml (with its HPA); this file carries the remaining Go services, the
+# Python sidecars, the Rust storage gateway, and the headless Temporal worker.
+#
+# Data tier is INTENTIONALLY ABSENT (do not hand-roll StatefulSets here):
+#   postgres  -> CloudNativePG (operator-managed HA + WAL archiving + PITR)
+#   kafka     -> Strimzi operator
+#   minio     -> MinIO Operator (versioning + lifecycle for DR copies)
+#   temporal  -> temporalio Helm chart (with its own datastore)
+# See docs/DR.md for the rationale and docs/RUNBOOK-DB.md for DB operations.
+
+# ---- Go HTTP services (ClusterIP on the compose container port) ----
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: identity
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: identity }
+  template:
+    metadata:
+      labels: { app: identity }
+    spec:
+      containers:
+        - name: identity
+          image: ghcr.io/munisp/pfaengine/identity:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8081 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8081 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8081 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: identity
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: identity }
+  ports:
+    - { name: http, port: 8081, targetPort: 8081 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kyc
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: kyc }
+  template:
+    metadata:
+      labels: { app: kyc }
+    spec:
+      containers:
+        - name: kyc
+          image: ghcr.io/munisp/pfaengine/kyc:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8082 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8082 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8082 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kyc
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: kyc }
+  ports:
+    - { name: http, port: 8082, targetPort: 8082 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: member
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: member }
+  template:
+    metadata:
+      labels: { app: member }
+    spec:
+      containers:
+        - name: member
+          image: ghcr.io/munisp/pfaengine/member:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8083 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8083 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8083 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: member
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: member }
+  ports:
+    - { name: http, port: 8083, targetPort: 8083 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: contribution
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: contribution }
+  template:
+    metadata:
+      labels: { app: contribution }
+    spec:
+      containers:
+        - name: contribution
+          image: ghcr.io/munisp/pfaengine/contribution:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8084 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8084 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8084 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: contribution
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: contribution }
+  ports:
+    - { name: http, port: 8084, targetPort: 8084 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reconciliation
+  namespace: pfaengine
+spec:
+  replicas: 2 # compose remaps host 8095->8085 (host 8085 taken by keycloak); in-cluster the Service is simply 8085
+  selector:
+    matchLabels: { app: reconciliation }
+  template:
+    metadata:
+      labels: { app: reconciliation }
+    spec:
+      containers:
+        - name: reconciliation
+          image: ghcr.io/munisp/pfaengine/reconciliation:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8085 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8085 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8085 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: reconciliation
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: reconciliation }
+  ports:
+    - { name: http, port: 8085, targetPort: 8085 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: ledger }
+  template:
+    metadata:
+      labels: { app: ledger }
+    spec:
+      containers:
+        - name: ledger
+          image: ghcr.io/munisp/pfaengine/ledger:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8086 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8086 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8086 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: ledger }
+  ports:
+    - { name: http, port: 8086, targetPort: 8086 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: statement
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: statement }
+  template:
+    metadata:
+      labels: { app: statement }
+    spec:
+      containers:
+        - name: statement
+          image: ghcr.io/munisp/pfaengine/statement:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8087 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8087 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8087 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: statement
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: statement }
+  ports:
+    - { name: http, port: 8087, targetPort: 8087 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: reporting
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: reporting }
+  template:
+    metadata:
+      labels: { app: reporting }
+    spec:
+      containers:
+        - name: reporting
+          image: ghcr.io/munisp/pfaengine/reporting:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8088 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8088 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8088 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: reporting
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: reporting }
+  ports:
+    - { name: http, port: 8088, targetPort: 8088 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notification
+  namespace: pfaengine
+spec:
+  replicas: 2 # serves /webhooks/whatsapp for Meta Cloud API deliveries (see ingress.yaml)
+  selector:
+    matchLabels: { app: notification }
+  template:
+    metadata:
+      labels: { app: notification }
+    spec:
+      containers:
+        - name: notification
+          image: ghcr.io/munisp/pfaengine/notification:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8089 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8089 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8089 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: notification
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: notification }
+  ports:
+    - { name: http, port: 8089, targetPort: 8089 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audit
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: audit }
+  template:
+    metadata:
+      labels: { app: audit }
+    spec:
+      containers:
+        - name: audit
+          image: ghcr.io/munisp/pfaengine/audit:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8090 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8090 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8090 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: audit
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: audit }
+  ports:
+    - { name: http, port: 8090, targetPort: 8090 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: employer-portal
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: employer-portal }
+  template:
+    metadata:
+      labels: { app: employer-portal }
+    spec:
+      containers:
+        - name: employer-portal
+          image: ghcr.io/munisp/pfaengine/employer-portal:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8091 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8091 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8091 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: employer-portal
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: employer-portal }
+  ports:
+    - { name: http, port: 8091, targetPort: 8091 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: benefit
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: benefit }
+  template:
+    metadata:
+      labels: { app: benefit }
+    spec:
+      containers:
+        - name: benefit
+          image: ghcr.io/munisp/pfaengine/benefit:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8092 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8092 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8092 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: benefit
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: benefit }
+  ports:
+    - { name: http, port: 8092, targetPort: 8092 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: transfer
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: transfer }
+  template:
+    metadata:
+      labels: { app: transfer }
+    spec:
+      containers:
+        - name: transfer
+          image: ghcr.io/munisp/pfaengine/transfer:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8093 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8093 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8093 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: transfer
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: transfer }
+  ports:
+    - { name: http, port: 8093, targetPort: 8093 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fund-pricing
+  namespace: pfaengine
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: fund-pricing }
+  template:
+    metadata:
+      labels: { app: fund-pricing }
+    spec:
+      containers:
+        - name: fund-pricing
+          image: ghcr.io/munisp/pfaengine/fund-pricing:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8094 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8094 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8094 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fund-pricing
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: fund-pricing }
+  ports:
+    - { name: http, port: 8094, targetPort: 8094 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: member-svc
+  namespace: pfaengine
+spec:
+  replicas: 2 # orchestrator: calls kyc-service/ml-serve/ollama/falkordb + storage-svc/minio (see Cilium policies)
+  selector:
+    matchLabels: { app: member-svc }
+  template:
+    metadata:
+      labels: { app: member-svc }
+    spec:
+      containers:
+        - name: member-svc
+          image: ghcr.io/munisp/pfaengine/member-svc:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8096 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8096 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8096 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: member-svc
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: member-svc }
+  ports:
+    - { name: http, port: 8096, targetPort: 8096 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: analytics-svc
+  namespace: pfaengine
+spec:
+  replicas: 2 # read-only over the analytics schema; 503 ANALYTICS_NOT_READY until analytics-run populates it
+  selector:
+    matchLabels: { app: analytics-svc }
+  template:
+    metadata:
+      labels: { app: analytics-svc }
+    spec:
+      containers:
+        - name: analytics-svc
+          image: ghcr.io/munisp/pfaengine/analytics-svc:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8097 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8097 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8097 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: analytics-svc
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: analytics-svc }
+  ports:
+    - { name: http, port: 8097, targetPort: 8097 }
+
+# ---- Temporal worker: headless poller, no listener, no Service ----
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: pfaengine
+spec:
+  replicas: 2 # no containerPort/Service: polls Temporal task queue pfaengine-core; Cilium temporal-clients-egress
+  selector:
+    matchLabels: { app: worker }
+  template:
+    metadata:
+      labels: { app: worker }
+    spec:
+      containers:
+        - name: worker
+          image: ghcr.io/munisp/pfaengine/worker:v1.0.0 # pinned release tag
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+
+# ---- storage-svc + Python sidecars ----
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: storage-svc
+  namespace: pfaengine
+spec:
+  replicas: 2 # OpenDAL object-storage gateway (Rust); PUT/GET /obj, POST /presign
+  selector:
+    matchLabels: { app: storage-svc }
+  template:
+    metadata:
+      labels: { app: storage-svc }
+    spec:
+      containers:
+        - name: storage-svc
+          image: ghcr.io/munisp/pfaengine/storage-svc:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8110 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8110 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8110 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: storage-svc
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: storage-svc }
+  ports:
+    - { name: http, port: 8110, targetPort: 8110 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kyc-service
+  namespace: pfaengine
+spec:
+  replicas: 2 # Python eKYC sidecar (OCR/face/liveness); PII-adjacent, member-svc only
+  selector:
+    matchLabels: { app: kyc-service }
+  template:
+    metadata:
+      labels: { app: kyc-service }
+    spec:
+      containers:
+        - name: kyc-service
+          image: ghcr.io/munisp/pfaengine/kyc-service:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8105 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8105 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8105 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kyc-service
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: kyc-service }
+  ports:
+    - { name: http, port: 8105, targetPort: 8105 }
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ml-serve
+  namespace: pfaengine
+spec:
+  replicas: 2 # Python FraudFusion inference; /score only, registry stays out-of-band
+  selector:
+    matchLabels: { app: ml-serve }
+  template:
+    metadata:
+      labels: { app: ml-serve }
+    spec:
+      containers:
+        - name: ml-serve
+          image: ghcr.io/munisp/pfaengine/ml-serve:v1.0.0 # pinned release tag
+          ports: [{ containerPort: 8077 }]
+          envFrom:
+            # Placeholder: Secret materialised by external-secrets.yaml
+            # (ESO) from Vault. Inventory mirrors .env.example — every var a
+            # service needs (DATABASE_URL, SIGNING_SECRET, vendor keys, ...)
+            # arrives via this one Secret; pods never see plaintext in git.
+            - secretRef: { name: pfaengine-secrets }
+          securityContext: # non-root (matches Dockerfile uid 10001)
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          readinessProbe: { httpGet: { path: /readyz, port: 8077 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8077 } }
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ml-serve
+  namespace: pfaengine
+spec:
+  type: ClusterIP
+  selector: { app: ml-serve }
+  ports:
+    - { name: http, port: 8077, targetPort: 8077 }
+

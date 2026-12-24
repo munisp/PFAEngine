@@ -11,6 +11,8 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+
+	"github.com/munisp/pfaengine/internal/events"
 )
 
 // Repo is the durable backing store for onboarding cases. Save upserts the
@@ -40,6 +42,11 @@ type PersistentStore struct {
 func NewPersistentStore(mem *Store, repo Repo) *PersistentStore {
 	return &PersistentStore{mem: mem, repo: repo}
 }
+
+// SetBus attaches the event backbone to the wrapped in-memory store
+// (nil-safe no-op); events fire only after the mutation succeeds in
+// memory, i.e. the same point the audit chain records it.
+func (p *PersistentStore) SetBus(b events.Publisher) { p.mem.SetBus(b) }
 
 // Create opens a case (see Store.Create) and persists it. Because mem's ID
 // sequence restarts at 1 in a fresh process, Create skips IDs already

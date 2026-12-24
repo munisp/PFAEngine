@@ -56,7 +56,27 @@ func (p *Publisher) Close() {
 	}
 }
 
-// Subscriber consumes a topic group into a handler (with retry).
+// BusAdapter adapts Publisher to the events.Publisher shape the engine
+// SetBus hooks take (in-process signature, no ctx). Publish failures are
+// logged and swallowed so a Kafka outage never breaks an engine's state
+// transition; the in-memory engine state remains the authority and the
+// event log replays on recovery.
+type BusAdapter struct{ p *Publisher }
+
+func (p *Publisher) BusAdapter() BusAdapter { return BusAdapter{p: p} }
+
+func (a BusAdapter) Publish(e events.Envelope) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := a.p.Publish(ctx, e); err != nil {
+		log.Printf("[stream] publish %s (id=%s) failed: %v", e.Topic, e.ID, err)
+	}
+}
+
+// Subscribe consumes a topic group into a handler. Connection/read
+// failures are logged and retried with exponential backoff (capped at 5s)
+// until ctx is cancelled — a broker that is down at boot must never kill
+// the process or permanently stop consumption (lazy connect).
 func Subscribe(ctx context.Context, brokersCSV, topic, group string, handle func(events.Envelope)) {
 	r := kafka.NewReader(kafka.ReaderConfig{
 		Brokers:  strings.Split(brokersCSV, ","),
@@ -67,12 +87,26 @@ func Subscribe(ctx context.Context, brokersCSV, topic, group string, handle func
 	})
 	go func() {
 		defer r.Close()
+		backoff := 100 * time.Millisecond
 		for {
 			m, err := r.ReadMessage(ctx)
 			if err != nil {
-				log.Printf("[stream] %s reader stopped: %v", topic, err)
-				return
+				if ctx.Err() != nil {
+					log.Printf("[stream] %s reader stopped: %v", topic, ctx.Err())
+					return
+				}
+				log.Printf("[stream] %s read error (retry in %s): %v", topic, backoff, err)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				if backoff < 5*time.Second {
+					backoff *= 2
+				}
+				continue
 			}
+			backoff = 100 * time.Millisecond
 			var e events.Envelope
 			if err := json.Unmarshal(m.Value, &e); err != nil {
 				log.Printf("[stream] bad envelope on %s: %v", topic, err)

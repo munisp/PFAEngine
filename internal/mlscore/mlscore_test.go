@@ -77,3 +77,77 @@ func TestHealth(t *testing.T) {
 		t.Fatalf("got %q err=%v", v, err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Sidecar bearer-token auth (Wave 3 transport security)
+// ---------------------------------------------------------------------------
+
+func TestScoreSendsBearerToken(t *testing.T) {
+	t.Setenv("ML_SERVICE_TOKEN", "ml-secret")
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		json.NewEncoder(w).Encode(ScoreResponse{
+			Score: 0.1, Threshold: 0.45, Model: "fraudfusion:v1", Arm: "champion",
+		})
+	}))
+	defer srv.Close()
+	c := New(srv.URL)
+	if _, ok := c.Score(context.Background(), "mem-1", Txn{TxnID: "t1"}, nil); !ok {
+		t.Fatal("score failed")
+	}
+	if gotAuth != "Bearer ml-secret" {
+		t.Fatalf("Authorization = %q", gotAuth)
+	}
+}
+
+func TestHealthSendsBearerToken(t *testing.T) {
+	t.Setenv("ML_SERVICE_TOKEN", "ml-secret")
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		champ := "fraudfusion:v3"
+		json.NewEncoder(w).Encode(map[string]any{
+			"status": "ok", "champion": &champ, "degraded": false,
+		})
+	}))
+	defer srv.Close()
+	c := New(srv.URL)
+	v, err := c.Health(context.Background())
+	if err != nil || v != "fraudfusion:v3" {
+		t.Fatalf("health = %q, %v", v, err)
+	}
+	if gotAuth != "Bearer ml-secret" {
+		t.Fatalf("Authorization = %q", gotAuth)
+	}
+}
+
+func TestScoreNoTokenSendsNoAuthHeader(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		json.NewEncoder(w).Encode(ScoreResponse{Score: 0.1, Threshold: 0.45})
+	}))
+	defer srv.Close()
+	c := New(srv.URL)
+	if _, ok := c.Score(context.Background(), "mem-1", Txn{TxnID: "t1"}, nil); !ok {
+		t.Fatal("score failed")
+	}
+	if gotAuth != "" {
+		t.Fatalf("dev-mode client must not send Authorization, got %q", gotAuth)
+	}
+}
+
+func TestScoreUnauthorizedFailsClosed(t *testing.T) {
+	t.Setenv("ML_SERVICE_TOKEN", "wrong")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error": "unauthorized"}`))
+	}))
+	defer srv.Close()
+	c := New(srv.URL)
+	if _, ok := c.Score(context.Background(), "mem-1", Txn{TxnID: "t1"}, nil); ok {
+		t.Fatal("401 from ml-serve must fail closed (ok=false → rules fallback)")
+	}
+}
