@@ -109,7 +109,17 @@ func TestPersistRoundTrip(t *testing.T) {
 	}
 	ca, ta := a.Contributions("t1", "RSA-D1")
 	cb, tb := b.Contributions("t1", "RSA-D1")
-	if ta != tb || !reflect.DeepEqual(ca, cb) {
+	// Restore order depends on map iteration / snapshot ordering, so compare
+	// contributions as sets keyed by contribution ID rather than by slice
+	// position.
+	byID := func(cs []Contribution) map[string]Contribution {
+		m := make(map[string]Contribution, len(cs))
+		for _, c := range cs {
+			m[c.ID] = c
+		}
+		return m
+	}
+	if ta != tb || !reflect.DeepEqual(byID(ca), byID(cb)) {
 		t.Fatalf("contributions mismatch: %+v/%v vs %+v/%v", ca, ta, cb, tb)
 	}
 	// Rates and membership restored: a fresh contribution books.

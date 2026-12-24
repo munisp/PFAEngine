@@ -18,6 +18,11 @@ FROM alpine:3.20
 RUN apk add --no-cache ca-certificates wget \
     && adduser -D -u 10001 pfa
 COPY --from=build /bin/service /service
+# cmd/migrate reads SQL files from MIGRATIONS_DIR at runtime; shipping
+# db/migrations in the image lets SERVICE=migrate run as a self-contained
+# one-shot (`docker compose up migrate`). Harmless for other services.
+COPY db /app/db
+ENV MIGRATIONS_DIR=/app/db/migrations
 USER 10001
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

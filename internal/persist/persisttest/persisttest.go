@@ -4,6 +4,7 @@ package persisttest
 
 import (
 	"context"
+	"sort"
 	"sync"
 
 	"github.com/munisp/pfaengine/internal/persist"
@@ -45,10 +46,14 @@ func (s *Store) LoadSnapshots(ctx context.Context, tenantID string) ([]persist.S
 			out = append(out, snap)
 		}
 	}
+	// Map iteration order is nondeterministic; sort so restore order is
+	// stable across runs (flaky reflect.DeepEqual round-trip tests).
+	sortSnapshots(out)
 	return out, nil
 }
 
-// LoadAll returns every snapshot regardless of tenant (multi-tenant tests).
+// LoadAll returns every snapshot regardless of tenant (multi-tenant tests),
+// in deterministic (Kind, TenantID, EntityID) order.
 func (s *Store) LoadAll() []persist.Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -56,7 +61,23 @@ func (s *Store) LoadAll() []persist.Snapshot {
 	for _, snap := range s.byKey {
 		out = append(out, snap)
 	}
+	sortSnapshots(out)
 	return out
+}
+
+// sortSnapshots orders snapshots deterministically by (Kind, TenantID,
+// EntityID) so tests never depend on Go map iteration order.
+func sortSnapshots(snaps []persist.Snapshot) {
+	sort.Slice(snaps, func(i, j int) bool {
+		a, b := snaps[i], snaps[j]
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.TenantID != b.TenantID {
+			return a.TenantID < b.TenantID
+		}
+		return a.EntityID < b.EntityID
+	})
 }
 
 // Count reports how many snapshots of a kind exist.

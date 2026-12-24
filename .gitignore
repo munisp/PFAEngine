@@ -9,6 +9,12 @@ dist/
 
 # build artifacts
 /member-svc
+/migrate
 __pycache__/
 *.pyc
 /analytics-svc
+
+# local environment / secrets — never commit real credentials
+.env
+.env.*
+!.env.example

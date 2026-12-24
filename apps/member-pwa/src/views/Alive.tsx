@@ -32,7 +32,6 @@ function enqueue(memberId: string, dataUrl: string): void {
 export default function Alive({ api, session, locale }: Props) {
   const [stage, setStage] = useState<Stage>('ready')
   const [image, setImage] = useState('')
-  const [source, setSource] = useState<'selfie' | 'file'>('selfie')
   const [busy, setBusy] = useState(false)
   const [cameraFailed, setCameraFailed] = useState(false)
   const videoRef = useRef<HTMLVideoElement | null>(null)
@@ -72,7 +71,6 @@ export default function Alive({ api, session, locale }: Props) {
     canvas.height = video.videoHeight || 480
     canvas.getContext('2d')?.drawImage(video, 0, 0)
     setImage(canvas.toDataURL('image/jpeg', 0.85))
-    setSource('selfie')
     stopCamera()
     setStage('preview')
   }
@@ -83,7 +81,6 @@ export default function Alive({ api, session, locale }: Props) {
     const reader = new FileReader()
     reader.onload = () => {
       setImage(String(reader.result))
-      setSource('file')
       setStage('preview')
     }
     reader.readAsDataURL(file)
@@ -93,9 +90,8 @@ export default function Alive({ api, session, locale }: Props) {
     setBusy(true)
     try {
       await api.submitAliveProof(session.memberId, {
-        proof: source,
-        captured_at: new Date().toISOString(),
-        image_data_url: image,
+        selfie_ref: image,
+        consent: true,
       })
       setStage('success')
     } catch {

@@ -5,7 +5,7 @@
     "database.hostname": "postgres",
     "database.port": "5432",
     "database.user": "postgres",
-    "database.password": "pfaengine",
+    "database.password": "${DB_PASSWORD}",
     "database.dbname": "pfaengine",
     "topic.prefix": "pfaengine",
     "plugin.name": "pgoutput",

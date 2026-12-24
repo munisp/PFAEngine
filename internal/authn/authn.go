@@ -10,6 +10,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,15 +53,23 @@ type Account struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// Service issues and verifies session tokens and manages accounts via an
+// AccountStore (in-memory by default; Postgres when DATABASE_URL is set).
 type Service struct {
-	mu       sync.Mutex
-	accounts map[string]*Account // email -> account
-	secret   []byte
-	seq      int
+	mu     sync.Mutex // guards seq
+	store  AccountStore
+	secret []byte
+	seq    int
 }
 
+// NewService returns a Service backed by the in-memory store (tests, dev).
 func NewService(signingSecret string) *Service {
-	return &Service{accounts: map[string]*Account{}, secret: []byte(signingSecret)}
+	return NewServiceWithStore(signingSecret, NewMemStore())
+}
+
+// NewServiceWithStore returns a Service backed by a durable store.
+func NewServiceWithStore(signingSecret string, store AccountStore) *Service {
+	return &Service{store: store, secret: []byte(signingSecret)}
 }
 
 func hashPassword(pw, salt string) string {
@@ -69,18 +78,39 @@ func hashPassword(pw, salt string) string {
 }
 
 func (s *Service) CreateAccount(tenantID, email, password string, roles ...Role) (*Account, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.accounts[email]; ok {
-		return nil, errors.New("authn: account exists")
-	}
-	s.seq++
 	a := &Account{
-		ID: fmt.Sprintf("acct-%d", s.seq), TenantID: tenantID, Email: email,
+		ID: newAccountID(), TenantID: tenantID, Email: email,
 		PassHash: hashPassword(password, s.IDSalt()), Roles: roles, CreatedAt: time.Now().UTC(),
 	}
-	s.accounts[email] = a
+	if err := s.store.CreateAccount(a); err != nil {
+		return nil, err
+	}
 	return a, nil
+}
+
+// newAccountID mints a unique account ID (random — survives restarts and
+// store switches, unlike a process-local counter).
+func newAccountID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("acct-%d", time.Now().UnixNano())
+	}
+	return "acct-" + hex.EncodeToString(b[:])
+}
+
+// EnsureBootstrapAdmin creates the bootstrap back-office admin on first run
+// (BOOTSTRAP_ADMIN_USERNAME/PASSWORD); it is a no-op when the account
+// already exists. Returns true when the account was created.
+func (s *Service) EnsureBootstrapAdmin(tenantID, email, password string, roles ...Role) (bool, error) {
+	_, err := s.CreateAccount(tenantID, email, password, roles...)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, ErrAccountExists):
+		return false, nil
+	default:
+		return false, err
+	}
 }
 
 func (s *Service) IDSalt() string { return string(s.secret)[:min(16, len(s.secret))] }
@@ -94,30 +124,29 @@ func min(a, b int) int {
 
 // EnrollMFA generates a TOTP secret (base32, RFC 6238).
 func (s *Service) EnrollMFA(email string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	a, ok := s.accounts[email]
-	if !ok {
+	a, err := s.store.Account(email)
+	if err != nil {
 		return "", ErrBadCredentials
 	}
 	raw := make([]byte, 20)
 	_, _ = rand.Read(raw)
 	a.TOTPSecret = base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw)
 	a.MFAEnrolled = true
+	if err := s.store.UpdateAccount(a); err != nil {
+		return "", err
+	}
 	return a.TOTPSecret, nil
 }
 
 // SetDisabled toggles the login gate (FR-520 staff onboarding: the account
 // is created disabled and activated when the onboarding case is approved).
 func (s *Service) SetDisabled(email string, disabled bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	a, ok := s.accounts[email]
-	if !ok {
+	a, err := s.store.Account(email)
+	if err != nil {
 		return ErrBadCredentials
 	}
 	a.Disabled = disabled
-	return nil
+	return s.store.UpdateAccount(a)
 }
 
 // TOTP computes the 6-digit code for a secret at a time (RFC 6238, SHA-1, 30s).
@@ -139,10 +168,8 @@ func TOTP(secretB32 string, at time.Time) (string, error) {
 
 // Login verifies credentials + TOTP, and issues a signed session token.
 func (s *Service) Login(email, password, totpCode string, now time.Time) (string, error) {
-	s.mu.Lock()
-	a, ok := s.accounts[email]
-	s.mu.Unlock()
-	if !ok || a.PassHash != hashPassword(password, s.IDSalt()) {
+	a, err := s.store.Account(email)
+	if err != nil || a.PassHash != hashPassword(password, s.IDSalt()) {
 		return "", ErrBadCredentials
 	}
 	if a.Disabled {
@@ -160,46 +187,56 @@ func (s *Service) Login(email, password, totpCode string, now time.Time) (string
 	return s.issueToken(a)
 }
 
-type claims struct {
-	Sub      string `json:"sub"`
-	TenantID string `json:"tid"`
-	Roles    []Role `json:"roles"`
-	Exp      int64  `json:"exp"`
-}
-
 func (s *Service) issueToken(a *Account) (string, error) {
-	c := claims{Sub: a.ID, TenantID: a.TenantID, Roles: a.Roles, Exp: time.Now().Add(8 * time.Hour).Unix()}
+	c := Claims{
+		Subject: a.ID, TenantID: a.TenantID, Roles: a.Roles, Actor: a.Email,
+		Exp: time.Now().Add(8 * time.Hour).Unix(),
+	}
 	body, _ := json.Marshal(c)
 	sig := hmac.New(sha256.New, s.secret)
 	sig.Write(body)
 	return base64.RawURLEncoding.EncodeToString(body) + "." + base64.RawURLEncoding.EncodeToString(sig.Sum(nil)), nil
 }
 
-// VerifyToken validates signature + expiry.
-func (s *Service) VerifyToken(token string) (tenantID string, roles []Role, err error) {
+// verifyWithSecret validates signature + expiry and returns full claims.
+func verifyWithSecret(secret []byte, token string) (*Claims, error) {
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
-		return "", nil, ErrBadToken
+		return nil, ErrBadToken
 	}
 	body, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", nil, ErrBadToken
+		return nil, ErrBadToken
 	}
 	sig, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", nil, ErrBadToken
+		return nil, ErrBadToken
 	}
-	want := hmac.New(sha256.New, s.secret)
+	want := hmac.New(sha256.New, secret)
 	want.Write(body)
 	if !hmac.Equal(sig, want.Sum(nil)) {
-		return "", nil, ErrBadToken
+		return nil, ErrBadToken
 	}
-	var c claims
+	var c Claims
 	if err := json.Unmarshal(body, &c); err != nil {
-		return "", nil, ErrBadToken
+		return nil, ErrBadToken
 	}
 	if time.Now().Unix() > c.Exp {
-		return "", nil, ErrBadToken
+		return nil, ErrBadToken
+	}
+	return &c, nil
+}
+
+// VerifyClaims validates signature + expiry and returns the token claims.
+func (s *Service) VerifyClaims(token string) (*Claims, error) {
+	return verifyWithSecret(s.secret, token)
+}
+
+// VerifyToken validates signature + expiry.
+func (s *Service) VerifyToken(token string) (tenantID string, roles []Role, err error) {
+	c, err := s.VerifyClaims(token)
+	if err != nil {
+		return "", nil, err
 	}
 	return c.TenantID, c.Roles, nil
 }

@@ -59,11 +59,14 @@ for svc in member-svc employer-portal identity; do
 done
 
 echo "== start =="
-PORT=$SVC_PORT "$BIN/member-svc" >"$BIN/member-svc.log" 2>&1 &
+# AUTH_DEV_MODE=true: this harness drives the legacy header flow
+# (X-Tenant-ID / X-Actor) against services that now default to strict,
+# fail-closed auth.
+PORT=$SVC_PORT AUTH_DEV_MODE=true "$BIN/member-svc" >"$BIN/member-svc.log" 2>&1 &
 SVC_PID=$!
 PORT=$EMP_PORT "$BIN/employer-portal" >"$BIN/employer-portal.log" 2>&1 &
 EMP_PID=$!
-PORT=$ID_PORT "$BIN/identity" >"$BIN/identity.log" 2>&1 &
+PORT=$ID_PORT AUTH_DEV_MODE=true "$BIN/identity" >"$BIN/identity.log" 2>&1 &
 ID_PID=$!
 
 wait_up() {

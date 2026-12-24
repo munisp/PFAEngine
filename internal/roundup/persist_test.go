@@ -114,7 +114,17 @@ func TestPersistRoundTrip(t *testing.T) {
 			t.Fatalf("wallet %s mismatch: %+v vs %+v", m, wa, wb)
 		}
 	}
-	if sa, sb := a.Sweeps("t1", "m1"), b.Sweeps("t1", "m1"); !reflect.DeepEqual(sa, sb) {
+	// Restore order depends on map iteration / snapshot ordering, so compare
+	// sweeps as sets keyed by sweep ID rather than by slice position.
+	sa, sb := a.Sweeps("t1", "m1"), b.Sweeps("t1", "m1")
+	byID := func(ss []Sweep) map[string]Sweep {
+		m := make(map[string]Sweep, len(ss))
+		for _, s := range ss {
+			m[s.ID] = s
+		}
+		return m
+	}
+	if !reflect.DeepEqual(byID(sa), byID(sb)) {
 		t.Fatalf("sweeps mismatch: %+v vs %+v", sa, sb)
 	}
 }

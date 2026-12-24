@@ -93,3 +93,72 @@ contract and the shipped surface from drifting.
 - `sh scripts/smoke.sh` — Tranche 8 smoke (still green).
 - `go test ./...` — unit + handler + contract tests (see
   `internal/httpsrv/middleware_test.go` for 429/413/header coverage).
+
+## Secrets & environment management
+
+All runtime configuration arrives via environment variables; secrets are
+never read from config files, images, or source. The canonical reference is
+`.env.example` at the repo root (copy to `.env` for local dev). `.env` and
+`.env.*` are git-ignored (`!.env.example` negation keeps the template
+tracked) — **committing a real `.env` is a reportable incident**.
+
+### Fail-closed boot policy
+
+Services refuse to boot in production when a required secret is missing
+(`log.Fatal` at startup). `AUTH_DEV_MODE=true` is the only switch that
+permits built-in development defaults (e.g. the statement signing secret in
+`cmd/statement`, the KYC hash salt); every fallback logs a loud warning at
+boot. `AUTH_DEV_MODE` must **never** be set in staging or production.
+Vendor adapters behave analogously: without their credentials the service
+falls back to deterministic mock providers (dev/test only — mocks must
+never serve production traffic).
+
+### Secret inventory
+
+| Variable | Purpose | Rotation | Storage requirement |
+|---|---|---|---|
+| `DATABASE_URL` | Postgres DSN (embeds DB password) | Rotate DB role password quarterly + on any suspected leak; rolling restart | Secret manager; never in compose files for shared envs |
+| `POSTGRES_PASSWORD` | Dev compose DB password; source for the Debezium connector | With `DATABASE_URL` | Secret manager outside local dev |
+| `SIGNING_SECRET` | HMAC session-token signing (identity/member-svc/gateway) | Rotating invalidates all sessions — schedule off-peak, dual-run not supported | K8s Secret / vault; ≥32 random bytes |
+| `STATEMENT_SIGNING_SECRET` | HMAC statement verify codes (statement, member-svc) | Rotate breaks verify of previously issued statements — re-issue or accept invalidation; keep old value read-only for one verification window if required | K8s Secret / vault; fail-closed without `AUTH_DEV_MODE` |
+| `KYC_HASH_SALT` | Salt for persisted NIN/BVN hashes | Rotation invalidates duplicate-detection across existing records — plan a re-hash migration; effectively fixed per environment | K8s Secret / vault |
+| `BOOTSTRAP_ADMIN_PASSWORD` | First-boot admin provisioning | Rotate immediately after first login; unset after bootstrap | Secret manager; short-lived |
+| `STORAGE_SVC_TOKEN` / `STORAGE_TOKEN` | storage-svc service auth | Quarterly; rolling restart both services | K8s Secret / vault |
+| `STORAGE_PRESIGN_SECRET` | Signs pre-signed URLs | Rotation invalidates outstanding pre-signed URLs (short TTL by design) | K8s Secret / vault |
+| `S3_ACCESS_KEY` / `S3_SECRET_KEY` | Object-store credentials (MinIO in dev) | Quarterly; prefer IAM-style short-lived creds where available | Secret manager; never the dev MinIO defaults in prod |
+| `SMILE_ID_API_KEY` (+ `SMILE_ID_PARTNER_ID`) | Smile ID SmartSelfie/verification | Per vendor console; dual-adapter design tolerates a disable during rotation | Vendor creds vault; canonical `SMILE_ID_*` names (legacy `SMILEID_*` deprecated) |
+| `DOJAH_SECRET_KEY` (+ `DOJAH_APP_ID`) | Dojah NIN/BVN aggregator | Per vendor console | Vendor creds vault |
+| `TERMII_API_KEY`, `AT_API_KEY` | SMS/USSD vendors | Per vendor console; unset disables the channel cleanly | Vendor creds vault |
+| `WHATSAPP_ACCESS_TOKEN` / `WHATSAPP_APP_SECRET` / `WHATSAPP_VERIFY_TOKEN` | WhatsApp Cloud API send + webhook signature verification | Token per Meta app cycle; app secret rotation requires updating the Meta app + service together (webhook verify fails closed) | Vendor creds vault |
+| `REMITA_API_KEY` (+ `REMITA_MERCHANT_ID`) | Remita collections | Per Remita integration team | Vendor creds vault |
+| `ERPNEXT_API_KEY` / `ERPNEXT_API_SECRET` | Payroll/ERP integration | Rotate via ERPNext user API keys | Vendor creds vault |
+| `PENCAP_API_KEY`, `RTS_API_KEY`, `PSSP_API_KEY` (+ `*_PFA_CODE`, `*_BASE_URL`) | PenCom/regulatory rails | Per counterparty onboarding docs; required before go-live of each rail | Vendor creds vault |
+| `GRAFANA_ADMIN_PASSWORD` | Dashboards admin | Rotate at deploy; SSO recommended | K8s Secret |
+
+Non-secret config (`KAFKA_BROKERS`, `*_BASE_URL`, `S3_REGION`,
+`TEMPORAL_*`, `I18N_DIR`, tenant/locale knobs, thresholds) may live in
+plain environment/ConfigMaps; see `.env.example` for the full grouped list.
+
+### Kubernetes delivery (recommendation)
+
+Deliver secrets as K8s Secrets mounted via `envFrom: secretRef` (never as
+ConfigMaps, never baked into images). Near-term: adopt
+**ExternalSecrets** (backed by Vault/AWS SM) or **SealedSecrets** so no
+plaintext secret manifests enter Git. Enable encryption-at-rest for etcd
+and restrict RBAC on `secrets` in every namespace.
+
+### Production go-live vendor-credential checklist
+
+1. Every `[REQUIRED-PROD]` variable in `.env.example` is set from the
+   secret manager; `AUTH_DEV_MODE` is unset/`false`.
+2. Real Smile ID + Dojah credentials present (≥2 live aggregators, INT-02)
+   and mocks confirmed disabled; canonical `SMILE_ID_*` names used.
+3. `SIGNING_SECRET`, `STATEMENT_SIGNING_SECRET`, `KYC_HASH_SALT` are
+   unique per environment and ≥32 random bytes.
+4. Database/MinIO/Grafana defaults (`pfaengine`, `minioadmin`, etc.)
+   replaced everywhere, including the Debezium connector registration
+   (`CONNECTOR_DB_PASSWORD`/`POSTGRES_PASSWORD` at register time).
+5. Webhook secrets (`WHATSAPP_APP_SECRET`, `WHATSAPP_VERIFY_TOKEN`) set —
+   verification fails closed without them.
+6. No `.env` file, rendered `postgres-source.json`, or vendor key exists
+   in Git history (`git log -p` / secret scanning before release).

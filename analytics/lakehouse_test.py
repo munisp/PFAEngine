@@ -310,7 +310,7 @@ class TestGoldExport(unittest.TestCase):
         try:
             with pg.cursor() as cur:
                 cur.execute("SELECT aum_kobo FROM analytics.gold_fund_aum_daily "
-                            "ORDER BY price_date LIMIT 1")
+                            "ORDER BY dt LIMIT 1")
                 self.assertEqual(cur.fetchone()[0], 2 * 150_00)
                 cur.execute("SELECT count(*) FROM information_schema.tables "
                             "WHERE table_schema='analytics'")

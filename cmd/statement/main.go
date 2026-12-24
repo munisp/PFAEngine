@@ -3,7 +3,10 @@
 package main
 
 import (
+	"errors"
+	"log"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/appx"
@@ -11,9 +14,33 @@ import (
 	"github.com/munisp/pfaengine/internal/statement"
 )
 
-var signingSecret = []byte("dev-statement-signing-secret")
+// devStatementSigningSecret is a well-known, public value. It may only be
+// used for local development/tests behind an explicit AUTH_DEV_MODE=true;
+// production boots fail closed without STATEMENT_SIGNING_SECRET.
+const devStatementSigningSecret = "dev-statement-signing-secret"
+
+// signingSecretFromEnv resolves the HMAC secret used to sign/verify
+// statement codes. Fail-closed: when STATEMENT_SIGNING_SECRET is unset the
+// service refuses to boot unless AUTH_DEV_MODE=true, in which case it
+// falls back to the built-in dev secret with a loud warning (platform
+// secrets-hygiene policy, docs/SECURITY.md).
+func signingSecretFromEnv(getenv func(string) string) ([]byte, error) {
+	if s := getenv("STATEMENT_SIGNING_SECRET"); s != "" {
+		return []byte(s), nil
+	}
+	if getenv("AUTH_DEV_MODE") == "true" {
+		log.Printf("[statement] WARNING: STATEMENT_SIGNING_SECRET unset — using built-in DEVELOPMENT signing secret (AUTH_DEV_MODE=true). Anybody can forge statement verify codes. NEVER enable in production.")
+		return []byte(devStatementSigningSecret), nil
+	}
+	return nil, errors.New("STATEMENT_SIGNING_SECRET is required (set a strong secret; AUTH_DEV_MODE=true permits the dev default for local development only)")
+}
 
 func main() {
+	signingSecret, err := signingSecretFromEnv(os.Getenv)
+	if err != nil {
+		log.Fatalf("[statement] %v", err)
+	}
+
 	mux := http.NewServeMux()
 	appx.Health(mux, "statement")
 

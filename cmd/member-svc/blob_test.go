@@ -17,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/blobstore"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 )
@@ -33,6 +34,9 @@ func blobTestDeps(t *testing.T) *deps {
 }
 
 // doTenant runs one handler behind the tenant middleware (as the mux does).
+// doTenant invokes a single handler the way the dev-mode middleware chain
+// would: tenant context plus claims reified from the legacy identity
+// headers (the AUTH_DEV_MODE bridge that strict mode removes).
 func doTenant(t *testing.T, h http.HandlerFunc, method, path, tenant, body string, hdr map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -42,6 +46,7 @@ func doTenant(t *testing.T, h http.HandlerFunc, method, path, tenant, body strin
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
+	req = req.WithContext(authn.WithClaims(req.Context(), authn.DevClaimsFromHeaders(req)))
 	rr := httptest.NewRecorder()
 	httpsrv.Tenant(h).ServeHTTP(rr, req)
 	return rr

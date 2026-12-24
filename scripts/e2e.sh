@@ -41,8 +41,9 @@ ok()  { echo "ok    - $1"; }
 bad() { echo "FAIL  - $1"; fails=$((fails + 1)); }
 
 cleanup() {
-    [ "${GW_PID:-}" ]  && kill "$GW_PID"  2>/dev/null
-    [ "${SVC_PID:-}" ] && kill "$SVC_PID" 2>/dev/null
+    [ "${GW_PID:-}" ]    && kill "$GW_PID"    2>/dev/null
+    [ "${SVC_PID:-}" ]   && kill "$SVC_PID"   2>/dev/null
+    [ "${STRICT_PID:-}" ] && kill "$STRICT_PID" 2>/dev/null
     wait 2>/dev/null
 }
 trap cleanup EXIT INT TERM
@@ -55,9 +56,13 @@ mkdir -p "$BIN"
     && ok "api-gateway built" || { bad "api-gateway build"; exit 1; }
 
 echo "== start =="
-PORT=$SVC_PORT "$BIN/member-svc" >"$BIN/member-svc.log" 2>&1 &
+# AUTH_DEV_MODE=true: this harness drives the legacy header flow
+# (X-Tenant-ID / X-Actor / X-Approver-*); the strict verified-token mode
+# gets its own negative check below.
+PORT=$SVC_PORT AUTH_DEV_MODE=true "$BIN/member-svc" >"$BIN/member-svc.log" 2>&1 &
 SVC_PID=$!
-PORT=$GW_PORT MEMBER_SERVICE_URL=$SVC CONTRIBUTION_SERVICE_URL=$SVC RECON_SERVICE_URL=$SVC \
+PORT=$GW_PORT AUTH_DEV_MODE=true \
+    MEMBER_SERVICE_URL=$SVC CONTRIBUTION_SERVICE_URL=$SVC RECON_SERVICE_URL=$SVC \
     STATEMENT_SERVICE_URL=$SVC AUDIT_SERVICE_URL=$SVC \
     KYC_SERVICE_URL=$SVC BENEFIT_SERVICE_URL=$SVC TRANSFER_SERVICE_URL=$SVC \
     "$BIN/api-gateway" >"$BIN/api-gateway.log" 2>&1 &
@@ -86,6 +91,27 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$GW/api/v1/members" -d '{
 code=$(curl -s -o /dev/null -w '%{http_code}' "$GW/api/v1/members/prs-x/balance" \
     -H "X-Tenant-ID: $TENANT" -H "Authorization: Bearer e2e-bogus-token")
 [ "$code" = "401" ] && ok "invalid bearer token rejected (401)" || bad "bad auth = $code, want 401"
+
+echo "== strict mode: staff route without token -> 401 (fail-closed) =="
+# Boot a second member-svc in STRICT mode (no AUTH_DEV_MODE): secrets are
+# mandatory at boot and every non-public route requires a verified token.
+STRICT_PORT=${STRICT_PORT:-18097}
+STRICT=http://127.0.0.1:$STRICT_PORT
+PORT=$STRICT_PORT SIGNING_SECRET=e2e-strict-signing-secret \
+    KYC_HASH_SALT=e2e-strict-salt STATEMENT_SIGNING_SECRET=e2e-strict-stmt \
+    "$BIN/member-svc" >"$BIN/member-svc-strict.log" 2>&1 &
+STRICT_PID=$!
+if wait_up "$STRICT/healthz"; then
+    ok "strict member-svc booted (secrets present, no dev mode)"
+    code=$(curl -s -o /dev/null -w '%{http_code}' "$STRICT/api/v1/audit/export?tenant=$TENANT" \
+        -H "X-Tenant-ID: $TENANT" -H "X-Actor: mallory" -H "X-Actor-Role: ADMIN" \
+        -H "X-Approver-1: mallory" -H "X-Approver-2: forged")
+    [ "$code" = "401" ] && ok "strict mode: forged identity headers without token rejected (401)" \
+        || bad "strict staff route = $code, want 401"
+else
+    bad "strict member-svc did not boot"; cat "$BIN/member-svc-strict.log"
+fi
+kill "$STRICT_PID" 2>/dev/null; STRICT_PID=
 
 hdrs=$(curl -s -D - -o /dev/null "$GW/api/v1/members/prs-x/balance" -H "X-Tenant-ID: $TENANT")
 case $hdrs in

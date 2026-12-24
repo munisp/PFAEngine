@@ -84,7 +84,17 @@ func TestPersistRoundTrip(t *testing.T) {
 	if err := b.Restore(snaps); err != nil {
 		t.Fatal(err)
 	}
-	if ra, rb := a.Reports("t1", "im-1"), b.Reports("t1", "im-1"); !reflect.DeepEqual(ra, rb) {
+	// Restore order depends on map iteration / snapshot ordering, so compare
+	// reports as sets keyed by report ID rather than by slice position.
+	ra, rb := a.Reports("t1", "im-1"), b.Reports("t1", "im-1")
+	byID := func(ms []Metrics) map[string]Metrics {
+		m := make(map[string]Metrics, len(ms))
+		for _, r := range ms {
+			m[r.ID] = r
+		}
+		return m
+	}
+	if !reflect.DeepEqual(byID(ra), byID(rb)) {
 		t.Fatalf("reports mismatch: %+v vs %+v", ra, rb)
 	}
 	if ua, ub := a.Rollup("t1", "im-1"), b.Rollup("t1", "im-1"); ua != ub {

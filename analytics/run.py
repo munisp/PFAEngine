@@ -67,11 +67,18 @@ TABLE_TO_GOLD_DIRECT: dict[str, tuple[str, ...]] = {
     "benefit_claim": ("07_retirement_pipeline",),
 }
 
-# DuckDB -> Postgres type map for the analytics schema export. Gold models
-# are expected to only emit these column types (kobo stays BIGINT).
+# Arrow -> Postgres type map for the analytics schema export, keyed by
+# upper-cased str(pyarrow.DataType) of the DuckDB result schema (e.g.
+# "int64", "string", "date32", "timestamp[us]"). Gold models are expected
+# to only emit these column types (kobo stays BIGINT).
 _PG_TYPES = {
-    "BIGINT": "BIGINT", "INTEGER": "INTEGER", "HUGEINT": "NUMERIC",
-    "VARCHAR": "TEXT", "BOOLEAN": "BOOLEAN", "DATE": "DATE",
+    "INT8": "SMALLINT", "INT16": "SMALLINT", "INT32": "INTEGER",
+    "INT64": "BIGINT",
+    "UINT8": "SMALLINT", "UINT16": "INTEGER", "UINT32": "BIGINT",
+    "UINT64": "NUMERIC",
+    "STRING": "TEXT", "LARGE_STRING": "TEXT",
+    "BOOL": "BOOLEAN",
+    "DATE32": "DATE", "DATE64": "DATE",
     "DOUBLE": "DOUBLE PRECISION", "FLOAT": "DOUBLE PRECISION",
     "TIMESTAMP": "TIMESTAMPTZ", "TIMESTAMP_S": "TIMESTAMPTZ",
     "TIMESTAMP WITH TIME ZONE": "TIMESTAMPTZ",
@@ -264,15 +271,19 @@ def export_gold(con, dsn: str, gold_tables: list[str]) -> dict:
                         pg = "TEXT"
                 cols.append((f.name, pg))
             ddl = ", ".join(f'"{n}" {t}' for n, t in cols)
-            rows = [tuple(r) for r in arrow.to_pylist()]
+            # to_pylist() yields row dicts — project values in schema order
+            # (tuple(dict) would give the column names, not the values).
+            names = [n for n, _ in cols]
+            rows = [tuple(r[n] for n in names) for r in arrow.to_pylist()]
             with conn:  # one txn per table: no empty-window for readers
                 with conn.cursor() as cur:
                     cur.execute(f'DROP TABLE IF EXISTS analytics."{tbl}"')
                     cur.execute(f'CREATE TABLE analytics."{tbl}" ({ddl})')
                     if rows:
-                        ph = "(" + ",".join(["%s"] * len(cols)) + ")"
+                        # execute_values requires a single %s placeholder;
+                        # it expands the per-row template itself.
                         execute_values(
-                            cur, f'INSERT INTO analytics."{tbl}" VALUES {ph}',
+                            cur, f'INSERT INTO analytics."{tbl}" VALUES %s',
                             rows, page_size=10_000)
             counts[tbl] = len(rows)
             log.info("export analytics.%-38s rows=%d", tbl, len(rows))

@@ -3,23 +3,54 @@
 package main
 
 import (
+	"log"
 	"net/http"
+	"os"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/kyc"
 	"github.com/munisp/pfaengine/internal/vendors"
-	"os"
 )
+
+const defaultSmileIDBaseURL = "https://api.smileidentity.com/v2"
+
+// smileIDCreds resolves Smile ID credentials. Canonical names are
+// SMILE_ID_* (matching internal/vendors/env.go, compose, and the docs);
+// the legacy SMILEID_* spellings remain as a deprecated fallback so
+// existing deployments keep booting, with a loud rename warning.
+func smileIDCreds(getenv func(string) string) (partnerID, apiKey, baseURL string) {
+	partnerID, apiKey = getenv("SMILE_ID_PARTNER_ID"), getenv("SMILE_ID_API_KEY")
+	legPartner, legKey := getenv("SMILEID_PARTNER_ID"), getenv("SMILEID_API_KEY")
+	if (partnerID == "" && legPartner != "") || (apiKey == "" && legKey != "") {
+		log.Printf("[kyc] WARNING: deprecated SMILEID_PARTNER_ID/SMILEID_API_KEY in use — rename to SMILE_ID_PARTNER_ID/SMILE_ID_API_KEY; legacy spellings will be removed in a future release")
+		if partnerID == "" {
+			partnerID = legPartner
+		}
+		if apiKey == "" {
+			apiKey = legKey
+		}
+	}
+	baseURL = getenv("SMILE_ID_BASE_URL")
+	if baseURL == "" {
+		if leg := getenv("SMILEID_BASE_URL"); leg != "" {
+			log.Printf("[kyc] WARNING: deprecated SMILEID_BASE_URL in use — rename to SMILE_ID_BASE_URL")
+			baseURL = leg
+		} else {
+			baseURL = defaultSmileIDBaseURL
+		}
+	}
+	return partnerID, apiKey, baseURL
+}
 
 func main() {
 	// INT-02: >=2 contracted aggregators from day one. Real adapters when
 	// credentials are present; deterministic mocks otherwise (dev/test).
 	providers := []kyc.Provider{}
-	if os.Getenv("SMILEID_API_KEY") != "" {
+	if partnerID, apiKey, baseURL := smileIDCreds(os.Getenv); apiKey != "" {
 		providers = append(providers, &vendors.SmileID{
-			PartnerID: os.Getenv("SMILEID_PARTNER_ID"), APIKey: os.Getenv("SMILEID_API_KEY"),
-			BaseURL: appx.Env("SMILEID_BASE_URL", "https://api.smileidentity.com/v2"),
+			PartnerID: partnerID, APIKey: apiKey,
+			BaseURL: baseURL,
 		})
 	} else {
 		providers = append(providers, kyc.MockProvider{ProviderName: appx.Env("KYC_PROVIDER_A", "smileid")})

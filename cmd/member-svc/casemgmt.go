@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/casemgmt"
 	"github.com/munisp/pfaengine/internal/crm"
 	"github.com/munisp/pfaengine/internal/httpsrv"
@@ -500,8 +501,10 @@ func (d *deps) memberFacts(tenantID, memberID string) (crm.MemberFacts, error) {
 	return f, nil
 }
 
+// actorOf returns the verified actor identity from the request claims
+// (X-Actor is honoured only via the AUTH_DEV_MODE header bridge).
 func actorOf(r *http.Request) string {
-	if a := r.Header.Get("X-Actor"); a != "" {
+	if a := authn.ActorOf(r); a != "" {
 		return a
 	}
 	return "staff"

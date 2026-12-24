@@ -658,3 +658,39 @@ contract); 43 analytics Python tests OK; compose YAML linted.
 - Caveats: storage-svc Dockerfile untested (no docker in sandbox);
   DuckDB model builds need local/fs lake; AT shortcode registration
   manual; Rust 1.83 MSRV pins in Cargo.lock (rsproxy.cn mirror).
+
+## Wave 1 (Safety) — production-audit remediation (2026-12-24)
+Closes the audit's safety blockers. Verified: go build/vet/test all green
+incl. live-DB store tests (0012_auth migration), analytics 43/43 (zero
+skips), smoke/e2e/e2e-onboarding ALL PASS, compose YAML + port audit clean.
+
+- AuthN/Z hardening: verified-claims middleware (internal/authn Claims +
+  RequireAuth), api-gateway edge strips client identity headers and
+  rewrites ONLY from verified token claims (public allowlist for webhooks);
+  member-svc RequireAuth replaces OptionalAuth pass-through; staff roles /
+  maker-checker / dual-control sourced from verified claims not headers;
+  identity accounts now Postgres-backed (migration 0012_auth.sql,
+  bootstrap admin from env); AUTH_DEV_MODE=true dev bridge for local/e2e.
+- Secrets hygiene: SIGNING_SECRET/KYC_HASH_SALT/STATEMENT_SIGNING_SECRET
+  fail-closed at boot outside dev mode (incl. cmd/statement env-ization);
+  SMILEID_* → SMILE_ID_* in cmd/kyc (legacy fallback); .env.example
+  (75 vars, REQUIRED-PROD tagged); .gitignore .env (+!.env.example);
+  Debezium connector password → templated (postgres-source.json.tpl,
+  register.sh renders from env, never into repo); docs/SECURITY.md
+  secrets-management section.
+- Deterministic bug fixes: nil *store.CaseRepo panic (e2e.sh failure) —
+  nil-safe methods + ErrNoDB sentinel + regression test; esg + diaspora +
+  roundup persist-test flakes (by-ID set-compare + persisttest
+  deterministic sort) — 20/20 stable; analytics export_gold 3 stacked
+  bugs (execute_values template, row projection, pyarrow type map) — 43/43
+  live-DB green; PWA AliveProof contract aligned to server
+  ({selfie_ref, consent}) — build clean.
+- Compose/deploy: DATABASE_URL for all 19 Go services; cmd/migrate
+  one-shot runner (schema_migrations, idempotent, 0011 already-exists
+  tolerant) with service_completed_successfully gating + postgres
+  healthcheck; volumes for minio/kafka/opensearch/keycloak/mlflow;
+  connect host port 8183 (collision fixed); worker (Temporal) deployed;
+  cdc-consumer depends on kafka; STORAGE_SVC_TOKEN required-marker aligned.
+- Remaining (Wave 2/3): money path (unit allocation, recon-resolve→ledger,
+  payout debits), event backbone producers, scheduling, TLS, backup/DR,
+  k8s data tier, 12 services not yet reading DATABASE_URL.

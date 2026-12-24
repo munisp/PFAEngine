@@ -32,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/blobstore"
 	"github.com/munisp/pfaengine/internal/docupload"
 	"github.com/munisp/pfaengine/internal/httpsrv"
@@ -152,8 +153,9 @@ func (d *deps) docDownloadURL(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusNotFound, "NOT_FOUND", errors.New("document not found"))
 		return
 	}
-	role := strings.ToUpper(strings.TrimSpace(r.Header.Get("X-Actor-Role")))
-	if role != "STAFF" && role != "ADMIN" {
+	// Staff bypass the ownership check via the verified claims role; members
+	// must prove ownership via the member_id query param.
+	if !authn.ClaimsOf(r).HasStaffRole() {
 		if memberID := r.URL.Query().Get("member_id"); memberID == "" || memberID != doc.MemberID {
 			httpsrv.WriteError(w, http.StatusForbidden, "FORBIDDEN",
 				errors.New("members may only fetch their own documents"))

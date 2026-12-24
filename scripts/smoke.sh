@@ -48,9 +48,12 @@ mkdir -p "$BIN"
     && ok "api-gateway built" || { bad "api-gateway build"; exit 1; }
 
 echo "== start =="
-PORT=$SVC_PORT "$BIN/member-svc" >"$BIN/member-svc.log" 2>&1 &
+# AUTH_DEV_MODE=true: the smoke harness drives the legacy header flow
+# (X-Tenant-ID / X-Actor*); strict verified-token mode is covered in e2e.sh.
+PORT=$SVC_PORT AUTH_DEV_MODE=true "$BIN/member-svc" >"$BIN/member-svc.log" 2>&1 &
 SVC_PID=$!
-PORT=$GW_PORT MEMBER_SERVICE_URL=$SVC CONTRIBUTION_SERVICE_URL=$SVC RECON_SERVICE_URL=$SVC \
+PORT=$GW_PORT AUTH_DEV_MODE=true \
+    MEMBER_SERVICE_URL=$SVC CONTRIBUTION_SERVICE_URL=$SVC RECON_SERVICE_URL=$SVC \
     STATEMENT_SERVICE_URL=$SVC AUDIT_SERVICE_URL=$SVC \
     KYC_SERVICE_URL=$SVC BENEFIT_SERVICE_URL=$SVC TRANSFER_SERVICE_URL=$SVC \
     "$BIN/api-gateway" >"$BIN/api-gateway.log" 2>&1 &

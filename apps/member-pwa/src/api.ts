@@ -62,12 +62,13 @@ export interface VerifyResponse {
   valid: boolean;
 }
 
-// AliveProof is the I-Am-Alive liveness submission (stub endpoint until the
-// benefit service ships the member-facing route; the view queues offline).
+// AliveProof is the I-Am-Alive liveness submission. It matches the
+// member-svc submitAlive contract (cmd/member-svc/main.go): selfie_ref is
+// the captured image (data URL) handed to the KYC liveness facade, and
+// explicit consent is required (NDPA, FR-106).
 export interface AliveProof {
-  proof: 'selfie' | 'file';
-  captured_at: string;
-  image_data_url?: string;
+  selfie_ref: string;
+  consent: boolean;
 }
 
 /** ApiResult carries the payload plus whether the SW served it from cache. */

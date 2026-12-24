@@ -22,6 +22,7 @@ import (
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/capital"
+	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/kyc"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/onboarding"
@@ -35,10 +36,24 @@ type staffPayload struct {
 }
 
 func main() {
-	auth := authn.NewService(appx.Env("SIGNING_SECRET", "dev-signing-secret-0123456789"))
+	// Auth-hardening: strict mode is the default; AUTH_DEV_MODE=true keeps
+	// the dev secret defaults for local dev with a loud warning.
+	devMode := httpsrv.DevModeEnabled()
+	if devMode {
+		log.Printf("identity: WARNING AUTH_DEV_MODE=true — dev secrets and header trust active; NEVER use in production")
+	}
+	signingSecret, err := httpsrv.SecretFromEnv("SIGNING_SECRET", "dev-signing-secret-0123456789", devMode)
+	if err != nil {
+		log.Fatalf("identity: %v", err)
+	}
+	kycSalt, err := httpsrv.SecretFromEnv("KYC_HASH_SALT", "dev-kyc-salt", devMode)
+	if err != nil {
+		log.Fatalf("identity: %v", err)
+	}
+	auth := authn.NewService(signingSecret)
 	tenants := tenancy.NewRegistry()
 	aud := audit.NewStore()
-	kycSvc := kyc.NewService(appx.Env("KYC_HASH_SALT", "dev-kyc-salt"))
+	kycSvc := kyc.NewService(kycSalt)
 	// Tranche 15b (durable persistence): when DATABASE_URL is set, TENANT
 	// and STAFF onboarding cases write through to Postgres (same
 	// onboarding.Repo as member-svc); otherwise purely in-memory.
@@ -49,8 +64,26 @@ func main() {
 			log.Fatalf("identity: DATABASE_URL set but store.Open failed: %v", err)
 		}
 		defer db.Close()
+		// Auth-hardening: accounts persist to Postgres (auth_account,
+		// migration 0012_auth.sql) so staff logins survive restarts.
+		pgAuth, err := authn.OpenPGStore(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("identity: DATABASE_URL set but auth store open failed: %v", err)
+		}
+		defer pgAuth.Close()
+		auth = authn.NewServiceWithStore(signingSecret, pgAuth)
 		onbRepo = store.NewOnboardingRepo(db)
-		log.Printf("identity: DATABASE_URL set — onboarding persists to Postgres")
+		log.Printf("identity: DATABASE_URL set — onboarding + auth accounts persist to Postgres")
+	}
+	// Bootstrap back-office admin (first run only; logged once).
+	if u, p := appx.Env("BOOTSTRAP_ADMIN_USERNAME", ""), appx.Env("BOOTSTRAP_ADMIN_PASSWORD", ""); u != "" && p != "" {
+		created, err := auth.EnsureBootstrapAdmin(appx.Env("DEFAULT_TENANT", "demo"), u, p, authn.RoleTenantAdmin)
+		if err != nil {
+			log.Fatalf("identity: bootstrap admin: %v", err)
+		}
+		if created {
+			log.Printf("identity: bootstrap admin %q created (TENANT_ADMIN)", u)
+		}
 	}
 	onb := onboarding.NewPersistentStore(onboarding.NewStore(aud), onbRepo)
 

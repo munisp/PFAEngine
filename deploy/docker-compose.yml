@@ -27,10 +27,35 @@ services:
       - -c max_wal_senders=4
     ports: ["5432:5432"]
     volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pfaengine"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # One-shot migration runner (cmd/migrate): applies db/migrations/*.sql
+  # against DATABASE_URL, tracked in schema_migrations. Every Go app service
+  # waits on `migrate: service_completed_successfully` so the schema exists
+  # before boot. Manual equivalent:
+  #   docker compose up migrate && docker compose up
+  migrate:
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: migrate } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # MIGRATIONS_DIR defaults to /app/db/migrations in the image.
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    healthcheck:
+      disable: true # one-shot job; the baked-in HTTP healthcheck does not apply
 
   kafka:
     image: apache/kafka:3.8.0
     ports: ["9092:9092"]
+    # apache/kafka KRaft log dir (KAFKA_LOG_DIRS defaults to
+    # /var/lib/kafka/data in this image) — persists topics across recreation.
+    volumes: ["kafkadata:/var/lib/kafka/data"]
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -47,6 +72,8 @@ services:
       KEYCLOAK_ADMIN: admin
       KEYCLOAK_ADMIN_PASSWORD: admin
     ports: ["8085:8080"]
+    # start-dev uses the embedded dev-file store under /opt/keycloak/data.
+    volumes: ["kcdata:/opt/keycloak/data"]
 
   temporal:
     image: temporalio/auto-setup:1.25
@@ -58,7 +85,9 @@ services:
       POSTGRES_PWD: pfaengine
       POSTGRES_SEEDS: postgres
       DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   minio:
     image: minio/minio:RELEASE.2025-04-22T22-12-26Z # pinned — never :latest
@@ -67,6 +96,7 @@ services:
       MINIO_ROOT_USER: pfaengine
       MINIO_ROOT_PASSWORD: pfaengine123
     ports: ["9000:9000", "9001:9001"]
+    volumes: ["miniodata:/data"]
 
   opensearch:
     image: opensearchproject/opensearch:2
@@ -74,6 +104,7 @@ services:
       discovery.type: single-node
       DISABLE_SECURITY_PLUGIN: "true"
     ports: ["9200:9200"]
+    volumes: ["osdata:/usr/share/opensearch/data"]
 
   # Wazuh SIEM/FIM (AR-09) — enable in regulated deployments:
   # wazuh-manager:
@@ -83,77 +114,155 @@ services:
   api-gateway:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: api-gateway } }
     ports: ["8080:8080"]
-    depends_on: [postgres, kafka]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_started
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
   identity:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: identity } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8081:8081"]
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
   kyc:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: kyc } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8082:8082"]
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8082/healthz"]
   member:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: member } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8083:8083"]
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8083/healthz"]
   contribution:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: contribution } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8084:8084"]
-    depends_on: [postgres, kafka]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_started
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8084/healthz"]
   reconciliation:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: reconciliation } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+    # Deliberate exception to the 1:1 host:container port convention: host
+    # 8085 is taken by keycloak (8085:8080), so reconciliation publishes on
+    # host 8095 while the container still listens on 8085. Nothing in
+    # apps/ or scripts/ references host 8095/8085 directly.
     ports: ["8095:8085"]
-    depends_on: [postgres, kafka]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_started
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8085/healthz"]
   ledger:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: ledger } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8086:8086"]
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8086/healthz"]
   statement:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: statement } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8087:8087"]
-    depends_on: [postgres, minio]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      minio:
+        condition: service_started
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8087/healthz"]
   reporting:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: reporting } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8088:8088"]
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8088/healthz"]
   notification:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: notification } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8089:8089"]
-    depends_on: [postgres, kafka]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_started
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8089/healthz"]
   audit:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: audit } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8090:8090"]
-    depends_on: [postgres, opensearch]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      opensearch:
+        condition: service_started
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/healthz"]
@@ -163,29 +272,56 @@ services:
       # Gap 2 — live Remita RRR generation for remittance files:
       # REMITA_MERCHANT_ID / REMITA_API_KEY / REMITA_BASE_URL
       PORT: "8091"
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8091:8091"]
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8091/healthz"]
   benefit:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: benefit } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8092:8092"]
-    depends_on: [postgres, temporal]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_started
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8092/healthz"]
   transfer:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: transfer } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8093:8093"]
-    depends_on: [postgres, temporal]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      temporal:
+        condition: service_started
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8093/healthz"]
   fund-pricing:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: fund-pricing } }
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8094:8094"]
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8094/healthz"]
@@ -218,7 +354,9 @@ services:
       # OpenDAL storage gateway (storage-svc) — when set, this is the PRIMARY
       # blob backend (takes priority over direct S3 above; docs/OPENDAL.md):
       STORAGE_SVC_URL: http://storage-svc:8110
-      STORAGE_SVC_TOKEN: ${STORAGE_SVC_TOKEN}
+      # Fail-fast like storage-svc: a silently empty token would break blob
+      # access at runtime instead of at deploy time.
+      STORAGE_SVC_TOKEN: ${STORAGE_SVC_TOKEN:?set STORAGE_SVC_TOKEN in .env}
       # Gap 9 — challenge-response (active) liveness:
       # EKYC_REQUIRE_CHALLENGE=true  (fail-closed: passive /biometric rejected)
       # LIVENESS_THRESHOLD=0.60      (mean action score for PASSED)
@@ -228,8 +366,17 @@ services:
       # AT_API_KEY / AT_USERNAME / AT_SHORT_CODE  (sandbox username is "sandbox";
       # AT_BASE_URL=https://api.sandbox.africastalking.com for sandbox)
       # I18N_DIR (default "i18n") supplies the en + pcm-NG canned USSD replies.
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8096:8096"]
-    depends_on: [postgres, kyc-service, minio]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      kyc-service:
+        condition: service_started
+      minio:
+        condition: service_started
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8096/healthz"]
@@ -263,9 +410,12 @@ services:
     # Model tracking server; MLFLOW_TRACKING_URI=http://mlflow:5050 switches
     # pfa_ml.registry from file-based to MLflow-backed automatically.
     image: ghcr.io/mlflow/mlflow:v3.1.0
-    command: mlflow server --host 0.0.0.0 --port 5050 --backend-store-uri sqlite:///mlflow.db --default-artifact-root /artifacts
+    # Backend store is sqlite; put its DB file on a named volume so run
+    # metadata survives container recreation (image runs as root; a named
+    # volume mounted at /mlflowdata works with the default sqlite driver).
+    command: mlflow server --host 0.0.0.0 --port 5050 --backend-store-uri sqlite:////mlflowdata/mlflow.db --default-artifact-root /artifacts
     ports: ["5050:5050"]
-    volumes: ["mlflowartifacts:/artifacts"]
+    volumes: ["mlflowartifacts:/artifacts", "mlflowdata:/mlflowdata"]
 
   ml-train:
     # Continuous training driver: extract -> train -> evaluate -> promote
@@ -277,7 +427,13 @@ services:
       ML_REGISTRY_ROOT: /models
       MLFLOW_TRACKING_URI: http://mlflow:5050
     volumes: ["mlmodels:/models"]
-    depends_on: [postgres, mlflow]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      mlflow:
+        condition: service_started
 
   falkordb:
     # Graph store: fraud rings + pension knowledge graph (KGQA backend)
@@ -305,7 +461,9 @@ services:
       CDC_WATERMARK_PATH: /lake/bronze/cdc_watermark.json
     ports: ["8097:8097"]
     volumes: ["lakedata:/lake:ro"]
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
     healthcheck:
       <<: *app-healthcheck
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8097/healthz"]
@@ -321,7 +479,11 @@ services:
       DATABASE_URL: postgres://postgres:pfaengine@postgres:5432/pfaengine
       LAKE_DIR: /lake
     volumes: ["lakedata:/lake"]
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: "no"
 
   grafana:
@@ -341,7 +503,9 @@ services:
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - grafanadata:/var/lib/grafana
-    depends_on: [postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   # ---- OpenDAL storage gateway (storage-svc/, docs/OPENDAL.md) ----
   storage-svc:
@@ -366,7 +530,9 @@ services:
     # Debezium Connect (Kafka Connect + Postgres source connector).
     image: debezium/connect:2.7
     profiles: ["cdc"]
-    ports: ["8083:8083"]
+    # Host port remapped 8083 -> 8183: the member service owns host 8083.
+    # register.sh defaults to localhost:8083 — pass CONNECT_URL=http://localhost:8183.
+    ports: ["8183:8083"]
     environment:
       BOOTSTRAP_SERVERS: kafka:9092
       GROUP_ID: pfaengine-connect
@@ -381,7 +547,14 @@ services:
       CONNECT_ERRORS_TOLERANCE: all
       CONNECT_ERRORS_LOG_ENABLE: "true"
       CONNECT_ERRORS_LOG_INCLUDE_MESSAGES: "true"
-    depends_on: [kafka, postgres]
+    depends_on:
+      kafka:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      migrate:
+        # 0011_cdc.sql creates the publication the connector subscribes to.
+        condition: service_completed_successfully
     restart: unless-stopped
 
   cdc-consumer:
@@ -397,13 +570,44 @@ services:
       LAKE_DIR: /lake
       CDC_WATERMARK_PATH: /lake/bronze/cdc_watermark.json
     volumes: ["lakedata:/lake"]
-    depends_on: [connect]
+    depends_on:
+      connect:
+        condition: service_started
+      kafka:
+        condition: service_started
     restart: unless-stopped
+
+  # ---- Temporal durable worker (cmd/worker, §7.1) ----
+  worker:
+    # Polls the pfaengine-core task queue for transfer/claim/liveness-
+    # campaign workflows. Headless poller: no ports, no HTTP healthcheck.
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: worker } }
+    environment:
+      TEMPORAL_HOST_PORT: temporal:7233
+      TEMPORAL_NAMESPACE: default
+      # Reserved for activities that write through to Postgres (harmless if
+      # unused — cmd/worker currently only reads TEMPORAL_*).
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+    depends_on:
+      temporal:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      disable: true # no HTTP listener; the baked-in image healthcheck does not apply
 
 volumes:
   pgdata:
+  miniodata:
+  kafkadata:
+  osdata:
+  kcdata:
   mlmodels:
   mlflowartifacts:
+  mlflowdata:
   falkordata:
   ollamadata:
   lakedata:

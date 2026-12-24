@@ -2,26 +2,27 @@ package main
 
 // Gap 10 handlers: tenant-facing pricing product surface — the published
 // tier catalog, deterministic quotes, and effective-dated plan assignment.
-// Plan mutation is staff-gated (X-Actor-Role: STAFF or ADMIN, matching the
-// blob.go convention); catalog/quote reads are open to the tenant.
+// Plan mutation is staff-gated on the verified claims (the legacy
+// X-Actor-Role header is honoured only via the AUTH_DEV_MODE bridge);
+// catalog/quote reads are open to the tenant.
 
 import (
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/pricing"
 )
 
-// requireStaff gates staff/admin-only mutations on the X-Actor-Role header
-// (the blob.go convention: STAFF or ADMIN pass, everything else is 403).
+// requireStaff gates staff/admin-only mutations on the verified claims
+// (STAFF/ADMIN legacy aliases or the OPS/COMPLIANCE/TENANT_ADMIN/AUDITOR
+// RBAC roles pass; everything else is 403).
 func requireStaff(w http.ResponseWriter, r *http.Request) bool {
-	role := strings.ToUpper(strings.TrimSpace(r.Header.Get("X-Actor-Role")))
-	if role != "STAFF" && role != "ADMIN" {
+	if !authn.ClaimsOf(r).HasStaffRole() {
 		httpsrv.WriteError(w, http.StatusForbidden, "FORBIDDEN",
 			errors.New("staff or admin role required"))
 		return false

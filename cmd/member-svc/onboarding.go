@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/kyc"
 	"github.com/munisp/pfaengine/internal/micropension"
@@ -72,7 +73,7 @@ func (d *deps) createOnboardingCase(w http.ResponseWriter, r *http.Request) {
 	}
 	submittedBy := strings.TrimSpace(in.SubmittedBy)
 	if submittedBy == "" {
-		submittedBy = strings.TrimSpace(r.Header.Get("X-Actor"))
+		submittedBy = authn.ActorOf(r) // verified claims (X-Actor only via dev bridge)
 	}
 	if submittedBy == "" {
 		submittedBy = "member-self"
@@ -198,13 +199,13 @@ func (d *deps) runKYCStep(w http.ResponseWriter, tenant, caseID, step string, p 
 }
 
 // approveOnboarding handles POST /api/v1/onboarding/{id}/approve (staff
-// only): the approver identity comes from X-Actor and must differ from the
-// case submitter (maker-checker, §6.2).
+// only): the approver identity comes from the verified claims and must
+// differ from the case submitter (maker-checker, §6.2).
 func (d *deps) approveOnboarding(w http.ResponseWriter, r *http.Request) {
-	approver := strings.TrimSpace(r.Header.Get("X-Actor"))
+	approver := authn.ActorOf(r)
 	if approver == "" {
 		httpsrv.WriteError(w, http.StatusForbidden, "STAFF_REQUIRED",
-			errors.New("X-Actor staff identity header required"))
+			errors.New("authenticated staff identity required"))
 		return
 	}
 	id := r.PathValue("id")
@@ -223,10 +224,10 @@ func (d *deps) approveOnboarding(w http.ResponseWriter, r *http.Request) {
 // rejectOnboarding handles POST /api/v1/onboarding/{id}/reject (staff
 // only, maker-checker) with a mandatory reason.
 func (d *deps) rejectOnboarding(w http.ResponseWriter, r *http.Request) {
-	approver := strings.TrimSpace(r.Header.Get("X-Actor"))
+	approver := authn.ActorOf(r)
 	if approver == "" {
 		httpsrv.WriteError(w, http.StatusForbidden, "STAFF_REQUIRED",
-			errors.New("X-Actor staff identity header required"))
+			errors.New("authenticated staff identity required"))
 		return
 	}
 	var in struct {

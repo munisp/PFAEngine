@@ -79,12 +79,16 @@ import (
 
 // deps bundles the domain stores the handlers operate on.
 type deps struct {
-	kyc      *kyc.Service
-	members  *member.Registry
-	ledger   *ledger.Ledger
-	recon    *recon.Engine
-	audit    *audit.Store
-	authn    *authn.Service
+	kyc     *kyc.Service
+	members *member.Registry
+	ledger  *ledger.Ledger
+	recon   *recon.Engine
+	audit   *audit.Store
+	authn   *authn.Service
+	// devMode is the AUTH_DEV_MODE bridge: when true, requests without a
+	// bearer token get claims reified from the legacy identity headers
+	// (local dev/tests/e2e only; strict mode is the default).
+	devMode  bool
 	retirees *retiree.Register
 	prefs    *prefs.PersistentStore
 	alive    *aliveTracker
@@ -190,7 +194,26 @@ func mlClientFromEnv() *mlscore.Client {
 }
 
 func main() {
-	salt := httpsrv.Getenv("KYC_HASH_SALT", "dev-salt-change-me")
+	// Auth-hardening: strict mode is the default. AUTH_DEV_MODE=true restores
+	// the legacy header-trust flow for local dev/tests/e2e and keeps the dev
+	// secret defaults — with a loud warning, never for production.
+	devMode := httpsrv.DevModeEnabled()
+	if devMode {
+		log.Printf("member-svc: WARNING AUTH_DEV_MODE=true — client identity headers are trusted; NEVER use in production")
+	}
+	// Fail-closed secrets: boot aborts in strict mode when any is unset.
+	signingSecret, err := httpsrv.SecretFromEnv("SIGNING_SECRET", "dev-signing-secret-0123456789", devMode)
+	if err != nil {
+		log.Fatalf("member-svc: %v", err)
+	}
+	salt, err := httpsrv.SecretFromEnv("KYC_HASH_SALT", "dev-salt-change-me", devMode)
+	if err != nil {
+		log.Fatalf("member-svc: %v", err)
+	}
+	stmtSecret, err := httpsrv.SecretFromEnv("STATEMENT_SIGNING_SECRET", "dev-statement-signing-secret", devMode)
+	if err != nil {
+		log.Fatalf("member-svc: %v", err)
+	}
 	aud := audit.NewStore()
 	// Tranche 14 (durable persistence): when DATABASE_URL is set,
 	// onboarding cases and member preferences write through to Postgres
@@ -206,6 +229,7 @@ func main() {
 	var caseRepo *store.CaseRepo
 	var snapRepo *store.SnapshotRepo
 	var geoDB *store.DB
+	var authStore authn.AccountStore = authn.NewMemStore()
 	if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
 		db, err := store.Open(context.Background(), dsn)
 		if err != nil {
@@ -213,6 +237,16 @@ func main() {
 		}
 		defer db.Close()
 		geoDB = db
+		// Auth-hardening: accounts persist to Postgres (auth_account) so
+		// identities survive restarts; boot fails closed when the table is
+		// unreachable (migration 0012_auth.sql must have run).
+		pgAuth, err := authn.OpenPGStore(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("member-svc: DATABASE_URL set but auth store open failed: %v", err)
+		}
+		defer pgAuth.Close()
+		authStore = pgAuth
+		log.Printf("member-svc: auth accounts persist to Postgres (auth_account)")
 		onbRepo = store.NewOnboardingRepo(db)
 		prefsRepo = store.NewPrefsRepo(db)
 		mpgRepo = store.NewMPGRepo(db)
@@ -250,7 +284,8 @@ func main() {
 		ledger:         ledger.New(),
 		recon:          recon.NewEngine(),
 		audit:          aud,
-		authn:          authn.NewService(httpsrv.Getenv("SIGNING_SECRET", "dev-signing-secret-0123456789")),
+		authn:          authn.NewServiceWithStore(signingSecret, authStore),
+		devMode:        devMode,
 		retirees:       retiree.NewRegister(),
 		prefs:          prefs.NewPersistentStore(prefs.NewStore(), prefsRepo),
 		alive:          newAliveTracker(),
@@ -280,7 +315,7 @@ func main() {
 		regfile:        regfile.NewEngine(),
 		esg:            esg.NewEngine(),
 		innovateRepo:   innovateRepo,
-		stmtSecret:     []byte(httpsrv.Getenv("STATEMENT_SIGNING_SECRET", "dev-statement-signing-secret")),
+		stmtSecret:     []byte(stmtSecret),
 		ml:             mlClientFromEnv(),
 		cases:          caseEngine,
 		caseRepo:       caseRepo,
@@ -684,10 +719,25 @@ func Routes() []string {
 	return out
 }
 
+// memberPublicPath is the anonymous access allowlist: vendor callbacks and
+// public verification endpoints. Everything else requires a verified bearer
+// token (strict mode) or falls back to dev-claims (AUTH_DEV_MODE).
+func memberPublicPath(r *http.Request) bool {
+	switch r.Method + " " + r.URL.Path {
+	case "POST /api/v1/ussd/callback", // Africa's Talking vendor callback (INT-08)
+		"POST /api/v1/statements/verify", // public statement QR verification (FR-501)
+		"GET /api/v1/ekyc/health":        // eKYC sidecar health probe
+		return true
+	}
+	// Public geospatial reads (branch finder for unauthenticated channels).
+	return r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/geo/")
+}
+
 // handler builds the tenant-scoped API surface behind the Tranche 10
 // security chain: security headers -> per-IP rate limit -> body cap ->
-// tenant enforcement -> optional bearer-token validation. Health probes are
-// added by httpsrv.New outside this chain.
+// verified-claims auth (fail-closed; dev-mode header bridge when
+// AUTH_DEV_MODE=true) -> tenant enforcement. Health probes are added by
+// httpsrv.New outside this chain.
 func (d *deps) handler() http.Handler {
 	mux := http.NewServeMux()
 	for _, e := range apiRoutes {
@@ -695,7 +745,7 @@ func (d *deps) handler() http.Handler {
 	}
 	var h http.Handler = mux
 	h = httpsrv.Tenant(h)
-	h = httpsrv.OptionalAuth(d.authn)(h)
+	h = httpsrv.RequireAuth(d.authn, d.devMode, memberPublicPath)(h)
 	h = httpsrv.MaxBody(15 << 20)(h) // Gap-7: 10MB decoded upload cap + ~4/3 base64 inflation headroom (10MB decodes from ~13.3MB on the wire)
 	h = httpsrv.RateLimit(100, 200)(h)
 	h = httpsrv.SecurityHeaders(h)
@@ -1087,7 +1137,8 @@ func (d *deps) exceptions(w http.ResponseWriter, r *http.Request) {
 }
 
 // resolveException applies a maker-checker resolution to an open exception
-// (§6.2). The resolver identity comes from the X-Actor header.
+// (§6.2). The resolver identity comes from the verified claims (X-Actor
+// header only via the AUTH_DEV_MODE bridge).
 func (d *deps) resolveException(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Resolution string `json:"resolution"`
@@ -1104,7 +1155,7 @@ func (d *deps) resolveException(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
-	actor := strings.TrimSpace(r.Header.Get("X-Actor"))
+	actor := authn.ActorOf(r)
 	if actor == "" {
 		actor = "ops-unknown"
 	}
@@ -1167,8 +1218,15 @@ func (d *deps) verifyStatement(w http.ResponseWriter, r *http.Request) {
 }
 
 // auditExport returns the tenant's hash-chained audit slice under dual
-// control (X-Approver-1 / X-Approver-2 must be two distinct staff
-// identities) together with the chain integrity check (SC-02, §6.3).
+// control (two distinct verified staff identities) together with the chain
+// integrity check (SC-02, §6.3).
+//
+// Approver identities come from verified claims, never raw headers:
+//   - approver 1 is the caller (claims.Actor);
+//   - approver 2 presents their own session token in X-Approver-2 (the
+//     gateway only forwards that header when it verifies as a token);
+//   - under AUTH_DEV_MODE the legacy X-Approver-1/2 header values are
+//     reified into claims by the auth middleware instead.
 func (d *deps) auditExport(w http.ResponseWriter, r *http.Request) {
 	tenant := httpsrv.TenantOf(r)
 	if q := strings.TrimSpace(r.URL.Query().Get("tenant")); q != "" && q != tenant {
@@ -1176,8 +1234,7 @@ func (d *deps) auditExport(w http.ResponseWriter, r *http.Request) {
 			errors.New("query tenant does not match X-Tenant-ID"))
 		return
 	}
-	a1 := strings.TrimSpace(r.Header.Get("X-Approver-1"))
-	a2 := strings.TrimSpace(r.Header.Get("X-Approver-2"))
+	a1, a2 := d.dualControlApprovers(r)
 	events, err := d.audit.Export(tenant, a1, a2)
 	if err != nil {
 		httpsrv.WriteError(w, http.StatusForbidden, "DUAL_CONTROL_REQUIRED", err)
@@ -1194,6 +1251,30 @@ func (d *deps) auditExport(w http.ResponseWriter, r *http.Request) {
 		"approved_by": []string{a1, a2},
 		"exported_at": time.Now().UTC(),
 	})
+}
+
+// dualControlApprovers derives the two approver identities for auditExport
+// from verified claims. Dev mode: claims already carry the legacy
+// X-Approver-1/2 header values. Strict mode: approver 1 is the caller;
+// approver 2's own session token rides in X-Approver-2 (forwarded by the
+// gateway only when it verifies) and is re-verified here.
+func (d *deps) dualControlApprovers(r *http.Request) (a1, a2 string) {
+	cl := authn.ClaimsOf(r)
+	if cl == nil {
+		return "", ""
+	}
+	a1, a2 = cl.Approver1, cl.Approver2
+	if a1 == "" {
+		a1 = cl.Actor
+	}
+	if a2 == "" && !d.devMode {
+		if tok := strings.TrimSpace(r.Header.Get("X-Approver-2")); tok != "" {
+			if c2, err := d.authn.VerifyClaims(tok); err == nil {
+				a2 = c2.Actor
+			}
+		}
+	}
+	return a1, a2
 }
 
 // receiptsFromCSV builds custodian receipts from the optional 5th CSV

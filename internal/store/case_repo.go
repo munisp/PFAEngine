@@ -16,7 +16,16 @@ import (
 	"github.com/munisp/pfaengine/internal/crm"
 )
 
+// ErrNoDB is returned by write methods on a CaseRepo with no database
+// (nil receiver or nil *DB), e.g. when member-svc runs without
+// DATABASE_URL but the casemgmt engine still write-throughs on a typed-nil
+// repo. Callers treat it as a benign "not durable" signal.
+var ErrNoDB = errors.New("store: case repo has no database (DATABASE_URL unset)")
+
 // CaseRepo persists casemgmt + crm state, tenant-scoped via WithTenant.
+// Every method is safe on a nil receiver or nil *DB (see snapshot_repo.go
+// for the established pattern): reads return empty results and writes
+// return ErrNoDB instead of panicking.
 type CaseRepo struct{ db *DB }
 
 // NewCaseRepo returns the Postgres-backed repository.
@@ -24,7 +33,11 @@ func NewCaseRepo(db *DB) *CaseRepo { return &CaseRepo{db: db} }
 
 // Save upserts a case (casemgmt.Repo implementation). Cases are mutable
 // operational state — not a financial ledger — so upsert is correct.
+// Nil-safe: returns ErrNoDB when the repo has no database.
 func (r *CaseRepo) Save(c casemgmt.Case) error {
+	if r == nil || r.db == nil {
+		return ErrNoDB
+	}
 	if c.ID == "" || c.TenantID == "" {
 		return errors.New("store: case id/tenant required")
 	}
@@ -49,7 +62,11 @@ func (r *CaseRepo) Save(c casemgmt.Case) error {
 }
 
 // Cases rehydrates all cases for a tenant (engine warm-up on boot).
+// Nil-safe: returns no rows and no error when the repo has no database.
 func (r *CaseRepo) Cases(ctx context.Context, tenantID string) ([]casemgmt.Case, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
 	var out []casemgmt.Case
 	err := r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx,
@@ -74,8 +91,12 @@ func (r *CaseRepo) Cases(ctx context.Context, tenantID string) ([]casemgmt.Case,
 	return out, err
 }
 
-// SaveInteraction persists a CRM timeline entry.
+// SaveInteraction persists a CRM timeline entry. Nil-safe: returns ErrNoDB
+// when the repo has no database.
 func (r *CaseRepo) SaveInteraction(ctx context.Context, ix crm.Interaction) error {
+	if r == nil || r.db == nil {
+		return ErrNoDB
+	}
 	return r.db.WithTenant(ctx, ix.TenantID, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO crm_interaction (id, tenant_id, member_id, channel, direction, kind, summary, case_id, staff_id, at)
@@ -86,8 +107,12 @@ func (r *CaseRepo) SaveInteraction(ctx context.Context, ix crm.Interaction) erro
 	})
 }
 
-// SaveCampaign upserts a campaign.
+// SaveCampaign upserts a campaign. Nil-safe: returns ErrNoDB when the repo
+// has no database.
 func (r *CaseRepo) SaveCampaign(ctx context.Context, c crm.Campaign) error {
+	if r == nil || r.db == nil {
+		return ErrNoDB
+	}
 	return r.db.WithTenant(ctx, c.TenantID, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO crm_campaign (id, tenant_id, name, segment, channel, message, status, recipients, launched_at)

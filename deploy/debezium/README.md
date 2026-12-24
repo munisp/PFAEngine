@@ -10,8 +10,8 @@ architecture, runbook, and failure modes.
 | File | Purpose |
 |---|---|
 | `docker-compose.debezium.yml` | Compose snippet — `connect` (debezium/connect:2.7) + `cdc-consumer` services, profile-gated (`cdc`). Lead merges into `deploy/docker-compose.yml`. |
-| `postgres-source.json` | Debezium Postgres connector config (pgoutput, publication `pfaengine_pub`, slot `debezium_slot`, topic prefix `pfaengine`, unwrap SMT). |
-| `register.sh` | Idempotent connector registration (PUT /connectors/.../config). |
+| `postgres-source.json.tpl` | Debezium Postgres connector config TEMPLATE (pgoutput, publication `pfaengine_pub`, slot `debezium_slot`, topic prefix `pfaengine`, unwrap SMT). Contains a `${DB_PASSWORD}` placeholder — no plaintext password is committed. |
+| `register.sh` | Idempotent connector registration (PUT /connectors/.../config). Renders the template to a `mktemp` file (never written into the repo) with the password from `CONNECTOR_DB_PASSWORD` → `POSTGRES_PASSWORD` → `DB_PASSWORD`; fails closed when none is set. |
 
 ## One-time Postgres prerequisites
 
@@ -59,9 +59,23 @@ architecture, runbook, and failure modes.
 
 ```bash
 docker compose --profile cdc up -d connect cdc-consumer
-bash deploy/debezium/register.sh          # idempotent PUT of postgres-source.json
-bash deploy/debezium/register.sh --delete # remove the connector
+# The connector config is a template; register.sh substitutes the DB
+# password from the environment at registration time. Resolution order:
+# CONNECTOR_DB_PASSWORD, then POSTGRES_PASSWORD (compose default), then
+# DB_PASSWORD. The rendered file lives only in a mktemp path and is
+# deleted on exit — never commit a rendered postgres-source.json.
+export CONNECTOR_DB_PASSWORD="$POSTGRES_PASSWORD"
+CONNECT_URL=http://localhost:8183 bash deploy/debezium/register.sh          # idempotent PUT of the rendered template
+CONNECT_URL=http://localhost:8183 bash deploy/debezium/register.sh --delete # remove the connector
 ```
+
+> **Port note:** in `deploy/docker-compose.yml` the `connect` service is
+> published on **host 8183** (`8183:8083`) because the `member` service owns
+> host port 8083. `register.sh` still defaults to `CONNECT_URL=http://localhost:8083`
+> (owned by another workstream), so pass `CONNECT_URL=http://localhost:8183`
+> when registering from the host against the main stack. The standalone
+> `docker-compose.debezium.yml` snippet keeps `8083:8083` since it is a
+> separate compose project.
 
 ## Connector config notes
 

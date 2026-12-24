@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/appx"
+	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/webhk"
@@ -121,6 +122,19 @@ func allReady(bs []backend) func() bool {
 }
 
 func main() {
+	// Auth-hardening: the gateway verifies every bearer token at the edge
+	// and strips client-supplied identity headers. SIGNING_SECRET must match
+	// the identity issuer; boot fails closed in strict mode when it is unset.
+	devMode := httpsrv.DevModeEnabled()
+	signingSecret, err := httpsrv.SecretFromEnv("SIGNING_SECRET", "dev-signing-secret-0123456789", devMode)
+	if err != nil {
+		log.Fatalf("api-gateway: %v", err)
+	}
+	if devMode {
+		log.Printf("api-gateway: WARNING AUTH_DEV_MODE=true — client identity headers are trusted; NEVER use in production")
+	}
+	verifier := authn.NewVerifier(signingSecret)
+
 	bus := events.NewBus()
 	disp := webhk.NewDispatcher(nil) // nil sender = log-only mode
 	bus.Subscribe(events.TopicContributionPosted, func(e events.Envelope) { disp.Dispatch(e) })
@@ -172,6 +186,7 @@ func main() {
 
 	// Tranche 10 security chain: headers -> per-IP rate limit -> body cap.
 	var handler http.Handler = mux
+	handler = edgeAuth(verifier, devMode)(handler)
 	handler = httpsrv.MaxBody(10 << 20)(handler)
 	handler = httpsrv.RateLimit(200, 400)(handler)
 	handler = httpsrv.SecurityHeaders(handler)
