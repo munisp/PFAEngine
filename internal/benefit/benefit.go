@@ -10,15 +10,48 @@ import (
 	"sync"
 	"time"
 
+	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
 )
 
 var (
-	ErrNotFound        = errors.New("benefit: claim not found")
-	ErrBadState        = errors.New("benefit: invalid state transition")
-	ErrMakerChecker    = errors.New("benefit: approver must differ from submitter (maker-checker)")
-	ErrEarlyAccessRule = errors.New("benefit: 25% access requires age 50+ and retirement from employment")
+	ErrNotFound            = errors.New("benefit: claim not found")
+	ErrBadState            = errors.New("benefit: invalid state transition")
+	ErrMakerChecker        = errors.New("benefit: approver must differ from submitter (maker-checker)")
+	ErrEarlyAccessRule     = errors.New("benefit: 25% access requires age 50+ and retirement from employment")
+	ErrInsufficientBalance = errors.New("benefit: member RSA balance insufficient for payout")
+	ErrScheduleExceeded    = errors.New("benefit: programmed withdrawal amount exceeds schedule")
 )
+
+// Payout clearing model (INT-05 money path):
+//
+//	InstructPayment: debit member-rsa:{rsaID} (liability), credit
+//	    PAYOUT-CLEARING — funds earmarked for the custodian payout.
+//	ConfirmPaid:     debit PAYOUT-CLEARING, credit PAYOUT-SETTLED —
+//	    the clearing account nets to zero for every completed payout and
+//	    PAYOUT-SETTLED accumulates cash released via the custodian.
+//
+// Both clearing accounts are credit-normal (Liability): a positive
+// PAYOUT-CLEARING balance always means an instructed-but-unsettled payout.
+const (
+	PayoutClearingAccount = "PAYOUT-CLEARING"
+	PayoutSettledAccount  = "PAYOUT-SETTLED"
+)
+
+// Ledger is the minimal posting surface the payout path needs. It matches
+// the existing public API of *ledger.Ledger (New/Post/Reverse/Balance/
+// accounts), so the shared engine — or the Postgres-backed repo injected
+// at boot — satisfies it without change to this package.
+type Ledger interface {
+	OpenAccount(ledger.Account) error
+	Post(tenantID, memo, reference string, postings []ledger.Posting) (ledger.Entry, error)
+	Balance(accountID string) money.Kobo
+}
+
+// RSAAccount derives the ledger account for a member RSA, mirroring the
+// member-svc openMemberAccounts convention (member-rsa:{memberID}) so
+// payout debits hit the same accounts contributions credit.
+func RSAAccount(rsaID string) string { return "member-rsa:" + rsaID }
 
 type ClaimType string
 
@@ -54,6 +87,10 @@ type Claim struct {
 	DecisionReason string     `json:"decision_reason,omitempty"`
 	RuleVersion    string     `json:"rule_version"` // SCM-15
 	CustodianRef   string     `json:"custodian_ref,omitempty"`
+	TermMonths     int        `json:"term_months,omitempty"`     // PROGRAMMED_WITHDRAWAL term
+	PaymentRef     string     `json:"payment_ref,omitempty"`     // custodian payment evidence
+	LedgerEntryID  string     `json:"ledger_entry_id,omitempty"` // payout debit entry (idempotency key)
+	SettleEntryID  string     `json:"settle_entry_id,omitempty"` // clearing-settlement entry
 	SubmittedAt    time.Time  `json:"submitted_at"`
 	DecidedAt      time.Time  `json:"decided_at,omitempty"`
 }
@@ -62,14 +99,28 @@ type Service struct {
 	mu     sync.Mutex
 	claims map[string]*Claim
 	seq    int
+	ledger Ledger // nil = legacy state-only mode (tests); injected at boot
 }
 
 func NewService() *Service { return &Service{claims: map[string]*Claim{}} }
 
+// AttachLedger injects the shared double-entry engine (in-process; the
+// lead wires the Postgres-backed repo here at boot). Once attached,
+// InstructPayment posts the payout debit and ConfirmPaid settles the
+// clearing account. Lock ordering: Service.mu → Ledger's internal mutex
+// only; the ledger never calls back into this package.
+func (s *Service) AttachLedger(l Ledger) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ledger = l
+}
+
 // Submit creates a claim. EarlyAccess25 enforces the configurable
-// Nigeria rule (25% of balance, age ≥ 50) — SCM-07.
+// Nigeria rule (25% of balance, age ≥ 50) — SCM-07. ProgrammedWithdrawal
+// (termMonths > 0) caps the periodic amount at the schedule computed from
+// the RSA pot over the term (FR-403).
 func (s *Service) Submit(tenantID, rsaID string, ct ClaimType, amount, rsaBalance money.Kobo,
-	ageYears int, ruleVersion, actor string) (*Claim, error) {
+	ageYears, termMonths int, ruleVersion, actor string) (*Claim, error) {
 	if ct == EarlyAccess25 {
 		if ageYears < 50 {
 			return nil, ErrEarlyAccessRule
@@ -79,13 +130,19 @@ func (s *Service) Submit(tenantID, rsaID string, ct ClaimType, amount, rsaBalanc
 			return nil, fmt.Errorf("benefit: early access capped at 25%% (%s)", max.Naira())
 		}
 	}
+	if ct == ProgrammedWithdrawal && termMonths > 0 {
+		if max := ProgrammedWithdrawalSchedule(rsaBalance, termMonths); amount > max {
+			return nil, fmt.Errorf("%w: periodic %s exceeds schedule %s over %d months",
+				ErrScheduleExceeded, amount.Naira(), max.Naira(), termMonths)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seq++
 	c := &Claim{
 		ID: fmt.Sprintf("clm-%d", s.seq), TenantID: tenantID, RSAID: rsaID,
 		Type: ct, Amount: amount, State: StateSubmitted, SubmittedBy: actor,
-		RuleVersion: ruleVersion, SubmittedAt: time.Now().UTC(),
+		TermMonths: termMonths, RuleVersion: ruleVersion, SubmittedAt: time.Now().UTC(),
 	}
 	s.claims[c.ID] = c
 	return c, nil
@@ -120,7 +177,17 @@ func (s *Service) Decide(id, approver string, approve bool, reason string) (*Cla
 	return c, nil
 }
 
-// InstructPayment sends the custodian payment instruction (INT-05).
+// InstructPayment sends the custodian payment instruction (INT-05) and
+// posts the real double-entry debit to the shared ledger:
+//
+//	debit  member-rsa:{rsaID}   (member liability reduced)
+//	credit PAYOUT-CLEARING       (earmarked for the custodian payout)
+//
+// Fail-closed: the member RSA balance is validated first; insufficient
+// funds return ErrInsufficientBalance and the claim stays APPROVED with
+// nothing posted. Idempotent: repeating the call on an already-instructed
+// claim is a no-op (the deterministic reference PAYOUT:{claimID} and the
+// stored ledger entry ID prevent double-posting).
 func (s *Service) InstructPayment(id, custodianRef string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -128,16 +195,81 @@ func (s *Service) InstructPayment(id, custodianRef string) error {
 	if !ok {
 		return ErrNotFound
 	}
+	if c.State == StatePaymentInstructed {
+		return nil // idempotent replay: payout already instructed + posted
+	}
 	if c.State != StateApproved {
 		return ErrBadState
+	}
+	if s.ledger != nil {
+		if c.Amount <= 0 {
+			return fmt.Errorf("benefit: payout amount must be positive")
+		}
+		acct := RSAAccount(c.RSAID)
+		if bal := s.ledger.Balance(acct); bal < c.Amount {
+			return fmt.Errorf("%w: have %s, need %s", ErrInsufficientBalance, bal.Naira(), c.Amount.Naira())
+		}
+		if err := s.ensurePayoutAccounts(c.TenantID); err != nil {
+			return err
+		}
+		e, err := s.ledger.Post(c.TenantID, "benefit payout "+c.ID, "PAYOUT:"+c.ID, []ledger.Posting{
+			{AccountID: acct, Debit: c.Amount},
+			{AccountID: PayoutClearingAccount, Credit: c.Amount},
+		})
+		if err != nil {
+			return err // fail-closed: claim stays APPROVED, no state flip
+		}
+		c.LedgerEntryID = e.ID
 	}
 	c.CustodianRef = custodianRef
 	c.State = StatePaymentInstructed
 	return nil
 }
 
-func (s *Service) ConfirmPaid(id string) error {
-	return s.transition(id, StatePaymentInstructed, StatePaid)
+// ConfirmPaid records the custodian payment evidence, moves the claim to
+// PAID and settles the clearing account so it always nets to zero for
+// completed payouts:
+//
+//	debit  PAYOUT-CLEARING
+//	credit PAYOUT-SETTLED      (cash released via the custodian)
+func (s *Service) ConfirmPaid(id, paymentRef string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.claims[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if c.State != StatePaymentInstructed {
+		return ErrBadState
+	}
+	if s.ledger != nil {
+		e, err := s.ledger.Post(c.TenantID, "benefit payout settled "+c.ID, "SETTLE:"+c.ID, []ledger.Posting{
+			{AccountID: PayoutClearingAccount, Debit: c.Amount},
+			{AccountID: PayoutSettledAccount, Credit: c.Amount},
+		})
+		if err != nil {
+			return err // fail-closed: claim stays PAYMENT_INSTRUCTED
+		}
+		c.SettleEntryID = e.ID
+	}
+	c.PaymentRef = paymentRef
+	c.State = StatePaid
+	return nil
+}
+
+// ensurePayoutAccounts opens the tenant payout clearing/settled accounts
+// (idempotent; ErrAccountExist ignored), mirroring the member-svc
+// openMemberAccounts convention.
+func (s *Service) ensurePayoutAccounts(tenantID string) error {
+	for _, a := range []ledger.Account{
+		{ID: PayoutClearingAccount, TenantID: tenantID, Name: "Payout Clearing", Type: ledger.Liability, Currency: "NGN"},
+		{ID: PayoutSettledAccount, TenantID: tenantID, Name: "Payout Settled", Type: ledger.Liability, Currency: "NGN"},
+	} {
+		if err := s.ledger.OpenAccount(a); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) transition(id string, from, to ClaimState) error {

@@ -57,9 +57,15 @@ type NAV struct {
 	Price  money.Kobo `json:"price_kobo"` // per whole unit
 }
 
+// Holding is one RSA's unit position in one fund. NAVDate/NAVKobo/
+// ValueKobo are enrichment fields populated by statement-style readers
+// (omitted on the raw registry view).
 type Holding struct {
-	FundID string     `json:"fund_id"`
-	Units  money.Unit `json:"units"`
+	FundID    string     `json:"fund_id"`
+	Units     money.Unit `json:"units"`
+	NAVDate   string     `json:"nav_date,omitempty"`
+	NAVKobo   money.Kobo `json:"nav_kobo,omitempty"`
+	ValueKobo money.Kobo `json:"value_kobo,omitempty"`
 }
 
 type Registry struct {
@@ -156,6 +162,24 @@ func (r *Registry) Price(fundID, date string) (money.Kobo, error) {
 		return p, nil
 	}
 	return 0, ErrNoPrice
+}
+
+// LatestPrice returns the most recent published NAV at or before asOf
+// (YYYY-MM-DD; empty asOf means "latest overall"). It powers contribution
+// unitization and statement valuation, which price at the current
+// available NAV rather than demanding a same-day fix.
+func (r *Registry) LatestPrice(fundID, asOf string) (date string, price money.Kobo, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for d, p := range r.navs[fundID] {
+		if asOf != "" && d > asOf {
+			continue
+		}
+		if !ok || d > date {
+			date, price, ok = d, p, true
+		}
+	}
+	return date, price, ok
 }
 
 // Allocate converts a posted contribution into units at the day's price

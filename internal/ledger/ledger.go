@@ -62,11 +62,14 @@ type Entry struct {
 }
 
 // Ledger is an append-only double-entry journal per tenant scope.
+// When a Repo is attached (AttachRepo) the in-memory journal is a
+// write-through projection of Postgres, the single ledger authority.
 type Ledger struct {
 	mu       sync.Mutex
 	accounts map[string]Account
 	entries  []Entry
 	seq      int
+	repo     Repo
 }
 
 func New() *Ledger { return &Ledger{accounts: map[string]Account{}} }
@@ -81,8 +84,17 @@ func (l *Ledger) OpenAccount(a Account) error {
 	return nil
 }
 
-// Post validates double-entry balance and appends immutably.
+// Post validates double-entry balance and appends immutably. With a Repo
+// attached the entry is written through to Postgres before it becomes
+// visible in memory; on a durable ID collision the sequence advances and
+// the post retries (never silently dropped).
 func (l *Ledger) Post(tenantID, memo, reference string, postings []Posting) (Entry, error) {
+	return l.post(tenantID, memo, reference, postings, "")
+}
+
+// post is Post with an optional reversal link (reversal-only corrections,
+// ErrImmutable semantics). Validation and append semantics are unchanged.
+func (l *Ledger) post(tenantID, memo, reference string, postings []Posting, reversalOf string) (Entry, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	var deb, cred int64
@@ -103,6 +115,10 @@ func (l *Ledger) Post(tenantID, memo, reference string, postings []Posting) (Ent
 	e := Entry{
 		ID: fmt.Sprintf("le-%d", l.seq), TenantID: tenantID, Memo: memo,
 		Reference: reference, Postings: postings, PostedAt: time.Now().UTC(),
+		ReversalOf: reversalOf,
+	}
+	if l.repo != nil {
+		_ = l.persistLocked(&e) // failure reported via OnError; hot path holds
 	}
 	l.entries = append(l.entries, e)
 	return e, nil
@@ -126,12 +142,9 @@ func (l *Ledger) Reverse(entryID, actorMemo string) (Entry, error) {
 	for i, p := range orig.Postings {
 		rev[i] = Posting{AccountID: p.AccountID, Debit: p.Credit, Credit: p.Debit}
 	}
-	e, err := l.Post(orig.TenantID, actorMemo, "REV:"+orig.Reference, rev)
-	if err != nil {
-		return Entry{}, err
-	}
-	e.ReversalOf = entryID
-	return e, nil
+	// The reversal link is set before the entry is appended/persisted, so
+	// the durable journal records ReversalOf like the returned Entry.
+	return l.post(orig.TenantID, actorMemo, "REV:"+orig.Reference, rev, entryID)
 }
 
 // Balance computes the signed balance of an account (debit-normal positive).

@@ -228,6 +228,7 @@ func main() {
 	var innovateRepo *store.InnovateRepo
 	var caseRepo *store.CaseRepo
 	var snapRepo *store.SnapshotRepo
+	var ledgerRepo *store.LedgerRepo
 	var geoDB *store.DB
 	var authStore authn.AccountStore = authn.NewMemStore()
 	if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
@@ -255,6 +256,7 @@ func main() {
 		innovateRepo = store.NewInnovateRepo(db)
 		caseRepo = store.NewCaseRepo(db)
 		snapRepo = store.NewSnapshotRepo(db)
+		ledgerRepo = store.NewLedgerRepo(db)
 		persist.OnError = func(err error) { log.Printf("member-svc: snapshot persist: %v", err) }
 		log.Printf("member-svc: DATABASE_URL set — onboarding + prefs + mpg + pencare + invmandate + innovations + casemgmt + engine snapshots persist to Postgres")
 	}
@@ -396,6 +398,13 @@ func main() {
 	// Gap-5 persistence: attach the snapshot sink to every stateful engine
 	// and rehydrate from Postgres before any seeding runs (seeders are
 	// idempotent and skip codes/funds that restored state already has).
+	if ledgerRepo != nil {
+		d.ledger.AttachRepo(ledgerRepo)
+		ledger.OnError = func(err error) { log.Printf("member-svc: ledger write-through: %v", err) }
+		log.Printf("member-svc: ledger write-through to Postgres (single ledger authority)")
+	} else {
+		log.Printf("member-svc: DATABASE_URL unset — ledger is in-memory only (state evaporates on restart)")
+	}
 	if snapRepo != nil {
 		d.docslib.AttachSink(snapRepo)
 		d.docupload.AttachSink(snapRepo)
@@ -690,6 +699,8 @@ var apiRoutes = []routeEntry{
 	{"POST", "/api/v1/pencom/transfers/{id}/confirm", func(d *deps) http.HandlerFunc { return d.pencomTransferConfirm }},
 	{"POST", "/api/v1/pencom/pssp/schedules", func(d *deps) http.HandlerFunc { return d.psspSubmit }},
 	{"GET", "/api/v1/pencom/pssp/schedules/{ref}", func(d *deps) http.HandlerFunc { return d.psspStatus }},
+	// Wave-2 money path: PRA s.11 late-remittance penalty report (BR-12).
+	{"GET", "/api/v1/pencom/penalties/report", func(d *deps) http.HandlerFunc { return d.pencomPenaltyReport }},
 	// Gap 10: pricing product surface + distribution partner network.
 	{"GET", "/api/v1/pricing/catalog", func(d *deps) http.HandlerFunc { return d.pricingCatalog }},
 	{"POST", "/api/v1/pricing/quote", func(d *deps) http.HandlerFunc { return d.pricingQuote }},
@@ -1077,6 +1088,9 @@ func (d *deps) uploadContributions(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusBadRequest, "RECEIPT_PARSE_FAILED", err)
 		return
 	}
+	// Wave-2 money path: resolutions and suspense funding move real cash in
+	// the ledger (idempotent attach; the engine is a process singleton).
+	d.recon.AttachLedger(d.ledger, rsaAccount)
 	res := d.recon.Reconcile(sched, receipts)
 
 	// Tranche 20: new recon breaks auto-open OPERATIONS-queue cases so
@@ -1094,35 +1108,71 @@ func (d *deps) uploadContributions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Post auto-matched lines (exact PIN + amount) to the ledger.
+	// Wave-2: fund the real suspense ledger account with the received cash
+	// behind this run's exceptions (custody-cash -> suspense) BEFORE any
+	// member line posts, so a failure leaves the journal consistent.
+	if err := d.fundSuspenseForExceptions(tenant, res); err != nil {
+		httpsrv.WriteError(w, http.StatusInternalServerError, "SUSPENSE_FUND_FAILED", err)
+		return
+	}
+
+	// Post auto-matched lines (exact PIN + amount) to the ledger and
+	// unitize (FR-304). Postings are idempotent on a deterministic
+	// reference per tenant/employer/period/PIN/amount: a re-upload of the
+	// same line is a no-op (no double cash, no double units).
 	byPIN := map[string]money.Kobo{}
 	for _, rc := range receipts {
 		byPIN[rc.RSAPIN] = rc.Amount
 	}
+	existing := ledgerReferences(d.ledger, "contrib:")
+	now := time.Now().UTC()
 	var posted money.Kobo
+	var unitsTotal money.Unit
 	matched := 0
+	duplicates := 0
+	navMissing := []string{}
 	for _, line := range sched.Lines {
 		amt, ok := byPIN[line.RSAPIN]
 		if !ok || amt != line.Total() {
 			continue // recon raised an exception for this line
 		}
-		if _, err := d.ledger.Post(tenant, "contribution "+period, "upload", []ledger.Posting{
+		ref := contributionRef(tenant, employer, period, line.RSAPIN, line.Total())
+		if existing[ref] {
+			duplicates++
+			continue
+		}
+		if _, err := d.ledger.Post(tenant, "contribution "+period, ref, []ledger.Posting{
 			{AccountID: "custody-cash", Debit: line.Total()},
 			{AccountID: rsaAccount(line.RSAPIN), Credit: line.Total()},
 		}); err != nil {
 			httpsrv.WriteError(w, http.StatusInternalServerError, "POST_FAILED", err)
 			return
 		}
+		existing[ref] = true
+		// Unit allocation at the member fund's latest NAV. Fail-closed on
+		// missing NAV: cash stays posted but NO units are minted at a
+		// guessed price — the line is flagged for ops review.
+		p, _ := d.members.Person(line.RSAPIN)
+		units, fundID, aerr := d.allocateContributionUnits(tenant, p, line, now)
+		if aerr != nil {
+			d.flagMissingNAV(tenant, employer, period, line, fundID, aerr)
+			navMissing = append(navMissing, line.RSAPIN)
+		} else {
+			unitsTotal += units
+		}
 		matched++
 		posted += line.Total()
 	}
-	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "contribution.posted", EntityType: "schedule", EntityID: employer + "/" + period, After: map[string]any{"lines": len(sched.Lines), "matched": matched, "posted_kobo": posted}})
+	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "contribution.posted", EntityType: "schedule", EntityID: employer + "/" + period, After: map[string]any{"lines": len(sched.Lines), "matched": matched, "posted_kobo": posted, "units": unitsTotal.String(), "duplicates": duplicates, "nav_missing": len(navMissing)}})
 	httpsrv.WriteJSON(w, http.StatusCreated, map[string]any{
 		"lines":           res.TotalLines,
 		"auto_matched":    res.AutoMatched,
 		"exceptions":      res.ExceptionCnt,
 		"posted_lines":    matched,
 		"posted_kobo":     posted,
+		"duplicates":      duplicates,
+		"units_allocated": unitsTotal.String(),
+		"nav_missing":     navMissing,
 		"auto_match_rate": res.AutoMatchRate(),
 	})
 }
@@ -1159,6 +1209,10 @@ func (d *deps) resolveException(w http.ResponseWriter, r *http.Request) {
 	if actor == "" {
 		actor = "ops-unknown"
 	}
+	// Wave-2 money path: resolutions post real double-entry movements
+	// (suspense -> member RSA / custodian refund); the member-visible
+	// credit only lands after the ledger posting succeeds.
+	d.recon.AttachLedger(d.ledger, rsaAccount)
 	if err := d.recon.Resolve(id, in.Resolution, actor); err != nil {
 		status := http.StatusConflict
 		if strings.Contains(err.Error(), "not found") {
@@ -1168,9 +1222,15 @@ func (d *deps) resolveException(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenant := httpsrv.TenantOf(r)
+	var entries []string
+	if ex, ok := d.recon.Exception(id); ok {
+		entries = ex.LedgerEntries
+	}
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: actor, Action: "recon.exception.resolved",
-		EntityType: "exception", EntityID: id, After: map[string]any{"resolution": in.Resolution}})
-	httpsrv.WriteJSON(w, http.StatusOK, map[string]string{"id": id, "resolution": in.Resolution, "resolved_by": actor})
+		EntityType: "exception", EntityID: id, After: map[string]any{"resolution": in.Resolution, "ledger_entries": entries}})
+	httpsrv.WriteJSON(w, http.StatusOK, map[string]any{
+		"id": id, "resolution": in.Resolution, "resolved_by": actor, "ledger_entries": entries,
+	})
 }
 
 // statementJSON returns the member's statement payload with the
@@ -1189,10 +1249,16 @@ func (d *deps) statementJSON(w http.ResponseWriter, r *http.Request) {
 		period = time.Now().UTC().Format("2006-01")
 	}
 	closing := d.ledger.Balance(rsaAccount(id))
+	// Wave-2 statement completeness: opening balance at period start,
+	// per-fund unit holdings valued at the latest NAV, and the period's
+	// ledger-derived transactions with running balances.
+	opening, txns := memberStatementActivity(d.ledger, rsaAccount(id), period)
 	payload := statement.Payload{
 		ID: "stmt-" + id + "-" + period, TenantID: tenant, RSAID: id,
 		MemberName: p.FullName, RSAPIN: id, Period: period,
-		ClosingBalance: closing, GeneratedAt: time.Now().UTC(),
+		OpeningBalance: opening, ClosingBalance: closing,
+		Holdings: d.enrichedHoldings(id), Transactions: txns,
+		GeneratedAt: time.Now().UTC(),
 	}
 	payload.VerifyCode = statement.Sign(d.stmtSecret, tenant, id, period, closing)
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "statement.generated",

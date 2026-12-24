@@ -1,6 +1,14 @@
 // Typed API client for the staff portal — tenant-scoped (X-Tenant-ID, §6).
 export interface Tenant { id: string; name: string; license_no: string; deployment: string }
-export interface ReconException { id: string; employer_id: string; reason: string; expected_kobo: number; received_kobo: number; rsa_pin: string; raised_at: string }
+// ReconException matches the member-svc recon engine shape
+// (GET /api/v1/recon/exceptions): resolutions post real ledger entries,
+// recorded in ledger_entries.
+export interface ReconException {
+  id: string; tenant_id: string; employer_id: string; reason: string;
+  expected_kobo: number; received_kobo: number; rsa_pin: string;
+  raised_at: string; resolved_at?: string; resolution?: string;
+  resolved_by?: string; ledger_entries?: string[];
+}
 export interface Claim { id: string; rsa_id: string; type: string; amount_kobo: number; state: string; submitted_by: string }
 export interface Transfer { id: string; rsa_id: string; direction: string; value_kobo: number; state: string; quarter: string }
 
@@ -24,9 +32,27 @@ export class Api {
   login(email: string, password: string, totp: string) {
     return this.req<{ token: string }>('POST', '/v1/login', { email, password, totp });
   }
-  exceptions() { return this.req<{ exceptions: ReconException[]; aged_buckets: Record<string, number> }>('GET', '/v1/reconciliation/exceptions'); }
+  // Recon queue: member-svc is the live endpoint (the legacy
+  // reconciliation-svc /v1/reconciliation/* shapes are dead). The service
+  // returns a bare exception array; aging buckets are derived client-side
+  // from raised_at (0-7 / 8-30 / 31-90 / 90+ days).
+  async exceptions(): Promise<{ exceptions: ReconException[]; aged_buckets: Record<string, number> }> {
+    const list = await this.req<ReconException[]>('GET', '/api/v1/recon/exceptions');
+    const aged: Record<string, number> = { '0-7': 0, '8-30': 0, '31-90': 0, '90+': 0 };
+    const now = Date.now();
+    for (const e of list ?? []) {
+      const days = Math.max(0, Math.floor((now - Date.parse(e.raised_at)) / 86400000));
+      aged[days <= 7 ? '0-7' : days <= 30 ? '8-30' : days <= 90 ? '31-90' : '90+']++;
+    }
+    return { exceptions: list ?? [], aged_buckets: aged };
+  }
+  // The resolver identity comes from the verified staff token (member-svc
+  // derives the actor from auth claims); `actor` is accepted for
+  // call-site compatibility but is not sent.
   resolveException(id: string, resolution: string, actor: string) {
-    return this.req('POST', `/v1/reconciliation/${id}/resolve`, { resolution, actor });
+    void actor;
+    return this.req<{ id: string; resolution: string; resolved_by: string; ledger_entries?: string[] }>(
+      'POST', `/api/v1/recon/exceptions/${id}/resolve`, { resolution });
   }
   decideClaim(id: string, approver: string, approve: boolean, reason: string) {
     return this.req<Claim>('POST', `/v1/claims/${id}/decision`, { approver, approve, reason });

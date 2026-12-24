@@ -5,12 +5,15 @@
 package recon
 
 import (
+	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/contribution"
+	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
 )
 
@@ -46,6 +49,9 @@ type Exception struct {
 	ResolvedAt time.Time       `json:"resolved_at,omitempty"`
 	Resolution string          `json:"resolution,omitempty"`  // AUTO_MATCH | RECLASSIFY | REFUND
 	ResolvedBy string          `json:"resolved_by,omitempty"` // maker-checker
+	// LedgerEntries records the immutable ledger entry IDs posted by the
+	// resolution (audit trail, FR-306); empty when no ledger is attached.
+	LedgerEntries []string `json:"ledger_entries,omitempty"`
 }
 
 // AgeDays implements exception ageing (§4 reconciliation).
@@ -55,6 +61,9 @@ type MatchResult struct {
 	AutoMatched  int `json:"auto_matched"`
 	ExceptionCnt int `json:"exceptions"`
 	TotalLines   int `json:"total_lines"`
+	// ExceptionIDs lists the exceptions raised by this Reconcile call so the
+	// caller can fund the real suspense account for their received amounts.
+	ExceptionIDs []string `json:"exception_ids,omitempty"`
 }
 
 // AutoMatchRate is the BR-03 KPI (target ≥95% on clean schedules).
@@ -65,17 +74,48 @@ func (m MatchResult) AutoMatchRate() float64 {
 	return float64(m.AutoMatched) / float64(m.TotalLines)
 }
 
+// periodKey scopes scheduled/remitted aggregates for employer-default
+// detection and the PRA s.11 penalty run.
+type periodKey struct{ tenant, employer, period string }
+
 // Engine reconciles schedules against receipts.
 type Engine struct {
 	mu         sync.Mutex
 	exceptions map[string]*Exception
-	suspense   map[string]money.Kobo // employerID -> suspense balance
+	suspense   map[string]money.Kobo // employerID -> suspense balance (ageing metric)
 	seq        int
+	// Wave-2 money path: when a ledger is attached, resolutions post real
+	// double-entry movements (suspense -> member RSA / refund) and the
+	// member credit only lands after the posting succeeds.
+	lg         *ledger.Ledger
+	rsaAccount func(pin string) string
+	// Upload history powering DetectDefaults-style employer-default
+	// detection per tenant/employer/period.
+	scheduled map[periodKey]money.Kobo
+	remitted  map[periodKey]money.Kobo
 }
 
 func NewEngine() *Engine {
-	return &Engine{exceptions: map[string]*Exception{}, suspense: map[string]money.Kobo{}}
+	return &Engine{
+		exceptions: map[string]*Exception{}, suspense: map[string]money.Kobo{},
+		scheduled: map[periodKey]money.Kobo{}, remitted: map[periodKey]money.Kobo{},
+	}
 }
+
+// AttachLedger wires the double-entry ledger used for resolution postings
+// and gives the engine the member RSA account-naming convention. It is
+// idempotent and safe to call once per process (or again per request).
+func (e *Engine) AttachLedger(l *ledger.Ledger, rsaAccount func(pin string) string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.lg = l
+	e.rsaAccount = rsaAccount
+}
+
+// SuspenseAccountID is the per-tenant recon suspense ledger account that
+// holds unmatched remittances until resolution (a real ledger ACCOUNT —
+// the in-memory suspense map is only the ageing metric).
+func SuspenseAccountID(tenantID string) string { return "suspense-recon:" + tenantID }
 
 // matchKey identifies a scheduled line for exact matching.
 func matchKey(pin string, amount money.Kobo) string {
@@ -88,6 +128,9 @@ func (e *Engine) Reconcile(sched *contribution.Schedule, receipts []Receipt) Mat
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	res := MatchResult{TotalLines: len(sched.Lines)}
+	// Record the upload aggregates for employer-default detection (FR-305).
+	agg := periodKey{sched.TenantID, sched.EmployerID, sched.Period}
+	e.scheduled[agg] += sched.Total()
 	// Bucket unmatched receipts by PIN|amount for O(1) matching.
 	available := map[string][]int{}
 	used := make([]bool, len(receipts))
@@ -97,6 +140,7 @@ func (e *Engine) Reconcile(sched *contribution.Schedule, receipts []Receipt) Mat
 		}
 		k := matchKey(r.RSAPIN, r.Amount)
 		available[k] = append(available[k], i)
+		e.remitted[agg] += r.Amount
 	}
 	for _, line := range sched.Lines {
 		k := matchKey(line.RSAPIN, line.Total())
@@ -132,6 +176,7 @@ func (e *Engine) Reconcile(sched *contribution.Schedule, receipts []Receipt) Mat
 		e.exceptions[ex.ID] = ex
 		e.suspense[sched.EmployerID] += ex.Expected - ex.Received
 		res.ExceptionCnt++
+		res.ExceptionIDs = append(res.ExceptionIDs, ex.ID)
 	}
 	// Receipts never consumed: unmatched inflows into suspense.
 	for i, r := range receipts {
@@ -146,11 +191,17 @@ func (e *Engine) Reconcile(sched *contribution.Schedule, receipts []Receipt) Mat
 		}
 		e.exceptions[ex.ID] = ex
 		e.suspense[r.EmployerID] += r.Amount
+		res.ExceptionIDs = append(res.ExceptionIDs, ex.ID)
 	}
 	return res
 }
 
-// Resolve applies a maker-checker resolution (§6.2 endpoint).
+// Resolve applies a maker-checker resolution (§6.2 endpoint). When a
+// ledger is attached, AUTO_MATCH/RECLASSIFY post a double-entry movement
+// out of the tenant suspense account into the member RSA (REFUND returns
+// the cash to the custodian float) BEFORE the exception is marked
+// resolved: a posting failure leaves the exception open and credits no
+// one. The posted entry IDs are recorded on the exception for audit.
 func (e *Engine) Resolve(id, resolution, actor string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -161,11 +212,111 @@ func (e *Engine) Resolve(id, resolution, actor string) error {
 	if ex.ResolvedAt.IsZero() == false {
 		return fmt.Errorf("recon: exception already resolved")
 	}
+	if e.lg != nil {
+		entryID, err := e.postResolutionLocked(ex, resolution)
+		if err != nil {
+			return err
+		}
+		if entryID != "" {
+			ex.LedgerEntries = append(ex.LedgerEntries, entryID)
+		}
+	}
 	ex.Resolution = resolution
 	ex.ResolvedBy = actor
 	ex.ResolvedAt = time.Now().UTC()
 	e.suspense[ex.EmployerID] -= ex.Expected - ex.Received
 	return nil
+}
+
+// postResolutionLocked posts the resolution's double-entry movement. It is
+// idempotent on the exception ID: a retried resolution after a crash
+// between posting and state mutation re-uses the original entry instead of
+// double-posting.
+func (e *Engine) postResolutionLocked(ex *Exception, resolution string) (string, error) {
+	suspenseID := SuspenseAccountID(ex.TenantID)
+	if err := e.lg.OpenAccount(ledger.Account{
+		ID: suspenseID, TenantID: ex.TenantID,
+		Name: "Recon Suspense " + ex.TenantID, Type: ledger.Suspense, Currency: "NGN",
+	}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+		return "", fmt.Errorf("recon: suspense account: %w", err)
+	}
+	findEntry := func(ref string) (string, bool) {
+		for _, ent := range e.lg.Entries() {
+			if ent.Reference == ref {
+				return ent.ID, true
+			}
+		}
+		return "", false
+	}
+	switch resolution {
+	case "AUTO_MATCH", "RECLASSIFY":
+		// Credit the member the cash actually received; when nothing was
+		// received, ops asserting the remittance arrived off-ledger moves
+		// the expected amount out of suspense.
+		amt := ex.Received
+		if amt <= 0 {
+			amt = ex.Expected
+		}
+		if amt <= 0 {
+			return "", nil // nothing to move
+		}
+		ref := "recon-resolve:" + ex.ID
+		if id, ok := findEntry(ref); ok {
+			return id, nil
+		}
+		rsaFn := e.rsaAccount
+		if rsaFn == nil {
+			rsaFn = func(pin string) string { return "member-rsa:" + pin }
+		}
+		ent, err := e.lg.Post(ex.TenantID,
+			"recon "+strings.ToLower(resolution)+" "+ex.ID, ref,
+			[]ledger.Posting{
+				{AccountID: suspenseID, Debit: amt},
+				{AccountID: rsaFn(ex.RSAPIN), Credit: amt},
+			})
+		if err != nil {
+			return "", fmt.Errorf("recon: resolution posting failed: %w", err)
+		}
+		return ent.ID, nil
+	case "REFUND":
+		// Return the received cash to the custodian float.
+		if ex.Received <= 0 {
+			return "", nil
+		}
+		ref := "recon-refund:" + ex.ID
+		if id, ok := findEntry(ref); ok {
+			return id, nil
+		}
+		if err := e.lg.OpenAccount(ledger.Account{
+			ID: "custody-cash", TenantID: ex.TenantID,
+			Name: "Custody Cash", Type: ledger.Asset, Currency: "NGN",
+		}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+			return "", fmt.Errorf("recon: custody account: %w", err)
+		}
+		ent, err := e.lg.Post(ex.TenantID,
+			"recon refund "+ex.ID, ref,
+			[]ledger.Posting{
+				{AccountID: suspenseID, Debit: ex.Received},
+				{AccountID: "custody-cash", Credit: ex.Received},
+			})
+		if err != nil {
+			return "", fmt.Errorf("recon: refund posting failed: %w", err)
+		}
+		return ent.ID, nil
+	}
+	return "", nil
+}
+
+// Exception returns one exception by ID (open or resolved).
+func (e *Engine) Exception(id string) (*Exception, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ex, ok := e.exceptions[id]
+	if !ok {
+		return nil, false
+	}
+	cp := *ex
+	return &cp, true
 }
 
 func (e *Engine) Exceptions(tenantID string) []*Exception {
@@ -213,6 +364,38 @@ type DefaultAlert struct {
 	Scheduled    money.Kobo `json:"scheduled_kobo"`
 	Remitted     money.Kobo `json:"remitted_kobo"`
 	ShortfallPct int        `json:"shortfall_pct"`
+}
+
+// Defaults returns employer shortfalls (deductions without remittance,
+// FR-305) from the engine's recorded upload history — the input to the PRA
+// s.11 penalty run and the PenCom 14-day default report. period == ""
+// reports every period.
+func (e *Engine) Defaults(tenantID, period string) []DefaultAlert {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := []DefaultAlert{}
+	for k, sched := range e.scheduled {
+		if k.tenant != tenantID || (period != "" && k.period != period) {
+			continue
+		}
+		rem := e.remitted[k]
+		short := sched - rem
+		if sched <= 0 || short <= 0 {
+			continue
+		}
+		out = append(out, DefaultAlert{
+			EmployerID: k.employer, Period: k.period,
+			Scheduled: sched, Remitted: rem,
+			ShortfallPct: int(int64(short) * 100 / int64(sched)),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EmployerID != out[j].EmployerID {
+			return out[i].EmployerID < out[j].EmployerID
+		}
+		return out[i].Period < out[j].Period
+	})
+	return out
 }
 
 // DetectDefaults compares scheduled vs remitted totals per employer/period.

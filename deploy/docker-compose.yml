@@ -41,6 +41,9 @@ services:
   migrate:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: migrate } }
     environment:
+      # Superuser DSN on purpose: cmd/migrate runs DDL (CREATE TABLE /
+      # TRIGGER / ROLE) that the least-privilege pfaengine_app role must
+      # not hold (db/migrations/0013_worm_ledger.sql, docs/RUNBOOK-DB.md).
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
       # MIGRATIONS_DIR defaults to /app/db/migrations in the image.
     depends_on:
@@ -125,7 +128,11 @@ services:
   identity:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: identity } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8081:8081"]
     depends_on:
       postgres:
@@ -138,7 +145,11 @@ services:
   kyc:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: kyc } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8082:8082"]
     depends_on:
       postgres:
@@ -151,7 +162,11 @@ services:
   member:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: member } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8083:8083"]
     depends_on:
       postgres:
@@ -164,7 +179,11 @@ services:
   contribution:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: contribution } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8084:8084"]
     depends_on:
       postgres:
@@ -179,7 +198,11 @@ services:
   reconciliation:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: reconciliation } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     # Deliberate exception to the 1:1 host:container port convention: host
     # 8085 is taken by keycloak (8085:8080), so reconciliation publishes on
     # host 8095 while the container still listens on 8085. Nothing in
@@ -198,7 +221,11 @@ services:
   ledger:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: ledger } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8086:8086"]
     depends_on:
       postgres:
@@ -211,7 +238,11 @@ services:
   statement:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: statement } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8087:8087"]
     depends_on:
       postgres:
@@ -226,7 +257,11 @@ services:
   reporting:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: reporting } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8088:8088"]
     depends_on:
       postgres:
@@ -239,7 +274,11 @@ services:
   notification:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: notification } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8089:8089"]
     depends_on:
       postgres:
@@ -254,7 +293,11 @@ services:
   audit:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: audit } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8090:8090"]
     depends_on:
       postgres:
@@ -272,7 +315,11 @@ services:
       # Gap 2 — live Remita RRR generation for remittance files:
       # REMITA_MERCHANT_ID / REMITA_API_KEY / REMITA_BASE_URL
       PORT: "8091"
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8091:8091"]
     depends_on:
       postgres:
@@ -285,7 +332,11 @@ services:
   benefit:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: benefit } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8092:8092"]
     depends_on:
       postgres:
@@ -300,7 +351,11 @@ services:
   transfer:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: transfer } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8093:8093"]
     depends_on:
       postgres:
@@ -315,7 +370,11 @@ services:
   fund-pricing:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: fund-pricing } }
     environment:
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8094:8094"]
     depends_on:
       postgres:
@@ -366,7 +425,11 @@ services:
       # AT_API_KEY / AT_USERNAME / AT_SHORT_CODE  (sandbox username is "sandbox";
       # AT_BASE_URL=https://api.sandbox.africastalking.com for sandbox)
       # I18N_DIR (default "i18n") supplies the en + pcm-NG canned USSD replies.
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     ports: ["8096:8096"]
     depends_on:
       postgres:
@@ -476,6 +539,9 @@ services:
     build: { context: .., dockerfile: deploy/analytics.Dockerfile }
     profiles: ["analytics"]
     environment:
+      # Superuser kept deliberately: analytics/run.py does CREATE SCHEMA /
+      # DROP+CREATE TABLE in the `analytics` schema, which the
+      # least-privilege pfaengine_app role (0013) must not hold.
       DATABASE_URL: postgres://postgres:pfaengine@postgres:5432/pfaengine
       LAKE_DIR: /lake
     volumes: ["lakedata:/lake"]
@@ -587,7 +653,11 @@ services:
       TEMPORAL_NAMESPACE: default
       # Reserved for activities that write through to Postgres (harmless if
       # unused — cmd/worker currently only reads TEMPORAL_*).
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      # App-role DSN (least privilege, db/migrations/0013_worm_ledger.sql):
+      # DML only, UPDATE/DELETE revoked on the five WORM tables. Set
+      # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
+      # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
+      DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
     depends_on:
       temporal:
         condition: service_started

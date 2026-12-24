@@ -235,6 +235,20 @@ paths:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses: { '200': { description: Decided } }
+  /v1/claims/{id}/instruct-payment:
+    post:
+      summary: Instruct custodian payout; debits member RSA against PAYOUT-CLEARING on the shared ledger
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: PAYMENT_INSTRUCTED }, '409': { description: Bad state }, '422': { description: INSUFFICIENT_BALANCE } }
+  /v1/claims/{id}/confirm-paid:
+    post:
+      summary: Confirm custodian payment (payment_ref/evidence); claim PAID; clearing settled to PAYOUT-SETTLED (nets zero)
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: PAID }, '404': { description: Unknown claim }, '409': { description: Not in PAYMENT_INSTRUCTED state } }
   /v1/transfers:
     post:
       summary: Initiate RSA transfer (one per 365 days; PenCom RTS sync)
@@ -880,6 +894,13 @@ paths:
       summary: "PenCom rails: poll PSSP schedule processing status"
       tags: [PenComRails]
       responses: { '200': { description: OK }, '503': { description: Rail unconfigured } }
+  /v1/pencom/penalties/report:
+    get:
+      summary: "PenCom 14-day late-remittance default report (PRA s.11 penalty, s.69(d) reporting)"
+      tags: [PenComRails]
+      parameters:
+        - { name: period, in: query, schema: { type: string, example: "2026-11" } }
+      responses: { '200': { description: Default report (employer, due date, days late, amount due, penalty, status) }, '403': { description: Staff role required } }
   /v1/geo/branches/nearest:
     get:
       summary: "Geo: nearest branches by lat/lng (PostGIS KNN, haversine fallback)"

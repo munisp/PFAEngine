@@ -188,11 +188,12 @@ if [ -n "$EXC_ID" ]; then
     [ "$excs" = "[]" ] && ok "exception queue drained after resolve" || bad "queue not empty: $excs"
 fi
 
-echo "== balance (only employer A posted) =="
+echo "== balance (employer A posted + employer B exception resolved — Wave 2: resolve now posts to the ledger) =="
 if [ "${MEMBER_ID:-}" ]; then
     bal=$(curl -s "$GW/api/v1/members/$MEMBER_ID/balance" -H "X-Tenant-ID: $TENANT")
+    BAL_KOBO=$(printf '%s' "$bal" | sed -n 's/.*"balance_kobo":\([0-9]*\).*/\1/p')
     case $bal in
-        *'"balance_kobo":14400000'*) ok "balance correct: $bal" ;;
+        *'"balance_kobo":28400000'*) ok "balance correct: $bal" ;;
         *) bad "balance response: $bal" ;;
     esac
 fi
@@ -202,14 +203,14 @@ if [ "${MEMBER_ID:-}" ]; then
     stmt=$(curl -s "$GW/api/v1/members/$MEMBER_ID/statement?period=2026-11" -H "X-Tenant-ID: $TENANT")
     CODE=$(printf '%s' "$stmt" | sed -n 's/.*"verify_code":"\([^"]*\)".*/\1/p')
     case $stmt in
-        *'"closing_kobo":14400000'*'"verify_code":"'*)
+        *'"closing_kobo":28400000'*'"verify_code":"'*)
             ok "statement payload with verify code (code=$CODE)" ;;
         *) bad "statement response: $stmt" ;;
     esac
     if [ -n "$CODE" ]; then
         v=$(curl -s -X POST "$GW/api/v1/statements/verify" \
             -H "X-Tenant-ID: $TENANT" -H 'Content-Type: application/json' \
-            -d "{\"rsa_id\":\"$MEMBER_ID\",\"period\":\"2026-11\",\"closing_kobo\":14400000,\"code\":\"$CODE\"}")
+            -d "{\"rsa_id\":\"$MEMBER_ID\",\"period\":\"2026-11\",\"closing_kobo\":${BAL_KOBO},\"code\":\"$CODE\"}")
         [ "$v" = '{"valid":true}' ] && ok "verify round-trip: good code accepted" || bad "verify good code: $v"
         v=$(curl -s -X POST "$GW/api/v1/statements/verify" \
             -H "X-Tenant-ID: $TENANT" -H 'Content-Type: application/json' \

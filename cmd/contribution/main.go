@@ -39,6 +39,17 @@ func main() {
 		pg = db
 		log.Printf("[contribution] PostgreSQL persistence enabled")
 	}
+	// Wave 2 (money integrity): Postgres is the single ledger authority.
+	// Every ledger.Post writes through to ledger_entry/ledger_posting, so
+	// contribution postings are visible to ledger-svc and member-svc and
+	// survive restarts. In-memory fallback otherwise (with a warning).
+	if pg != nil {
+		st.ledger.AttachRepo(store.NewLedgerRepo(pg))
+		ledger.OnError = func(err error) { log.Printf("[contribution] ledger write-through: %v", err) }
+		log.Printf("[contribution] ledger write-through to Postgres enabled (single ledger authority)")
+	} else {
+		log.Printf("[contribution] DATABASE_URL unset — in-memory ledger only (state evaporates on restart)")
+	}
 	validatePIN := func(pin string) bool { return len(pin) >= 6 } // PenCom PCRS PIN check adapter (INT-01)
 
 	mux := http.NewServeMux()

@@ -38,6 +38,22 @@ All errors use the canonical envelope `{"error", "code"}`.
 - `internal/audit` is an append-only, hash-chained event store:
   `H(n) = sha256(H(n-1) | record)`; there is no update or delete path (WORM,
   SC-02/NFR-05/FR-306). `Verify()` recomputes the whole chain (nightly job).
+- **Database-layer WORM enforcement** (`db/migrations/0013_worm_ledger.sql`):
+  `BEFORE UPDATE OR DELETE` triggers reject mutation on all five WORM tables
+  — `ledger_entry`, `ledger_posting`, `audit_event`, `kyc_record`,
+  `statement_record`. Row triggers bind *every* role including the table
+  owner and superusers, closing the gap where the earlier
+  `REVOKE ... FROM PUBLIC` was void because services connected as the
+  `postgres` superuser. Corrections are append-only: ledger reversals are
+  new entries (`reversal_of`), KYC/statement corrections are new rows
+  (docs/RUNBOOK-DB.md).
+- **Database role split** (0013): request-serving Go services connect as
+  `pfaengine_app` — LOGIN, DML-only, `UPDATE`/`DELETE` revoked on the five
+  WORM tables (defence in depth behind the triggers). The `postgres`
+  superuser is retained for DDL only (`cmd/migrate`, analytics-run);
+  Debezium CDC can use the dedicated `pfaengine_replication` role
+  (REPLICATION + SELECT on the published tables). Operational details,
+  bootstrap, and rotation: docs/RUNBOOK-DB.md.
 - Export (`GET /api/v1/audit/export`) is dual-controlled: `X-Approver-1` and
   `X-Approver-2` must be present and **distinct**, else 403
   `DUAL_CONTROL_REQUIRED`. The response includes the tenant's event slice

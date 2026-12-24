@@ -77,6 +77,31 @@ func TestPenalty(t *testing.T) {
 	}
 }
 
+// TestPenaltyKoboExactRounding: odd-kobo principals round half away from
+// zero via money.MulKobo; a partial month counts as a full started month
+// (PRA s.11(6)).
+func TestPenaltyKoboExactRounding(t *testing.T) {
+	dl := time.Date(2026, 1, 20, 0, 0, 0, 0, time.UTC)
+	a := Arrears{
+		EmployerID: "emp-1", Principal: money.Kobo(33333),
+		SalaryPaid: time.Date(2026, 1, 9, 0, 0, 0, 0, time.UTC),
+		AsOf:       dl.AddDate(0, 0, 5), // 5 days past deadline -> 1 started month
+	}
+	if m := a.MonthsOverdue(); m != 1 {
+		t.Fatalf("months = %d, want 1", m)
+	}
+	// 33,333 kobo x 2% = 666.66 -> 667 kobo (round half away from zero).
+	if got, want := a.Penalty(DefaultPenaltyBpsPerMonth), money.Kobo(667); got != want {
+		t.Fatalf("penalty = %d, want %d", got, want)
+	}
+	// Two started months: 33,333 x 4% = 1,333.32 -> 1,333 kobo (rounded
+	// once on the aggregate, not per month).
+	a.AsOf = dl.AddDate(0, 1, 1)
+	if got, want := a.Penalty(DefaultPenaltyBpsPerMonth), money.Kobo(1333); got != want {
+		t.Fatalf("penalty = %d, want %d", got, want)
+	}
+}
+
 func TestPenComReportable(t *testing.T) {
 	dl := time.Date(2026, 1, 20, 0, 0, 0, 0, time.UTC)
 	cases := []struct {

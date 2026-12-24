@@ -694,3 +694,53 @@ skips), smoke/e2e/e2e-onboarding ALL PASS, compose YAML + port audit clean.
 - Remaining (Wave 2/3): money path (unit allocation, recon-resolve→ledger,
   payout debits), event backbone producers, scheduling, TLS, backup/DR,
   k8s data tier, 12 services not yet reading DATABASE_URL.
+
+## Wave 2 (Money Integrity) — production-audit remediation (2026-12-24)
+Closes the audit's money-path blockers. Verified: full go build/vet/test
+green incl. live-DB store/ledger suites, analytics 43/43, smoke + e2e +
+e2e-onboarding ALL PASS (e2e expectations updated: recon resolve now posts).
+
+- Single ledger authority: internal/store/ledger_repo.go (nil-safe,
+  atomic entry+postings, idempotent ON CONFLICT, content-verify +
+  ErrIDCollision with seq-retry) + internal/ledger AttachRepo/Restore
+  (append-only merge, seq continuation, OnError hook) — engine API
+  unchanged; cmd/ledger read-through refresh, cmd/contribution +
+  member-svc write-through when DATABASE_URL set. Postgres is the durable
+  journal; engines remain in-memory projections with ledger-core
+  semantics. Follow-ups: ledger_entry global PK -> (tenant_id,id);
+  seq column for strict replay; ledger_account table.
+- Contribution -> units: after recon auto-match posts cash, units
+  allocate at latest published NAV (fail-closed missing-NAV -> ops
+  recon-break case + nav_missing flag, never guessed prices); PPP ->
+  Fund V else age-based multi-fund; idempotent re-upload via
+  deterministic ledger refs (contrib:{t}|{emp}|{period}|{pin}|{total}).
+- Recon resolve -> ledger: real per-tenant SUSPENSE account funded at
+  upload; AUTO_MATCH/RECLASSIFY posts suspense->member-RSA and resolves
+  only after posting succeeds; REFUND returns to custody-cash (nets
+  zero); resolution metadata records ledger entry IDs. Staff-portal
+  recon UI pointed at member-svc endpoints (split-brain fixed).
+- Penalty (PRA s.11/s.69(d)): live report GET /v1/pencom/penalties/
+  report?period= (salary month-end + 7 working days, 2% per started
+  month, REPORTABLE >14 days) + idempotent incremental charge postings
+  (employer AR debit / penalty income credit). Scheduled accrual job
+  remains a Wave-3 follow-up.
+- Benefit payouts move money: InstructPayment validates balance
+  (422 INSUFFICIENT_BALANCE fail-closed) then debits member RSA /
+  credits PAYOUT-CLEARING; NEW route POST /v1/claims/{id}/confirm-paid
+  settles clearing -> PAYOUT-SETTLED (nets zero) -> PAID; programmed-
+  withdrawal schedule validation; claim carries LedgerEntryID/SettleEntryID.
+- WORM + role split: migration 0013 (BEFORE UPDATE/DELETE triggers on
+  ledger_entry, ledger_posting, audit_event, kyc_record,
+  statement_record); pfaengine_app role (DML minus WORM tables) now used
+  by 16 Go service DSNs; pfaengine_replication for CDC; migrate keeps
+  superuser (DDL). docs/RUNBOOK-DB.md. Verified live: superuser blocked
+  by triggers, app role blocked by grants.
+- Statement completeness: holdings (fund, units, nav_date, nav_kobo,
+  value_kobo) + journal-derived transactions with running balance +
+  true opening balance; matches PWA type exactly.
+- Remaining (Wave 3/4): event producers + real webhook sender,
+  scheduler (statements/retiree/analytics/audit-verify), penalty accrual
+  job, TLS, backup/DR, k8s data tier, 12 services not reading
+  DATABASE_URL, innovateRepo rehydrate, identity route auth, Flutter
+  rebuild, gateway coverage, PII snapshot encryption, analytics schema
+  grants for reader role, ml-train DSN.

@@ -2,15 +2,44 @@
 package main
 
 import (
+	"context"
+	"log"
 	"net/http"
+	"os"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/store"
 )
 
 func main() {
 	lg := ledger.New()
+
+	// Wave 2 (money integrity): Postgres is the single ledger authority.
+	// With DATABASE_URL set every posted entry writes through to
+	// ledger_entry/ledger_posting and balance reads refresh from the
+	// durable journal (Restore), so postings from any service are visible
+	// here. Without it the engine falls back to in-memory only.
+	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
+		db, err := store.Open(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("[ledger] DATABASE_URL set but store.Open failed: %v", err)
+		}
+		defer db.Close()
+		lg.AttachRepo(store.NewLedgerRepo(db))
+		ledger.OnError = func(err error) { log.Printf("[ledger] durable write-through: %v", err) }
+		log.Printf("[ledger] PostgreSQL ledger authority enabled (write-through + restore)")
+	} else {
+		log.Printf("[ledger] DATABASE_URL unset — in-memory ledger only (state evaporates on restart)")
+	}
+	// Read-through refresh: merge anything another service wrote before
+	// answering balance-type reads. No-op when no repo is attached.
+	refresh := func(r *http.Request) {
+		if _, err := lg.Restore(r.Context(), appx.TenantOf(r)); err != nil {
+			ledger.OnError(err)
+		}
+	}
 
 	mux := http.NewServeMux()
 	appx.Health(mux, "ledger")
@@ -50,6 +79,7 @@ func main() {
 	mux.HandleFunc("POST /v1/ledger/entries/{id}/reverse", func(w http.ResponseWriter, r *http.Request) {
 		var in struct{ Memo string }
 		_ = appx.Decode(r, &in)
+		refresh(r) // the original entry may have been posted by another service
 		e, err := lg.Reverse(appx.Path(r, "id"), in.Memo)
 		if err != nil {
 			appx.Err(w, 422, "REVERSAL_FAILED", err)
@@ -59,10 +89,12 @@ func main() {
 	})
 
 	mux.HandleFunc("GET /v1/ledger/accounts/{id}/balance", func(w http.ResponseWriter, r *http.Request) {
+		refresh(r)
 		appx.JSON(w, 200, map[string]any{"account_id": appx.Path(r, "id"), "balance_kobo": lg.Balance(appx.Path(r, "id"))})
 	})
 
 	mux.HandleFunc("GET /v1/ledger/trial-balance", func(w http.ResponseWriter, r *http.Request) {
+		refresh(r)
 		tb := lg.TrialBalance()
 		out := map[string]string{}
 		for id, b := range tb {
@@ -72,6 +104,7 @@ func main() {
 	})
 
 	mux.HandleFunc("POST /v1/ledger/replay", func(w http.ResponseWriter, r *http.Request) {
+		refresh(r)
 		tb := lg.Replay()
 		appx.JSON(w, 200, map[string]any{"entries": len(lg.Entries()), "trial_balance_accounts": len(tb)})
 	})
