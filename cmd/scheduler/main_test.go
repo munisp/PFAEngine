@@ -200,18 +200,39 @@ func TestJobRunPersistence(t *testing.T) {
 		t.Fatalf("summary = %s (%v)", summary, err)
 	}
 
-	// DB-level guard: an unfinished row blocks the next run.
+	// DB-level guard: an unfinished row blocks the next run — the atomic
+	// startRun insert must refuse (ok=false, no row) instead of inserting.
 	if _, err := db.Exec(
 		`INSERT INTO job_run (tenant_id, job, started_at) VALUES ('t1', 'test-guard', now())`); err != nil {
 		t.Fatal(err)
 	}
-	r2 := &Runner{running: map[string]bool{}, db: db, tenant: "t1"}
-	got, err := r2.acquire("test-guard")
+	r2 := &Runner{running: map[string]bool{}, db: db, tenant: "t1", instance: "test-replica"}
+	id, got, err := r2.startRun("test-guard", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got {
-		t.Fatal("unfinished job_run row must block the guard")
+	if got || id != 0 {
+		t.Fatal("unfinished job_run row must block the atomic guard")
+	}
+	// After the unfinished row is cleared the guard opens again.
+	if _, err := db.Exec(`DELETE FROM job_run WHERE job = 'test-guard'`); err != nil {
+		t.Fatal(err)
+	}
+	id, got, err = r2.startRun("test-guard", time.Now().UTC())
+	if err != nil || !got || id == 0 {
+		t.Fatalf("guard must open once no unfinished run exists: id=%d ok=%v err=%v", id, got, err)
+	}
+	// Instance attribution lands in the summary jsonb (no schema change).
+	var raw []byte
+	if err := db.QueryRow(`SELECT summary FROM job_run WHERE id = $1`, id).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta["scheduler_instance"] != "test-replica" {
+		t.Fatalf("summary must carry scheduler_instance: %s", raw)
 	}
 	if _, err := db.Exec(`DELETE FROM job_run WHERE job = 'test-guard'`); err != nil {
 		t.Fatal(err)

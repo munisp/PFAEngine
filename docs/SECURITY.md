@@ -61,6 +61,52 @@ Full model and rotation runbook: **docs/TLS.md**. Summary:
   statement or closing balance fails the round-trip
   (`POST /api/v1/statements/verify`).
 
+### Service auth: benefit claims service (Wave 5)
+
+`cmd/benefit` (payouts move real money) now mounts the platform
+verified-claims chain — same order as `cmd/identity` and member-svc:
+`appx.TenantMiddleware` (outermost) → `httpsrv.RequireAuth` → mux.
+`RequireAuth` is fail-closed: strict mode (default) requires a valid
+authn-issued bearer token on every route except the anonymous allowlist,
+which is the health/readiness probes (`GET /healthz`, `GET /readyz`)
+**only**. `AUTH_DEV_MODE=true` is the dev bridge that reifies the legacy
+`X-Actor` / `X-Actor-Role` headers into claims so local dev and the
+header-based e2e harnesses keep working; production must never set it
+(the api-gateway edge strips those headers from inbound traffic and
+re-derives them from the verified token before proxying).
+
+Route policy (`cmd/benefit`):
+
+| Route | Access |
+|---|---|
+| `GET /healthz`, `GET /readyz` | Public (probes) |
+| `POST /v1/claims` | Staff role required (403 `STAFF_REQUIRED`); submitter = verified claims subject (the body's legacy `actor` field is no longer honoured) |
+| `POST /v1/claims/{id}/decision` | Staff; approver = verified claims identity, maker-checker (approver ≠ submitter); a body `approver` that contradicts the claims → 403 `APPROVER_MISMATCH` |
+| `POST /v1/claims/{id}/instruct-payment` | Staff; audit actor = verified claims identity |
+| `POST /v1/claims/{id}/confirm-paid` | Staff; audit actor = verified claims identity |
+| `GET /v1/claims/{id}` | Any authenticated caller; non-staff callers are scoped to their **own** claim (claims subject/actor must equal the claim's `rsa_id`), else 403 `FORBIDDEN` |
+| `POST /v1/death-claims`, `POST /v1/death-claims/{id}/verify-docs`, `POST /v1/death-claims/{id}/approve` | Staff; actor = verified claims subject; approve keeps dual control (approver ≠ submitter, 403 `MAKER_CHECKER`) |
+| `GET /v1/death-claims`, `GET /v1/death-claims/{id}` | Staff only |
+
+Known scoping limitations (deliberately NOT silently widened):
+
+- Member self-service claim reads work only when the member's verified
+  identity equals the RSA ID (dev bridge, or member tokens whose subject is
+  the RSA PIN). Strict-mode member tokens carry an account-ID subject, and
+  benefit-svc has no member-account→RSA mapping, so those members cannot
+  self-serve here yet — they read through staff/member-svc until the
+  mapping lands.
+- Death-claim reads are staff-only: a claim exposes the deceased member's
+  data and NOK KYC status, and there is no next-of-kin identity mapping to
+  scope by.
+
+Regression coverage: `cmd/benefit/main_test.go`
+(`TestStrictModeDualControl`) proves strict mode rejects forged identity
+headers without a token (401), gates members out of mutating routes (403
+`STAFF_REQUIRED`), and drives maker-checker from the verified claims
+subject for both the death-claim approve and the benefit-claim decision
+paths.
+
 ## WORM audit trail and dual control
 
 - `internal/audit` is an append-only, hash-chained event store:

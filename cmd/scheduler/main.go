@@ -25,10 +25,17 @@
 //	                        bridge reifies into staff claims. Never do this
 //	                        in production.
 //	SCHED_TENANT_ID         tenant the jobs run for (default "default")
-//	DATABASE_URL            Postgres DSN for job_run persistence; when
-//	                        unset, runs are kept in an in-memory ring only
-//	                        (dev/test) and the single-run guard is
-//	                        in-process only.
+//	DATABASE_URL            Postgres DSN for job_run persistence AND
+//	                        multi-replica leader election; when unset,
+//	                        runs are kept in an in-memory ring only
+//	                        (dev/test) and the scheduler runs in
+//	                        single-instance mode.
+//	SCHEDULER_LOCK_NAME     advisory-lock name for leader election
+//	                        (default "pfaengine-scheduler"); replicas of
+//	                        one deployment must share the name, separate
+//	                        deployments must not.
+//	INSTANCE_ID             scheduler replica identity recorded in
+//	                        job_run summaries (default: HOSTNAME).
 //	PORT                    HTTP listen port (default 8098)
 //
 // Per-job cron specs (standard 5-field cron, local time):
@@ -78,6 +85,18 @@ var httpJobs = []httpJob{
 // analyticsJobName is the job_run name for the analytics shell refresh.
 const analyticsJobName = "analytics-refresh"
 
+// instanceID derives this replica's identity (INSTANCE_ID, else HOSTNAME)
+// for job_run summary attribution.
+func instanceID() string {
+	if v := os.Getenv("INSTANCE_ID"); v != "" {
+		return v
+	}
+	if h, err := os.Hostname(); err == nil && h != "" {
+		return h
+	}
+	return "scheduler-unknown"
+}
+
 // normalizeSpec adapts standard 5-field cron specs to robfig/cron v1.2.0's
 // seconds-first parser: that parser treats the first field as SECONDS, so a
 // raw 5-field spec like "7 3 * * *" would otherwise fire hourly at mm=03
@@ -99,6 +118,7 @@ func main() {
 		client:       &http.Client{Timeout: 5 * time.Minute},
 		running:      map[string]bool{},
 		analyticsCmd: os.Getenv("ANALYTICS_REFRESH_CMD"),
+		instance:     instanceID(),
 	}
 	if r.token == "" {
 		log.Printf("scheduler: WARNING SCHEDULER_TOKEN unset — falling back to dev identity headers (only valid against member-svc with AUTH_DEV_MODE=true)")
@@ -115,8 +135,15 @@ func main() {
 		}
 		r.db = db
 		log.Printf("scheduler: job_run ledger persists to Postgres")
+		// Multi-replica failover: only the advisory-lock holder fires
+		// jobs; standbys poll until the holder's session dies.
+		lockName := appx.Env("SCHEDULER_LOCK_NAME", "pfaengine-scheduler")
+		r.leader = NewElector(db, lockName)
+		go r.leader.Run()
+		defer r.leader.Stop()
+		log.Printf("scheduler: leader election on advisory lock %q (instance %s)", lockName, r.instance)
 	} else {
-		log.Printf("scheduler: DATABASE_URL unset — job_run ledger is in-memory only (dev/test)")
+		log.Printf("scheduler: DATABASE_URL unset — single-instance mode, job_run ledger is in-memory only (dev/test)")
 	}
 
 	c := cron.New()

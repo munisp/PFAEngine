@@ -15,11 +15,23 @@ import (
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/transfer"
+	wf "github.com/munisp/pfaengine/internal/workflow"
 )
 
 func main() {
 	svc := transfer.NewService()
 	aud := audit.NewStore()
+
+	// Temporal enqueue (enhancement, never a hard dependency): when
+	// TEMPORAL_HOST_PORT is set, transfer initiation additionally starts
+	// TransferWorkflow for durable RTS tracking; the in-process state
+	// machine below stays fully authoritative when Temporal is down/unset.
+	wfStarter := wf.StarterFromEnv()
+	if wfStarter == nil {
+		log.Printf("transfer: TEMPORAL_HOST_PORT unset — workflow enqueue disabled (direct path only)")
+	} else {
+		log.Printf("transfer: workflow enqueue enabled via Temporal at %s", wfStarter.HostPort)
+	}
 
 	// DATABASE_URL wiring (remediation wave): open+ping the pool at boot so
 	// deploy healthchecks are honest. The transfer service has no store
@@ -55,6 +67,7 @@ func main() {
 			return
 		}
 		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: "transfer-service", Action: "transfer.state.changed", EntityType: "transfer", EntityID: tr.ID, After: tr})
+		enqueueTransferWorkflow(r.Context(), wfStarter, tr)
 		appx.JSON(w, 201, tr)
 	})
 
@@ -92,3 +105,24 @@ func main() {
 type errS string
 
 func (e errS) Error() string { return string(e) }
+
+// enqueueTransferWorkflow best-effort starts TransferWorkflow for an
+// initiated transfer. Temporal is an enhancement, never a hard dependency:
+// a nil starter (TEMPORAL_HOST_PORT unset) is a no-op, and any enqueue
+// error is logged — the 201 response above and the in-process state
+// machine are unaffected. The deterministic workflow ID (transfer:{id})
+// dedupes retried enqueues.
+func enqueueTransferWorkflow(ctx context.Context, st *wf.Starter, tr *transfer.Request) {
+	if st == nil {
+		return
+	}
+	id, err := st.StartTransfer(ctx, wf.TransferInput{
+		TenantID: tr.TenantID, TransferID: tr.ID, RSAPIN: tr.RSAPIN,
+		ValueKobo: int64(tr.Value), Quarter: tr.Quarter,
+	})
+	if err != nil {
+		log.Printf("transfer: workflow enqueue skipped for %s (direct path continues): %v", tr.ID, err)
+		return
+	}
+	log.Printf("transfer: TransferWorkflow started id=%s for transfer %s", id, tr.ID)
+}

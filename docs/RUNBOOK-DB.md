@@ -188,3 +188,70 @@ crash-consistent fallbacks only.
 
 Point-in-time recovery (WAL archiving + `restore_command`) setup notes are
 in DR.md §"Optional: WAL archiving" (RPO ~5 min target).
+
+## Ledger hardening (0017_ledger_hardening.sql)
+
+Wave 5 added three things to the ledger schema; the migration is
+idempotent and safe on a live, populated journal.
+
+- **`ledger_entry.seq BIGSERIAL-equivalent` (UNIQUE, NOT NULL,
+  `DEFAULT nextval('ledger_entry_seq_seq')`)** — the durable replay order
+  is now `(tenant_id, seq)`, strictly monotonic. It replaces the Wave 2
+  order `(posted_at, id)`, which tie-broke same-microsecond entries
+  lexically. Existing rows were backfilled deterministically in the *old*
+  order (`ORDER BY posted_at, id`), so replaying a pre-0017 journal
+  produces the identical entry sequence. Sanity check:
+
+  ```sql
+  SELECT count(*), min(seq), max(seq), count(DISTINCT seq) FROM ledger_entry;
+  -- all four equal on a freshly migrated table (count = max = distinct)
+  ```
+
+- **`UNIQUE (tenant_id, id)` on `ledger_entry`** — the platform
+  convention is composite `(tenant_id, ...)` keys, but the primary key
+  deliberately stays `id`: `ledger_posting.entry_id REFERENCES
+  ledger_entry(id)` requires `id` to be unique on its own, and moving the
+  FK to a composite would mean adding/backfilling `tenant_id` on a live
+  WORM table. The additive constraint documents tenant addressability,
+  provides the `(tenant_id, id)` index, and makes cross-tenant id reuse
+  detectable. A full composite-PK migration (if ever wanted) is a
+  separate maintenance-window project — see the 0017 file header for the
+  full tradeoff.
+- **`ledger_account` (chart of accounts registry)** —
+  `PRIMARY KEY (tenant_id, account_id)`, `type`, `opened_at`,
+  `metadata jsonb`. Backfilled from `DISTINCT` posting accounts (joined
+  to `ledger_entry` for tenant) with `type='UNKNOWN'` — `ledger_posting`
+  carries no account type, so services correct it on their next
+  `OpenAccount` upsert (`internal/store.LedgerAccountRepo`). Queried by
+  `GET /v1/ledger/accounts` (cmd/ledger, read-through).
+
+**`ledger_account` is intentionally NOT WORM.** The 0013 triggers cover
+only the journal (`ledger_entry`, `ledger_posting`). Account registry
+rows are legitimately mutable — type correction from the backfill's
+`UNKNOWN`, display metadata, future account closing — while journal rows
+never are. `pfaengine_app` therefore keeps `UPDATE, DELETE` on
+`ledger_account` (granted via the 0013 default privileges and re-asserted
+in 0017). Do not add WORM triggers to it.
+
+**WORM-safe backfill pattern.** The seq backfill UPDATEs `ledger_entry`,
+which `ledger_entry_worm` rejects — correctly. 0017 runs it under
+`SET session_replication_role = 'replica'` (row triggers suppressed)
+inside the migration and immediately restores `'origin'`. This is the
+sanctioned alternative to `DROP TRIGGER` (§WORM corrections): the
+trigger is never dropped, so there is no window in which *application*
+roles can mutate the journal, and the setting is superuser-only —
+migrations always run as `postgres`, never `pfaengine_app`. The same
+pattern applies to any future superuser maintenance on WORM tables
+(reportable compliance event, unchanged). Verified after apply: `UPDATE`
+/`DELETE` on `ledger_entry` and `ledger_posting` still raise
+`... is append-only (WORM)` for every role (§Verifying WORM enforcement).
+
+**Restore notes.** `ledger_account` is included in `scripts/backup.sh`
+manifests automatically (50 tables in copy mode). COPY-mode archives
+carry no triggers/unique constraints: re-applying `db/migrations/*.sql`
+on a restored cluster recreates `ledger_entry_seq_key`,
+`ledger_entry_tenant_id_key` and the WORM triggers (0017 is a no-op for
+data — the backfill is guarded by `WHERE seq IS NULL`). The
+`ledger_entry_seq_seq` sequence value is captured and restored, so the
+first post-restore insert continues the monotonic order without
+collisions.

@@ -45,6 +45,9 @@ func main() {
 	// survive restarts. In-memory fallback otherwise (with a warning).
 	if pg != nil {
 		st.ledger.AttachRepo(store.NewLedgerRepo(pg))
+		// Wave 5 (0017): contribution account opens land in the durable
+		// ledger_account registry.
+		st.ledger.AttachAccountRecorder(store.NewLedgerAccountRepo(pg))
 		ledger.OnError = func(err error) { log.Printf("[contribution] ledger write-through: %v", err) }
 		log.Printf("[contribution] ledger write-through to Postgres enabled (single ledger authority)")
 	} else {

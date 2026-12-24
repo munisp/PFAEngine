@@ -23,6 +23,7 @@ import (
 	"github.com/munisp/pfaengine/internal/micropension"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/onboarding"
+	"github.com/munisp/pfaengine/internal/stream"
 )
 
 // onboardPayload carries the per-case submission data the step handlers
@@ -315,6 +316,22 @@ func (d *deps) payload(caseID string) onboardPayload {
 	return d.onbPayloads[caseID]
 }
 
+// onboardingBridgeTopics is the single source of truth for the topics the
+// onboarding bridge consumes; both the in-process and the Kafka
+// subscription paths iterate this list so they can never drift apart.
+var onboardingBridgeTopics = []string{events.TopicKYCVerified}
+
+// onboardingBridgeHandler maps a bridge topic to the shared handler.
+// Keeping the mapping in one place guarantees the in-process bus and the
+// Kafka consumer run identical logic.
+func (d *deps) onboardingBridgeHandler(topic string) (func(events.Envelope), bool) {
+	switch topic {
+	case events.TopicKYCVerified:
+		return d.onKYCVerified, true
+	}
+	return nil, false
+}
+
 // subscribeEvents wires the Wave-3 in-process event backbone into the
 // onboarding framework: a kyc.verified decision (eKYC auto-approve, a staff
 // override of a manual-review session, or a docupload approval) backfills
@@ -322,14 +339,37 @@ func (d *deps) payload(caseID string) onboardPayload {
 // belonging to the verified subject and runs the activation hook when the
 // case completes. Maker-checker pipelines (EMPLOYER/STAFF/TENANT) are
 // untouched — they carry no identity-evidence steps and still require the
-// human approval gate. No-op for non-Bus publishers (e.g. the Kafka
-// adapter, whose consumers replay through the worker).
+// human approval gate. No-op for non-Bus publishers (the Kafka BusAdapter
+// is publish-only); those deployments get the same handlers via
+// subscribeKafkaEvents.
 func (d *deps) subscribeEvents(bus events.Publisher) {
 	sb, ok := bus.(*events.Bus)
 	if !ok {
 		return
 	}
-	sb.Subscribe(events.TopicKYCVerified, d.onKYCVerified)
+	for _, topic := range onboardingBridgeTopics {
+		if h, ok := d.onboardingBridgeHandler(topic); ok {
+			sb.Subscribe(topic, h)
+		}
+	}
+}
+
+// subscribeKafkaEvents runs the same onboarding bridge over the
+// broker-backed consumer (Wave 5). When KAFKA_BROKERS is set the engines
+// publish through the Kafka BusAdapter, which is publish-only — without
+// this consumer the kyc.verified bridge would never fire. The consumer
+// group is per service ("member-svc") and delivery is at-least-once; the
+// handler is safe under redelivery because onboarding.AdvanceKYCVerified
+// is idempotent (no-op once the identity-evidence steps are backfilled,
+// ErrCaseClosed on terminal cases) and maybeActivate links the entity ref
+// exactly once. The consumer retries with backoff until ctx is cancelled,
+// so it starts and stops with the server.
+func (d *deps) subscribeKafkaEvents(ctx context.Context, consumer stream.Consumer) {
+	for _, topic := range onboardingBridgeTopics {
+		if h, ok := d.onboardingBridgeHandler(topic); ok {
+			consumer.Subscribe(ctx, topic, "member-svc", h)
+		}
+	}
 }
 
 // onKYCVerified handles one kyc.verified envelope. The verified subject is

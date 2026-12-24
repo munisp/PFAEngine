@@ -9,8 +9,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/audit"
@@ -20,7 +22,27 @@ import (
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/penalty"
 	"github.com/munisp/pfaengine/internal/statement"
+	wf "github.com/munisp/pfaengine/internal/workflow"
 )
+
+// Temporal enqueue for the retiree liveness campaign (Wave 5): when
+// TEMPORAL_HOST_PORT is set the campaign tick ALSO starts
+// LivenessCampaignWorkflow for durable tracking; when unset the direct
+// in-process campaign remains the default and only path. The starter is a
+// package-level lazy singleton so every campaign run reuses the cached
+// client (dial failures are cached inside the starter — the direct path
+// never pays for a down Temporal server).
+var (
+	campaignStarterOnce sync.Once
+	campaignStarterVal  *wf.Starter
+)
+
+// campaignStarter returns the Temporal starter, or nil when
+// TEMPORAL_HOST_PORT is unset (direct campaign is the default).
+func campaignStarter() *wf.Starter {
+	campaignStarterOnce.Do(func() { campaignStarterVal = wf.StarterFromEnv() })
+	return campaignStarterVal
+}
 
 // jobResponse is the common envelope for every job-trigger route.
 type jobResponse struct {
@@ -50,6 +72,21 @@ func (d *deps) jobRetireeCampaign(w http.ResponseWriter, r *http.Request) {
 	}
 	tenant := httpsrv.TenantOf(r)
 	started := time.Now().UTC()
+	// Durable enhancement: enqueue LivenessCampaignWorkflow for this
+	// campaign run (deterministic ID liveness-campaign:{tenant}:{date}
+	// dedupes same-day re-ticks). Temporal is never a hard dependency on
+	// this money-adjacent path: the direct in-process campaign below is
+	// the system of record and ALWAYS runs (it is the only path when
+	// TEMPORAL_HOST_PORT is unset); an enqueue failure is logged and
+	// annotated, never fatal.
+	workflowID := ""
+	if st := campaignStarter(); st != nil {
+		if id, err := st.StartLivenessCampaign(r.Context(), tenant, started); err != nil {
+			log.Printf("member-svc: retiree-campaign workflow enqueue failed (direct campaign continues): %v", err)
+		} else {
+			workflowID = id
+		}
+	}
 	dueSoon, suspended := d.retirees.Campaign(tenant, started)
 	nok := d.retirees.NOKNotifications(tenant, started)
 	if dueSoon == nil {
@@ -61,7 +98,7 @@ func (d *deps) jobRetireeCampaign(w http.ResponseWriter, r *http.Request) {
 	if nok == nil {
 		nok = []string{}
 	}
-	d.writeJob(w, tenant, "retiree-campaign", started, map[string]any{
+	summary := map[string]any{
 		"as_of":            started,
 		"due_soon_count":   len(dueSoon),
 		"suspended_count":  len(suspended),
@@ -69,7 +106,11 @@ func (d *deps) jobRetireeCampaign(w http.ResponseWriter, r *http.Request) {
 		"suspended":        suspended,
 		"nok_notify_count": len(nok),
 		"nok_notify":       nok,
-	})
+	}
+	if workflowID != "" {
+		summary["workflow_id"] = workflowID
+	}
+	d.writeJob(w, tenant, "retiree-campaign", started, summary)
 }
 
 // jobRetireePayrollRun handles POST /api/v1/jobs/retiree-payroll-run — the

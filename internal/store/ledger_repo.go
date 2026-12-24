@@ -7,19 +7,25 @@ package store
 // system-wide trial balance was possible. The engine now write-throughs
 // every posted entry here and rehydrates via LoadAll on boot / refresh.
 //
-// Tables (db/migrations/0001_init.sql, unchanged):
-//   ledger_entry   (id, tenant_id, memo, reference, reversal_of, posted_at)
-//   ledger_posting (entry_id, account_id, debit_kobo, credit_kobo)
+// Tables (0001_init.sql + 0017_ledger_hardening.sql):
+//   ledger_entry   (id PK, tenant_id, memo, reference, reversal_of,
+//                   posted_at, seq BIGINT UNIQUE DEFAULT nextval)
+//   ledger_posting (entry_id REFERENCES ledger_entry(id), account_id,
+//                   debit_kobo, credit_kobo)
+//   ledger_account (tenant_id, account_id, type, opened_at, metadata jsonb)
+//                 — served by LedgerAccountRepo (ledger_account_repo.go).
 //
-// Known schema gaps (reported to lead; migrations NOT altered here):
-//   - ledger_posting has no tenant_id: tenant scoping joins through
-//     ledger_entry (enforced in every query below).
-//   - ledger_entry has no monotonic seq column: replay order is
-//     (posted_at, id); same-microsecond entries order lexically by id.
-//   - There is no ledger_account table: the chart of accounts is not
-//     persisted, so a fresh engine must still OpenAccount its accounts;
-//     Restore only replays the journal (balances of unopened accounts
-//     stay 0 per engine semantics).
+// Wave 5 (0017): ledger_entry gained a monotonic seq; the durable replay
+// order is now (tenant_id, seq) — strictly monotonic, replacing the old
+// (posted_at, id) order that tie-broke same-microsecond entries lexically.
+// Existing rows were backfilled in the old order, so replaying a pre-0017
+// journal yields the identical entry sequence.
+//
+// Remaining known schema gap: ledger_posting has no tenant_id; tenant
+// scoping joins through ledger_entry (enforced in every query below).
+// Restore only replays the journal (balances of unopened accounts stay 0
+// per engine semantics); account registry reads go through
+// LedgerAccountRepo.
 
 import (
 	"context"
@@ -112,8 +118,8 @@ func (r *LedgerRepo) SavePosting(ctx context.Context, tenantID, entryID string, 
 }
 
 // LoadPostings returns every posting for one account, tenant-scoped via
-// the parent entry, ordered by (entry.posted_at, entry.id) — the durable
-// replay order. Nil-safe: returns nil, nil without a database.
+// the parent entry, ordered by entry.seq — the durable replay order
+// (0017). Nil-safe: returns nil, nil without a database.
 func (r *LedgerRepo) LoadPostings(ctx context.Context, tenantID, accountID string) ([]ledger.Posting, error) {
 	if r == nil || r.db == nil {
 		return nil, nil
@@ -125,7 +131,7 @@ func (r *LedgerRepo) LoadPostings(ctx context.Context, tenantID, accountID strin
 			 FROM ledger_posting p
 			 JOIN ledger_entry e ON e.id = p.entry_id
 			 WHERE e.tenant_id = $1 AND p.account_id = $2
-			 ORDER BY e.posted_at, e.id`, tenantID, accountID)
+			 ORDER BY e.seq`, tenantID, accountID)
 		if err != nil {
 			return err
 		}
@@ -165,9 +171,9 @@ func (r *LedgerRepo) ComputeBalance(ctx context.Context, tenantID, accountID str
 }
 
 // LoadAll returns the full tenant journal — entries in durable replay
-// order (posted_at, id) with their postings — used for boot rehydrate
-// and cross-engine refresh (ledger.Ledger.Restore). Nil-safe: returns
-// nil, nil without a database.
+// order (tenant_id, seq; 0017) with their postings — used for boot
+// rehydrate and cross-engine refresh (ledger.Ledger.Restore). Nil-safe:
+// returns nil, nil without a database.
 func (r *LedgerRepo) LoadAll(ctx context.Context, tenantID string) ([]ledger.Entry, error) {
 	if r == nil || r.db == nil {
 		return nil, nil
@@ -177,7 +183,7 @@ func (r *LedgerRepo) LoadAll(ctx context.Context, tenantID string) ([]ledger.Ent
 		rows, err := tx.QueryContext(ctx,
 			`SELECT id, tenant_id, memo, reference, reversal_of, posted_at
 			 FROM ledger_entry WHERE tenant_id = $1
-			 ORDER BY posted_at, id`, tenantID)
+			 ORDER BY seq`, tenantID)
 		if err != nil {
 			return err
 		}
@@ -204,7 +210,7 @@ func (r *LedgerRepo) LoadAll(ctx context.Context, tenantID string) ([]ledger.Ent
 			 FROM ledger_posting p
 			 JOIN ledger_entry e ON e.id = p.entry_id
 			 WHERE e.tenant_id = $1
-			 ORDER BY e.posted_at, e.id, p.account_id`, tenantID)
+			 ORDER BY e.seq, p.account_id`, tenantID)
 		if err != nil {
 			return err
 		}

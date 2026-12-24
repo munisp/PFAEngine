@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sort"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/ledger"
@@ -15,6 +16,7 @@ import (
 
 func main() {
 	lg := ledger.New()
+	var acctRepo *store.LedgerAccountRepo
 
 	// Wave 2 (money integrity): Postgres is the single ledger authority.
 	// With DATABASE_URL set every posted entry writes through to
@@ -28,6 +30,11 @@ func main() {
 		}
 		defer db.Close()
 		lg.AttachRepo(store.NewLedgerRepo(db))
+		// Wave 5 (0017): durable chart of accounts. GET /v1/ledger/accounts
+		// merges the durable registry (incl. the 0017 backfill) with the
+		// in-memory engine; OpenAccount writes through to the registry.
+		acctRepo = store.NewLedgerAccountRepo(db)
+		lg.AttachAccountRecorder(acctRepo)
 		ledger.OnError = func(err error) { log.Printf("[ledger] durable write-through: %v", err) }
 		log.Printf("[ledger] PostgreSQL ledger authority enabled (write-through + restore)")
 	} else {
@@ -86,6 +93,39 @@ func main() {
 			return
 		}
 		appx.JSON(w, 201, e)
+	})
+
+	// Wave 5 (0017): account registry listing. Read-through: durable
+	// ledger_account rows (including the migration backfill) merged with
+	// the engine's in-memory accounts — the engine wins on overlap (it is
+	// the hot path). Falls back to in-memory only without DATABASE_URL.
+	// The engine registry is process-global, so in-memory rows are
+	// filtered to the request tenant (durable rows are tenant-scoped by
+	// the query already).
+	mux.HandleFunc("GET /v1/ledger/accounts", func(w http.ResponseWriter, r *http.Request) {
+		tenant := appx.TenantOf(r)
+		merged := map[string]ledger.Account{}
+		if acctRepo != nil {
+			accts, err := acctRepo.Accounts(r.Context(), tenant)
+			if err != nil {
+				appx.Err(w, 500, "REGISTRY_READ_FAILED", err)
+				return
+			}
+			for _, a := range accts {
+				merged[a.ID] = a
+			}
+		}
+		for _, a := range lg.Accounts() {
+			if a.TenantID == tenant {
+				merged[a.ID] = a
+			}
+		}
+		out := make([]ledger.Account, 0, len(merged))
+		for _, a := range merged {
+			out = append(out, a)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		appx.JSON(w, 200, out)
 	})
 
 	mux.HandleFunc("GET /v1/ledger/accounts/{id}/balance", func(w http.ResponseWriter, r *http.Request) {

@@ -15,9 +15,12 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/agents"
@@ -236,6 +239,7 @@ func main() {
 	var caseRepo *store.CaseRepo
 	var snapRepo *store.SnapshotRepo
 	var ledgerRepo *store.LedgerRepo
+	var ledgerAcctRepo *store.LedgerAccountRepo
 	var geoDB *store.DB
 	var authStore authn.AccountStore = authn.NewMemStore()
 	if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
@@ -264,6 +268,7 @@ func main() {
 		caseRepo = store.NewCaseRepo(db)
 		snapRepo = store.NewSnapshotRepo(db)
 		ledgerRepo = store.NewLedgerRepo(db)
+		ledgerAcctRepo = store.NewLedgerAccountRepo(db)
 		persist.OnError = func(err error) { log.Printf("member-svc: snapshot persist: %v", err) }
 		log.Printf("member-svc: DATABASE_URL set — onboarding + prefs + mpg + pencare + invmandate + innovations + casemgmt + engine snapshots persist to Postgres")
 	}
@@ -408,6 +413,9 @@ func main() {
 	// idempotent and skip codes/funds that restored state already has).
 	if ledgerRepo != nil {
 		d.ledger.AttachRepo(ledgerRepo)
+		// Wave 5 (0017): every OpenAccount write-through lands in the
+		// durable ledger_account registry.
+		d.ledger.AttachAccountRecorder(ledgerAcctRepo)
 		ledger.OnError = func(err error) { log.Printf("member-svc: ledger write-through: %v", err) }
 		log.Printf("member-svc: ledger write-through to Postgres (single ledger authority)")
 	} else {
@@ -423,6 +431,15 @@ func main() {
 			kp := stream.NewPublisher(brokers)
 			bus = kp.BusAdapter()
 			log.Printf("member-svc: event backbone: Kafka publisher (%s)", brokers)
+			// Wave 5: the BusAdapter is publish-only, so the in-process
+			// bridge below never fires under Kafka — run resilient
+			// consumers for the same bridge topics alongside it (group
+			// "member-svc", at-least-once; the shared handlers are
+			// idempotent). The context cancels on SIGINT/SIGTERM so the
+			// consumers stop with the server's graceful shutdown.
+			consumerCtx, stopConsumers := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stopConsumers()
+			d.subscribeKafkaEvents(consumerCtx, stream.NewConsumer(brokers))
 		} else {
 			log.Printf("member-svc: event backbone: in-process bus (set KAFKA_BROKERS for Kafka)")
 		}
@@ -434,7 +451,9 @@ func main() {
 		d.ekyc.SetBus(bus)
 		d.members.SetBus(bus)
 		// eKYC kyc.verified -> onboarding identity-evidence backfill +
-		// activation (FR-520 bridge; see onboarding.go).
+		// activation (FR-520 bridge; see onboarding.go). In-process when
+		// the bus is *events.Bus; under Kafka the consumers above deliver
+		// the same handler.
 		d.subscribeEvents(bus)
 	}
 	if snapRepo != nil {

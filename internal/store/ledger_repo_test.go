@@ -2,7 +2,7 @@ package store
 
 // Wave 2 (money integrity): LedgerRepo tests. Nil-safety is exercised
 // without a database; the round-trip is gated on TEST_DATABASE_URL
-// (apply db/migrations/0001_init.sql — no later migration is required).
+// (requires migrations through 0017: replay order is ledger_entry.seq).
 
 import (
 	"context"

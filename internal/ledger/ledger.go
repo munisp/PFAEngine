@@ -71,6 +71,7 @@ type Ledger struct {
 	entries  []Entry
 	seq      int
 	repo     Repo
+	recorder AccountRecorder  // nil = no-op (AttachAccountRecorder)
 	bus      events.Publisher // nil = no-op (SetBus)
 }
 
@@ -85,6 +86,11 @@ func (l *Ledger) SetBus(b events.Publisher) {
 	l.bus = b
 }
 
+// OpenAccount registers an account. With an AccountRecorder attached
+// (Wave 5, AttachAccountRecorder) the account also writes through to the
+// durable registry; a recorder failure never fails the open (reported via
+// OnError), and re-opening an existing account still returns
+// ErrAccountExist without touching the recorder.
 func (l *Ledger) OpenAccount(a Account) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -92,6 +98,9 @@ func (l *Ledger) OpenAccount(a Account) error {
 		return ErrAccountExist
 	}
 	l.accounts[a.ID] = a
+	if l.recorder != nil {
+		l.recordLocked(a)
+	}
 	return nil
 }
 

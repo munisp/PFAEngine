@@ -16,9 +16,11 @@ import (
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/benefit"
 	"github.com/munisp/pfaengine/internal/death"
 	"github.com/munisp/pfaengine/internal/events"
+	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/persist"
@@ -27,6 +29,19 @@ import (
 )
 
 func main() {
+	// Auth-hardening (Wave 5): strict verified-claims mode is the default;
+	// AUTH_DEV_MODE=true keeps the header bridge for local dev and the
+	// legacy e2e harnesses, with a loud warning.
+	devMode := httpsrv.DevModeEnabled()
+	if devMode {
+		log.Printf("benefit: WARNING AUTH_DEV_MODE=true — dev secrets and header trust active; NEVER use in production")
+	}
+	signingSecret, err := httpsrv.SecretFromEnv("SIGNING_SECRET", "dev-signing-secret-0123456789", devMode)
+	if err != nil {
+		log.Fatalf("benefit: %v", err)
+	}
+	verifier := authn.NewVerifier(signingSecret)
+
 	svc := benefit.NewService()
 	aud := audit.NewStore()
 	// Shared ledger engine backed by the Postgres durable journal
@@ -39,6 +54,9 @@ func main() {
 			log.Fatalf("benefit: store: %v", err)
 		}
 		lg.AttachRepo(store.NewLedgerRepo(db))
+		// Wave 5 (0017): payout account opens land in the durable
+		// ledger_account registry.
+		lg.AttachAccountRecorder(store.NewLedgerAccountRepo(db))
 		ledger.OnError = func(err error) { log.Printf("benefit: ledger write-through: %v", err) }
 		log.Printf("benefit: ledger write-through to Postgres (single ledger authority)")
 		// Wave 4: claim store persistence — claims write through to the
@@ -82,7 +100,25 @@ func main() {
 	svc.SetBus(bus)
 	dth.SetBus(bus)
 
-	appx.Serve("benefit", appx.Env("PORT", "8092"), appx.TenantMiddleware(newMux(svc, aud, lg, dth)))
+	appx.Serve("benefit", appx.Env("PORT", "8092"), secure(verifier, devMode, newMux(svc, aud, lg, dth)))
+}
+
+// benefitPublicPath is the anonymous allowlist: the health/readiness
+// probes ONLY (registered by appx.Health). Every /v1/* route requires a
+// verified bearer token (strict mode) or dev-mode claims reified from the
+// legacy identity headers (AUTH_DEV_MODE=true).
+func benefitPublicPath(r *http.Request) bool {
+	return r.Method == http.MethodGet && (r.URL.Path == "/healthz" || r.URL.Path == "/readyz")
+}
+
+// secure wraps the benefit mux with verified-claims auth INSIDE tenant
+// resolution — the same chain order as cmd/identity
+// (appx.TenantMiddleware outermost, then RequireAuth, then the mux).
+// Tenant resolution stays outermost so a missing tenant is a 400
+// TENANT_REQUIRED before any 401, and appx.TenantOf(r) is always
+// available to the auth middleware and handlers.
+func secure(v authn.Verifier, devMode bool, next http.Handler) http.Handler {
+	return appx.TenantMiddleware(httpsrv.RequireAuth(v, devMode, benefitPublicPath)(next))
 }
 
 func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *death.Engine) *http.ServeMux {
@@ -90,6 +126,10 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 	appx.Health(mux, "benefit")
 
 	mux.HandleFunc("POST /v1/claims", func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := staffActor(w, r)
+		if !ok {
+			return
+		}
 		var in struct {
 			RSAID       string `json:"rsa_id"`
 			Type        string `json:"type"`
@@ -98,25 +138,33 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 			AgeYears    int    `json:"age_years"`
 			TermMonths  int    `json:"term_months"`
 			RuleVersion string `json:"rule_version"`
-			Actor       string `json:"actor"`
 		}
 		if err := appx.Decode(r, &in); err != nil {
 			appx.Err(w, 400, "BAD_REQUEST", err)
 			return
 		}
+		// The submitter identity comes from the verified claims ONLY (the
+		// body's legacy "actor" field is no longer honoured — it was a
+		// self-asserted identity anyone could forge).
 		c, err := svc.Submit(appx.TenantOf(r), in.RSAID, benefit.ClaimType(in.Type),
-			money.Kobo(in.AmountKobo), money.Kobo(in.BalanceKobo), in.AgeYears, in.TermMonths, in.RuleVersion, in.Actor)
+			money.Kobo(in.AmountKobo), money.Kobo(in.BalanceKobo), in.AgeYears, in.TermMonths, in.RuleVersion, actor)
 		if err != nil {
 			appx.Err(w, 422, "CLAIM_REJECTED", err)
 			return
 		}
-		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: in.Actor, Action: "claim.submitted", EntityType: "claim", EntityID: c.ID, After: c})
+		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: actor, Action: "claim.submitted", EntityType: "claim", EntityID: c.ID, After: c})
 		appx.JSON(w, 201, c)
 	})
 
 	mux.HandleFunc("POST /v1/claims/{id}/decision", func(w http.ResponseWriter, r *http.Request) {
+		// Dual control (SCM-06): the approver identity is the verified
+		// claims subject — svc.Decide enforces approver != submitter.
+		approver, ok := staffActor(w, r)
+		if !ok {
+			return
+		}
 		var in struct {
-			Approver string `json:"approver"`
+			Approver string `json:"approver"` // legacy; must match the verified identity when sent
 			Approve  bool   `json:"approve"`
 			Reason   string `json:"reason"`
 		}
@@ -124,16 +172,26 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 			appx.Err(w, 400, "BAD_REQUEST", err)
 			return
 		}
-		c, err := svc.Decide(appx.Path(r, "id"), in.Approver, in.Approve, in.Reason)
+		if in.Approver != "" && in.Approver != approver {
+			// Fail closed rather than silently overriding a conflicting
+			// self-asserted approver — a mismatch smells like a forgery.
+			appx.Err(w, 403, "APPROVER_MISMATCH", errS("approver must be the authenticated staff identity"))
+			return
+		}
+		c, err := svc.Decide(appx.Path(r, "id"), approver, in.Approve, in.Reason)
 		if err != nil {
 			appx.Err(w, 422, "DECISION_FAILED", err)
 			return
 		}
-		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: in.Approver, Action: "claim.decided", EntityType: "claim", EntityID: c.ID, After: c})
+		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: approver, Action: "claim.decided", EntityType: "claim", EntityID: c.ID, After: c})
 		appx.JSON(w, 200, c)
 	})
 
 	mux.HandleFunc("POST /v1/claims/{id}/instruct-payment", func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := staffActor(w, r)
+		if !ok {
+			return
+		}
 		var in struct{ CustodianRef string }
 		if err := appx.Decode(r, &in); err != nil {
 			appx.Err(w, 400, "BAD_REQUEST", err)
@@ -161,11 +219,15 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 			return
 		}
 		c, _ := svc.Get(id)
-		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: "benefit-svc", Action: "claim.payment_instructed", EntityType: "claim", EntityID: id, After: c})
+		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: actor, Action: "claim.payment_instructed", EntityType: "claim", EntityID: id, After: c})
 		appx.JSON(w, 200, map[string]string{"status": "PAYMENT_INSTRUCTED", "ledger_entry_id": c.LedgerEntryID})
 	})
 
 	mux.HandleFunc("POST /v1/claims/{id}/confirm-paid", func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := staffActor(w, r)
+		if !ok {
+			return
+		}
 		var in struct {
 			PaymentRef string `json:"payment_ref"`
 			Evidence   string `json:"evidence"`
@@ -191,23 +253,41 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 			return
 		}
 		c, _ := svc.Get(id)
-		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: "benefit-svc", Action: "claim.paid", EntityType: "claim", EntityID: id, After: c})
+		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: actor, Action: "claim.paid", EntityType: "claim", EntityID: id, After: c})
 		appx.JSON(w, 200, c)
 	})
 
+	// Member-facing read: any authenticated caller may check claim status,
+	// but non-staff callers are scoped to their OWN records — a member may
+	// only read a claim whose RSA matches their verified identity. The
+	// benefit service has no member-account→RSA mapping, so the only
+	// self-service scope supported today is subject (or actor) == rsa_id;
+	// strict-mode member tokens whose subject is an account ID therefore
+	// cannot self-serve here yet and must go through staff (limitation
+	// documented in docs/SECURITY.md — access is NOT silently widened).
 	mux.HandleFunc("GET /v1/claims/{id}", func(w http.ResponseWriter, r *http.Request) {
 		c, ok := svc.Get(appx.Path(r, "id"))
 		if !ok {
 			appx.Err(w, 404, "NOT_FOUND", errS("claim not found"))
 			return
 		}
+		if cl := authn.ClaimsOf(r); cl != nil && !cl.HasStaffRole() {
+			if cl.Subject != c.RSAID && cl.Actor != c.RSAID {
+				appx.Err(w, 403, "FORBIDDEN", errS("members may only read their own claims"))
+				return
+			}
+		}
 		appx.JSON(w, 200, c)
 	})
 
 	// ---- Death-benefit claims (FR-512 / BR-20) -----------------------------
-	// Staff-gated (verified identity header, rewritten by the edge): submit
-	// -> verify docs + NOK KYC -> approve (maker-checker) -> payout through
-	// the standard benefit clearing path, debiting the deceased member's RSA.
+	// Staff-gated on the VERIFIED claims (RequireAuth): submit -> verify
+	// docs + NOK KYC -> approve (maker-checker, approver != submitter) ->
+	// payout through the standard benefit clearing path, debiting the
+	// deceased member's RSA. Reads are staff-only today: a death claim
+	// exposes the deceased member's data and NOK KYC status, and the
+	// service has no next-of-kin identity mapping to scope by (access is
+	// deliberately NOT widened — see docs/SECURITY.md).
 
 	mux.HandleFunc("POST /v1/death-claims", func(w http.ResponseWriter, r *http.Request) {
 		actor, ok := staffActor(w, r)
@@ -244,10 +324,16 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 	})
 
 	mux.HandleFunc("GET /v1/death-claims", func(w http.ResponseWriter, r *http.Request) {
+		if !requireStaff(w, r) {
+			return
+		}
 		appx.JSON(w, 200, map[string]any{"claims": dth.List(appx.TenantOf(r), death.ClaimStatus(r.URL.Query().Get("status")))})
 	})
 
 	mux.HandleFunc("GET /v1/death-claims/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !requireStaff(w, r) {
+			return
+		}
 		c, ok := dth.Get(appx.TenantOf(r), appx.Path(r, "id"))
 		if !ok {
 			appx.Err(w, 404, "NOT_FOUND", errS("death claim not found"))
@@ -362,13 +448,35 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 	return mux
 }
 
-// staffActor gates mutating death-claim routes to staff: the verified
-// identity header (rewritten by the api-gateway edge from the caller's
-// token; X-Actor in dev) must be present.
-func staffActor(w http.ResponseWriter, r *http.Request) (string, bool) {
-	actor := strings.TrimSpace(r.Header.Get("X-Actor"))
-	if actor == "" {
+// requireStaff gates a route to verified staff claims (RequireAuth has
+// already authenticated the caller or attached dev-mode claims). Raw
+// X-Actor headers are NEVER read here — in strict mode the api-gateway
+// edge strips them and the token is verified by this service; in
+// AUTH_DEV_MODE the middleware reifies them into claims.
+func requireStaff(w http.ResponseWriter, r *http.Request) bool {
+	if !authn.ClaimsOf(r).HasStaffRole() {
 		appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+		return false
+	}
+	return true
+}
+
+// staffActor is requireStaff plus the staff actor identity for audit and
+// maker-checker attribution: the claims subject (falling back to the
+// claims actor/email). DevClaimsFromHeaders sets Subject = the legacy
+// X-Actor value, so the dev bridge preserves the historical identities.
+func staffActor(w http.ResponseWriter, r *http.Request) (string, bool) {
+	c := authn.ClaimsOf(r)
+	if !c.HasStaffRole() {
+		appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+		return "", false
+	}
+	actor := c.Subject
+	if actor == "" {
+		actor = c.Actor
+	}
+	if actor == "" {
+		appx.Err(w, 403, "STAFF_REQUIRED", errS("staff claims carry no actor identity"))
 		return "", false
 	}
 	return actor, true

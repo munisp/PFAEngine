@@ -118,3 +118,25 @@ func Subscribe(ctx context.Context, brokersCSV, topic, group string, handle func
 }
 
 func groupID(base, topic string) string { return base + "-" + topic }
+
+// Consumer is the broker-backed subscription seam (Wave 5): an
+// implementation delivers each envelope published to a topic group into
+// handle at-least-once until ctx is cancelled. Services that only need
+// the publish path take the Publisher's BusAdapter; services that also
+// consume depend on this interface so the consumption logic is testable
+// without a broker (fake Consumer in unit tests, KafkaConsumer in prod).
+type Consumer interface {
+	Subscribe(ctx context.Context, topic, group string, handle func(events.Envelope))
+}
+
+// KafkaConsumer binds the package-level resilient Subscribe loop (lazy
+// connect, exponential-backoff retry, graceful ctx shutdown) to the
+// Consumer seam with the broker list captured once.
+type KafkaConsumer struct{ Brokers string }
+
+// NewConsumer returns the production Consumer for a CSV broker list.
+func NewConsumer(brokersCSV string) KafkaConsumer { return KafkaConsumer{Brokers: brokersCSV} }
+
+func (c KafkaConsumer) Subscribe(ctx context.Context, topic, group string, handle func(events.Envelope)) {
+	Subscribe(ctx, c.Brokers, topic, group, handle)
+}
