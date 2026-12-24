@@ -219,6 +219,24 @@ on boot and both covered by the Postgres backup above:
    idempotently with ID sequences advanced past restored IDs.
    The WORM tables (`agent_commission`, `nomination`) are append-only —
    restore drills are INSERT-only and unaffected by the WORM triggers.
+3. **Member registry** (migration 0001 canonical tables +
+   `store.MemberRepo`): the `internal/member` registry writes through
+   every mutation to `person`, `rsa_account` and `nominee` — person
+   records with their SCM-03 lifecycle category, RSAs with PenCom PIN /
+   PIN status / contribution rate, and nominees with their FR-201
+   evidence references. On boot `member.Registry.Restore` rehydrates
+   each configured tenant (`LoadPersons`/`LoadRSAs`/`LoadNominees`),
+   rebuilds the by-PIN index from ISSUED RSAs (so restored PINs keep
+   rejecting duplicates with `ErrDuplicatePIN`) and advances the ID
+   sequence past every restored `prs-`/`rsa-`/`nom-` suffix. **DB wins:**
+   restore reconciles both directions — volatile memory-only entries
+   (e.g. after a swallowed write-through failure, reported via
+   `persist.OnError`) are dropped, durable rows overwrite same-ID memory
+   entries, and no events are republished during rehydration.
+   *Known gap:* `rsa_account` has no `pin_fail_reason` column yet, so
+   the PenCom rejection reason is in-memory only until the migration
+   lands (the FAILED status itself is durable); employment history is
+   likewise not yet persisted.
 
 ## Runbook index
 

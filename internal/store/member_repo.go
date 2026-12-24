@@ -1,0 +1,206 @@
+package store
+
+// Wave 6 (NFR-10 durability): Postgres repository for the member registry
+// (FR-107 / FR-201 / SCM-03). The registry in internal/member keeps its
+// fast in-memory maps and writes through to this repo on every mutation;
+// on boot it rehydrates via LoadPersons / LoadRSAs / LoadNominees
+// (member.Registry.Restore). Rows live in the canonical tables from
+// db/migrations/0001_init.sql: person, rsa_account, nominee.
+//
+// Migration 0019 added rsa_account.pin_fail_reason, so the PenCom
+// rejection reason is durable alongside the FAILED status.
+
+import (
+	"context"
+	"database/sql"
+	"time"
+
+	"github.com/munisp/pfaengine/internal/member"
+)
+
+// MemberRepo persists persons, RSAs and nominees in Postgres. All writes
+// are tenant-scoped upserts inside WithTenant. A nil receiver (or nil DB)
+// is a safe no-op, matching the platform's nil-safe repo convention.
+type MemberRepo struct{ db *DB }
+
+// NewMemberRepo returns the Postgres-backed member.Repo.
+func NewMemberRepo(db *DB) *MemberRepo { return &MemberRepo{db: db} }
+
+// Compile-time check: MemberRepo satisfies the registry's Repo contract.
+var _ member.Repo = (*MemberRepo)(nil)
+
+// SavePerson upserts one person (member.Repo), including the SCM-03
+// lifecycle category. created_at is kept from the first insert.
+func (r *MemberRepo) SavePerson(ctx context.Context, p member.Person) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	return r.db.WithTenant(ctx, p.TenantID, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO person (id, tenant_id, full_name, dob, phone, email, category, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+			ON CONFLICT (id) DO UPDATE SET
+				full_name = EXCLUDED.full_name,
+				dob       = EXCLUDED.dob,
+				phone     = EXCLUDED.phone,
+				email     = EXCLUDED.email,
+				category  = EXCLUDED.category`,
+			p.ID, p.TenantID, p.FullName, nullableDate(p.DOB),
+			nullString(p.Phone), nullString(p.Email), string(p.Category),
+			p.CreatedAt)
+		return err
+	})
+}
+
+// SaveRSA upserts one RSA (member.Repo): PIN, PIN status, fund/scheme,
+// account status and contribution rate. The PIN is stored NULL until
+// PenCom issues it. Nominees are persisted separately (SaveNominee).
+func (r *MemberRepo) SaveRSA(ctx context.Context, rsa member.RSA) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	return r.db.WithTenant(ctx, rsa.TenantID, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO rsa_account (id, tenant_id, person_id, pin, pin_status, pin_fail_reason, fund_id, scheme_id, status, contrib_rate_pct, opened_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+			ON CONFLICT (id) DO UPDATE SET
+				pin              = EXCLUDED.pin,
+				pin_status       = EXCLUDED.pin_status,
+				pin_fail_reason  = EXCLUDED.pin_fail_reason,
+				fund_id          = EXCLUDED.fund_id,
+				scheme_id        = EXCLUDED.scheme_id,
+				status           = EXCLUDED.status,
+				contrib_rate_pct = EXCLUDED.contrib_rate_pct`,
+			rsa.ID, rsa.TenantID, rsa.PersonID, nullString(rsa.PIN),
+			string(rsa.PINStatus), nullString(rsa.PINFailReason), rsa.FundID,
+			nullString(rsa.SchemeID), rsa.Status, rsa.ContribRatePct, rsa.OpenedAt)
+		return err
+	})
+}
+
+// SaveNominee upserts one nominee row (member.Repo). The nominee carries
+// its registry-assigned ID (member.AddNominee), so re-saves are
+// idempotent.
+func (r *MemberRepo) SaveNominee(ctx context.Context, tenantID, rsaID string, n member.Nominee) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	return r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO nominee (id, tenant_id, rsa_id, name, relationship, share_percent, evidence_ref)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			ON CONFLICT (id) DO UPDATE SET
+				name          = EXCLUDED.name,
+				relationship  = EXCLUDED.relationship,
+				share_percent = EXCLUDED.share_percent,
+				evidence_ref  = EXCLUDED.evidence_ref`,
+			n.ID, tenantID, rsaID, n.Name, n.Relationship, n.SharePercent, n.EvidenceRef)
+		return err
+	})
+}
+
+// LoadPersons lists a tenant's persons for boot rehydration (member.Repo).
+func (r *MemberRepo) LoadPersons(ctx context.Context, tenantID string) ([]member.Person, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	var out []member.Person
+	err := r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, tenant_id, full_name, dob, phone, email, category, created_at
+			FROM person WHERE tenant_id = $1 ORDER BY created_at, id`, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var p member.Person
+			var dob time.Time
+			var phone, email sql.NullString
+			var category string
+			if err := rows.Scan(&p.ID, &p.TenantID, &p.FullName, &dob,
+				&phone, &email, &category, &p.CreatedAt); err != nil {
+				return err
+			}
+			p.DOB = dob.Format("2006-01-02")
+			p.Phone, p.Email = phone.String, email.String
+			p.Category = member.Category(category)
+			out = append(out, p)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// LoadRSAs lists a tenant's RSAs (without nominees) for boot rehydration
+// (member.Repo).
+func (r *MemberRepo) LoadRSAs(ctx context.Context, tenantID string) ([]member.RSA, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	var out []member.RSA
+	err := r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, tenant_id, person_id, pin, pin_status, pin_fail_reason, fund_id, scheme_id, status, contrib_rate_pct, opened_at
+			FROM rsa_account WHERE tenant_id = $1 ORDER BY opened_at, id`, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var rsa member.RSA
+			var pin, failReason, scheme sql.NullString
+			var pinStatus string
+			if err := rows.Scan(&rsa.ID, &rsa.TenantID, &rsa.PersonID, &pin,
+				&pinStatus, &failReason, &rsa.FundID, &scheme, &rsa.Status,
+				&rsa.ContribRatePct, &rsa.OpenedAt); err != nil {
+				return err
+			}
+			rsa.PIN, rsa.SchemeID = pin.String, scheme.String
+			rsa.PINFailReason = failReason.String
+			rsa.PINStatus = member.PINStatus(pinStatus)
+			out = append(out, rsa)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// LoadNominees lists a tenant's nominee rows with their RSA IDs for boot
+// rehydration (member.Repo).
+func (r *MemberRepo) LoadNominees(ctx context.Context, tenantID string) ([]member.NomineeRecord, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	var out []member.NomineeRecord
+	err := r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, rsa_id, name, relationship, share_percent, evidence_ref
+			FROM nominee WHERE tenant_id = $1 ORDER BY id`, tenantID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var rec member.NomineeRecord
+			if err := rows.Scan(&rec.Nominee.ID, &rec.RSAID, &rec.Nominee.Name,
+				&rec.Nominee.Relationship, &rec.Nominee.SharePercent,
+				&rec.Nominee.EvidenceRef); err != nil {
+				return err
+			}
+			out = append(out, rec)
+		}
+		return rows.Err()
+	})
+	return out, err
+}
+
+// nullableDate maps an empty DOB string to NULL (invalid otherwise); the
+// person.dob column is NOT NULL, so an empty DOB fails the insert and is
+// reported via persist.OnError — callers always pass a real date.
+func nullableDate(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}

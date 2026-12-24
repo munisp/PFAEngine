@@ -1,8 +1,10 @@
-# Scheduling & Durable Workflows (Wave 5)
+# Scheduling & Durable Workflows (Waves 5–6)
 
 This document covers two production-hardening tracks: multi-replica
 scheduler failover (`cmd/scheduler`) and the Temporal production wiring
 (`internal/workflow`, `cmd/worker`, `cmd/transfer`, `cmd/member-svc`).
+Wave 6 replaced the structured-log activity stubs with real HTTP clients
+and flipped the liveness campaign so the workflow is the executor.
 
 ## 1. Scheduler leader election (multi-replica safe)
 
@@ -73,23 +75,91 @@ and the xact lock serializes any residual concurrency.
 | Trigger | Workflow | Deterministic ID | Fallback |
 |---|---|---|---|
 | `cmd/transfer` `POST /v1/transfers` (initiation) | `TransferWorkflow` | `transfer:{transferID}` | enqueue error logged; 201 + in-process state machine unaffected |
-| `cmd/member-svc` `POST /api/v1/jobs/retiree-campaign` | `LivenessCampaignWorkflow` | `liveness-campaign:{tenant}:{YYYY-MM-DD}` | direct in-process campaign always runs (system of record); enqueue failure logged + annotated |
+| `cmd/member-svc` `POST /api/v1/jobs/retiree-campaign` | `LivenessCampaignWorkflow` (batch mode) | `liveness-campaign:{tenant}:{YYYY-MM-DD}` | direct in-process campaign runs when Temporal is unset or the enqueue fails |
 
 Notes:
 
-- **member-svc campaign runs BOTH paths when Temporal is enabled.** The
-  direct campaign is the system of record (the workflow activities are
-  still structured-log stubs in this wave), so short-circuiting it would
-  stop retiree suspensions — a money-path regression. The workflow start is
-  durable tracking; once real activities land, the direct path can be
-  demoted to fallback-only. The summary carries `workflow_id` on success.
+- **Wave 6 flip: the campaign workflow is now the EXECUTOR.** When
+  `TEMPORAL_HOST_PORT` is set, `POST /api/v1/jobs/retiree-campaign`
+  enqueues `LivenessCampaignWorkflow` and returns
+  `{executor:"workflow", workflow_id}`; the workflow's
+  `RunRetireeCampaign` activity calls the SAME route back with the
+  `X-Workflow-Executor: direct` marker, which forces the direct
+  in-process run (the marker skips the re-enqueue, so there is no
+  recursion; the summary then reads `executor:"workflow-callback"`).
+  When Temporal is unset or the enqueue fails, the direct path runs and
+  the summary reads `executor:"direct"`.
+  **Deployment requirement**: with `TEMPORAL_HOST_PORT` set, `cmd/worker`
+  must be running — the route acknowledges the enqueue, so a missing
+  worker means the campaign is queued but never executes (watch the
+  worker's activity logs / Temporal visibility for stuck runs).
 - **Exactly-once honesty**: Temporal dedupes *orchestration* via the
   deterministic workflow IDs (`WorkflowIDReusePolicy: REJECT_DUPLICATE`;
   a duplicate start returns `WorkflowExecutionAlreadyStarted`, treated as
-  success). Activities still execute at-least-once — the real
-  exactly-once guards remain activity-level idempotency keys (ledger
-  references, statement doc keys, payroll run IDs).
-- `cmd/wf-smoke` still targets a live server directly and is unchanged.
+  success). Activities execute at-least-once; campaign double-execution
+  is safe because `retiree.Register.Campaign()` is a **derived-state
+  transition** (GRACE/SUSPENDED/NOK re-derived from liveness timestamps,
+  events emitted only on status change), never an event log — a retry or
+  a direct+workflow double run converges to the same state with no
+  double suspension and no double payroll effect.
+
+## 3. Real activities (Wave 6)
+
+`internal/workflow/activities.go` implements every activity as a bounded
+HTTP client call to the owning service (`Activities` built by
+`ActivitiesFromEnv()` in `cmd/worker`; zero-value `Activities{}` remains
+the structured-log stub mode used by the workflow testsuite).
+
+| Activity | Target | Retry classification |
+|---|---|---|
+| `ValidateTransfer` | `GET $TRANSFER_SERVICE_URL/v1/transfers/{id}` | 404/4xx → non-retryable; 5xx/network → retryable |
+| `AwaitRTSWindow` | `GET $TRANSFER_SERVICE_URL/healthz` (reachability probe; the window itself is enforced server-side by submit-cycle) | retryable on failure |
+| `SubmitToRTS` | `POST $TRANSFER_SERVICE_URL/v1/transfers/{id}/submit-cycle` | 4xx → non-retryable, **read-back idempotency**: state `SUBMITTED_TO_RTS`/`QUEUED_FOR_CYCLE` ⇒ duplicate ⇒ success |
+| `SettleTransferValue` (money) | `POST $TRANSFER_SERVICE_URL/v1/transfers/{id}/settle` | fail-closed; 4xx → non-retryable with read-back (`SETTLED`/`NOTIFIED` ⇒ success) |
+| `InstructCustodianPayment` (money) | `POST $BENEFIT_SERVICE_URL/v1/claims/{id}/instruct-payment` | fail-closed; 4xx → non-retryable with read-back (`PAYMENT_INSTRUCTED`/`PAID` ⇒ success) |
+| `PayDeathBenefit` (money) | `POST $BENEFIT_SERVICE_URL/v1/death-claims/{id}/approve` | fail-closed; 4xx → non-retryable with read-back (`benefit_claim_id` set ⇒ success) |
+| `RunRetireeCampaign` | `POST $MEMBER_SERVICE_URL/api/v1/jobs/retiree-campaign` with `X-Workflow-Executor: direct` | 4xx → non-retryable; 5xx/network → retryable |
+| `SuspendRetiree` / `ReinstateRetiree` | same campaign route (member-svc exposes no finer-grained retiree endpoints; the engine re-derives per-retiree state idempotently) | as above |
+| `SendLivenessReminder` | `POST $NOTIFICATION_SERVICE_URL/v1/notifications/send` (`liveness-reminder` template) | 4xx → non-retryable; 5xx/network → retryable |
+| `NotifyMember` / `NotifyNOK` / `RaiseSLAAlarm` / `RaiseFCYSLAAlarm` / `EscalateClaim` / `EscalateDeathClaim` / `CompensateClaimApproval` | `POST $NOTIFICATION_SERVICE_URL/v1/notifications/send` | best-effort (workflows ignore failures); 4xx → non-retryable |
+| `InitiateFCYReturn` | **structured log by design** — no FCY rail HTTP surface exists (`internal/fcy` is domain-only); the workflow's durable 48 h timer + `RaiseFCYSLAAlarm` provide the regulatory tracking until a rail adapter lands | n/a |
+
+Notification templates (`member-notification`, `nok-notification`,
+`sla-alarm`) must be registered in `cmd/notification` deployments; until
+then those activities return a non-retryable error that the workflows
+deliberately tolerate (they are all best-effort steps). Money/state
+activities never depend on notification templates.
+
+### Service-to-service auth (`internal/svctoken`, Wave 6)
+
+- Worker → service calls carry a short-lived (5 min) HMAC bearer token
+  minted per call by `svctoken.Issuer`: the exact token format
+  `authn.Service` issues at login
+  (`base64url(claims).base64url(HMAC-SHA256(claims, secret))`), so every
+  service verifies it with its existing `authn.NewVerifier(SIGNING_SECRET)`
+  chain — no service-side change.
+- Claims: `Subject`/`Actor` = `WORKER_SERVICE_ACCOUNT` (default
+  `svc-temporal-worker`), `Roles = [OPS, SERVICE]` — `OPS` passes the
+  staff gates (`HasStaffRole`) benefit-svc enforces on mutating routes;
+  `SERVICE` marks the machine identity in audit trails.
+- Secret resolution is fail-closed and mirrors
+  `httpsrv.SecretFromEnv`: `SIGNING_SECRET` is required unless
+  `AUTH_DEV_MODE=true`, in which case the shared dev default
+  (`dev-signing-secret-0123456789`) is used — consistent with the
+  services' own dev mode. In strict mode without a secret the issuer is
+  absent, calls go out unsigned, and services reject them 401 (still
+  fail-closed, never silently trusted).
+
+### wf-smoke (Wave 6)
+
+`cmd/wf-smoke` now requires the transfer service reachable
+(`TRANSFER_SERVICE_URL`, default `http://localhost:8093`) in addition to
+Temporal on `localhost:7233`, and creates the transfer via the service
+API before starting `TransferWorkflow` — `ValidateTransfer` is a real
+`GET /v1/transfers/{id}` now, so the transfer must exist. A workflow
+failure is reported (exit 1) with the activity error instead of a panic;
+a missing notification service is tolerated (member notification is
+best-effort).
 
 ### Env reference
 
@@ -100,3 +170,9 @@ Notes:
 | `TEMPORAL_TASK_QUEUE` | `pfaengine-core` | task queue (must match `cmd/worker`) |
 | `SCHEDULER_LOCK_NAME` | `pfaengine-scheduler` | scheduler advisory-lock name |
 | `INSTANCE_ID` | `$HOSTNAME` | scheduler replica identity in `job_run` summaries |
+| `TRANSFER_SERVICE_URL` | `http://localhost:8093` | transfer activities base URL (worker) |
+| `BENEFIT_SERVICE_URL` | `http://localhost:8092` | claim/death-claim activities base URL |
+| `MEMBER_SERVICE_URL` | `http://localhost:8096` | campaign activities base URL |
+| `NOTIFICATION_SERVICE_URL` | `http://localhost:8089` | reminder/alert activities base URL |
+| `SIGNING_SECRET` | required (strict mode) | HMAC secret shared with services for `svctoken` service tokens |
+| `WORKER_SERVICE_ACCOUNT` | `svc-temporal-worker` | subject/actor of service tokens |

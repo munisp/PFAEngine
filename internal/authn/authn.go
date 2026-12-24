@@ -53,14 +53,36 @@ type Account struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// RSAResolver resolves the member RSA IDs a login account is entitled to
+// self-service against (account→member→RSA linkage, Wave 6). Resolution
+// runs at token issuance so downstream services stay stateless; a nil or
+// failing resolver yields no RSAIDs (fail closed — never widen access).
+type RSAResolver interface {
+	RSAIDsForAccount(tenantID, email string) ([]string, error)
+}
+
+// RSAResolverFunc adapts a plain function to RSAResolver (tests, in-memory
+// dev wiring).
+type RSAResolverFunc func(tenantID, email string) ([]string, error)
+
+// RSAIDsForAccount implements RSAResolver.
+func (f RSAResolverFunc) RSAIDsForAccount(tenantID, email string) ([]string, error) {
+	return f(tenantID, email)
+}
+
 // Service issues and verifies session tokens and manages accounts via an
 // AccountStore (in-memory by default; Postgres when DATABASE_URL is set).
 type Service struct {
-	mu     sync.Mutex // guards seq
-	store  AccountStore
-	secret []byte
-	seq    int
+	mu          sync.Mutex // guards seq
+	store       AccountStore
+	secret      []byte
+	rsaResolver RSAResolver // nil = no member self-service scope (fail closed)
+	seq         int
 }
+
+// SetRSAResolver attaches the account→RSA linkage resolver consulted at
+// login; nil disables resolution (tokens carry no rsa_ids).
+func (s *Service) SetRSAResolver(r RSAResolver) { s.rsaResolver = r }
 
 // NewService returns a Service backed by the in-memory store (tests, dev).
 func NewService(signingSecret string) *Service {
@@ -120,6 +142,24 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// dedupeStrings returns the input with duplicates and blanks removed,
+// preserving first-seen order (deterministic token bodies).
+func dedupeStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // EnrollMFA generates a TOTP secret (base32, RFC 6238).
@@ -191,6 +231,15 @@ func (s *Service) issueToken(a *Account) (string, error) {
 	c := Claims{
 		Subject: a.ID, TenantID: a.TenantID, Roles: a.Roles, Actor: a.Email,
 		Exp: time.Now().Add(8 * time.Hour).Unix(),
+	}
+	// Member self-service scope (Wave 6): resolve the account's RSA IDs at
+	// issuance. Resolution errors fail CLOSED (empty RSAIDs) — a member
+	// with a broken/unknown linkage simply cannot self-serve until the
+	// linkage is repaired; access is never widened on failure.
+	if s.rsaResolver != nil {
+		if ids, err := s.rsaResolver.RSAIDsForAccount(a.TenantID, a.Email); err == nil {
+			c.RSAIDs = dedupeStrings(ids)
+		}
 	}
 	body, _ := json.Marshal(c)
 	sig := hmac.New(sha256.New, s.secret)

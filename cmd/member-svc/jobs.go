@@ -66,26 +66,49 @@ func (d *deps) writeJob(w http.ResponseWriter, tenant, job string, started time.
 // past due+3-month grace are SUSPENDED (and their next-of-kin notified per
 // FR-513). Idempotent: re-running the same tick re-derives statuses from
 // the liveness timestamps; only newly suspended retirees are reported.
+//
+// Wave 6 flip: when TEMPORAL_HOST_PORT is set the LivenessCampaignWorkflow
+// becomes the EXECUTOR — this route enqueues it and returns; the workflow's
+// RunRetireeCampaign activity calls this same route back with the
+// X-Workflow-Executor: direct marker, which forces the direct in-process
+// run (skipping the re-enqueue, so there is no recursion). The direct path
+// remains when (a) TEMPORAL_HOST_PORT is unset, (b) the enqueue fails
+// (logged, direct run continues), or (c) the executor marker is present.
+// Exactly-once: the engine re-derives suspension/NOK state from liveness
+// timestamps (a transition, not an event log), so an at-least-once
+// activity retry or a direct+workflow double run converges to the same
+// state — no double suspension, no double payroll effect.
 func (d *deps) jobRetireeCampaign(w http.ResponseWriter, r *http.Request) {
 	if !requireStaff(w, r) {
 		return
 	}
 	tenant := httpsrv.TenantOf(r)
 	started := time.Now().UTC()
-	// Durable enhancement: enqueue LivenessCampaignWorkflow for this
-	// campaign run (deterministic ID liveness-campaign:{tenant}:{date}
-	// dedupes same-day re-ticks). Temporal is never a hard dependency on
-	// this money-adjacent path: the direct in-process campaign below is
-	// the system of record and ALWAYS runs (it is the only path when
-	// TEMPORAL_HOST_PORT is unset); an enqueue failure is logged and
-	// annotated, never fatal.
+	executorDirect := r.Header.Get("X-Workflow-Executor") == "direct" ||
+		r.URL.Query().Get("executor") == "direct"
 	workflowID := ""
-	if st := campaignStarter(); st != nil {
-		if id, err := st.StartLivenessCampaign(r.Context(), tenant, started); err != nil {
-			log.Printf("member-svc: retiree-campaign workflow enqueue failed (direct campaign continues): %v", err)
-		} else {
-			workflowID = id
+	if !executorDirect {
+		if st := campaignStarter(); st != nil {
+			if id, err := st.StartLivenessCampaign(r.Context(), tenant, started); err != nil {
+				log.Printf("member-svc: retiree-campaign workflow enqueue failed (direct campaign continues): %v", err)
+			} else {
+				workflowID = id
+			}
 		}
+	}
+	// The workflow executes the campaign: acknowledge the enqueue and let
+	// RunRetireeCampaign call back with the executor marker.
+	if workflowID != "" {
+		d.writeJob(w, tenant, "retiree-campaign", started, map[string]any{
+			"as_of":       started,
+			"executor":    "workflow",
+			"workflow_id": workflowID,
+		})
+		return
+	}
+	executor := "direct"
+	if executorDirect {
+		executor = "workflow-callback"
 	}
 	dueSoon, suspended := d.retirees.Campaign(tenant, started)
 	nok := d.retirees.NOKNotifications(tenant, started)
@@ -98,19 +121,16 @@ func (d *deps) jobRetireeCampaign(w http.ResponseWriter, r *http.Request) {
 	if nok == nil {
 		nok = []string{}
 	}
-	summary := map[string]any{
+	d.writeJob(w, tenant, "retiree-campaign", started, map[string]any{
 		"as_of":            started,
+		"executor":         executor,
 		"due_soon_count":   len(dueSoon),
 		"suspended_count":  len(suspended),
 		"due_soon":         dueSoon,
 		"suspended":        suspended,
 		"nok_notify_count": len(nok),
 		"nok_notify":       nok,
-	}
-	if workflowID != "" {
-		summary["workflow_id"] = workflowID
-	}
-	d.writeJob(w, tenant, "retiree-campaign", started, summary)
+	})
 }
 
 // jobRetireePayrollRun handles POST /api/v1/jobs/retiree-payroll-run — the
@@ -281,6 +301,20 @@ func (d *deps) jobAuditVerify(w http.ResponseWriter, r *http.Request) {
 		"chain_entries":   len(events),
 		"ok":              verr == nil,
 		"first_bad_index": badIdx,
+	}
+	// Wave 6: when the durable audit repo is attached, additionally verify
+	// every tenant chain directly in Postgres (defence in depth — catches
+	// tampering that bypassed this service's in-memory projection). A
+	// durable break also opens the P1 case below.
+	badTenant, badSeq, derr := d.audit.VerifyDB(r.Context())
+	summary["durable_ok"] = derr == nil
+	if derr != nil {
+		summary["durable_bad_tenant"] = badTenant
+		summary["durable_bad_seq"] = badSeq
+		summary["durable_error"] = derr.Error()
+		if verr == nil {
+			verr = derr
+		}
 	}
 	if verr != nil {
 		summary["error"] = verr.Error()

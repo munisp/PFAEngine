@@ -263,6 +263,117 @@ func (f *payoutFixture) submitApprove(amountKobo int64) string {
 	return id
 }
 
+// TestClaimReadMemberTokenRSAIDs is the Wave-6 regression: STRICT mode
+// member tokens whose login resolved an account→RSA linkage (rsa_ids
+// claim) may read their OWN claim; members with no mapping (or another
+// member's mapping) fail closed with 403; staff read any claim. The dev
+// bridge legacy path stays covered by TestClaimReadMemberScoped.
+func TestClaimReadMemberTokenRSAIDs(t *testing.T) {
+	const secret = "member-rsa-ids-signing-secret-01"
+	auth := authn.NewService(secret)
+	// The login-time linkage resolver (identity-svc wires the PG-backed
+	// resolver in production; here a function): member1 owns rsa-1,
+	// member2 owns rsa-2, member3 resolves to nothing (fail closed).
+	auth.SetRSAResolver(authn.RSAResolverFunc(func(tenantID, email string) ([]string, error) {
+		switch email {
+		case "member1@pfa.ng":
+			return []string{"rsa-1"}, nil
+		case "member2@pfa.ng":
+			return []string{"rsa-2"}, nil
+		default:
+			return nil, nil
+		}
+	}))
+	mkToken := func(email string, roles ...authn.Role) string {
+		t.Helper()
+		if _, err := auth.CreateAccount("t1", email, "pw-0123456789", roles...); err != nil {
+			t.Fatal(err)
+		}
+		tok, err := auth.Login(email, "pw-0123456789", "", time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	makerTok := mkToken("maker@pfa.ng", authn.RoleOps)
+	checkerTok := mkToken("checker@pfa.ng", authn.RoleOps)
+	member1Tok := mkToken("member1@pfa.ng", authn.RoleMember)
+	member2Tok := mkToken("member2@pfa.ng", authn.RoleMember)
+	member3Tok := mkToken("member3@pfa.ng", authn.RoleMember)
+
+	lg := ledger.New()
+	_ = lg.OpenAccount(ledger.Account{ID: "custody-cash", TenantID: "t1", Name: "Custody Cash", Type: ledger.Asset, Currency: "NGN"})
+	_ = lg.OpenAccount(ledger.Account{ID: benefit.RSAAccount("rsa-1"), TenantID: "t1", Name: "RSA rsa-1", Type: ledger.Liability, Currency: "NGN"})
+	if _, err := lg.Post("t1", "seed", "seed", []ledger.Posting{
+		{AccountID: "custody-cash", Debit: money.NGN(500000)},
+		{AccountID: benefit.RSAAccount("rsa-1"), Credit: money.NGN(500000)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc := benefit.NewService()
+	svc.AttachLedger(lg)
+	srv := httptest.NewServer(secure(auth, false, newMux(svc, audit.NewStore(), lg, death.NewEngine())))
+	defer srv.Close()
+
+	do := func(method, path, tok, body string) (int, map[string]any) {
+		t.Helper()
+		var rdr *bytes.Buffer
+		if body != "" {
+			rdr = bytes.NewBufferString(body)
+		} else {
+			rdr = &bytes.Buffer{}
+		}
+		req, err := http.NewRequest(method, srv.URL+path, rdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Tenant-ID", "t1")
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out
+	}
+
+	// Staff submit + approve a claim against rsa-1 (maker-checker).
+	code, body := do("POST", "/v1/claims", makerTok,
+		`{"rsa_id":"rsa-1","type":"LUMP_SUM","amount_kobo":5000000,"balance_kobo":40000000,"age_years":55,"rule_version":"v1"}`)
+	if code != 201 {
+		t.Fatalf("staff submit = %d %v", code, body)
+	}
+	id, _ := body["id"].(string)
+	if id == "" {
+		t.Fatalf("no claim id: %v", body)
+	}
+	if code, body = do("POST", "/v1/claims/"+id+"/decision", checkerTok, `{"approve":true,"reason":"ok"}`); code != 200 {
+		t.Fatalf("checker decision = %d %v", code, body)
+	}
+
+	// Member with the mapped RSA reads their own claim.
+	if code, body = do("GET", "/v1/claims/"+id, member1Tok, ""); code != 200 {
+		t.Fatalf("mapped member read = %d %v, want 200", code, body)
+	}
+	// Member mapped to a DIFFERENT RSA is forbidden.
+	if code, body = do("GET", "/v1/claims/"+id, member2Tok, ""); code != 403 || body["code"] != "FORBIDDEN" {
+		t.Fatalf("other-RSA member read = %d %v, want 403 FORBIDDEN", code, body)
+	}
+	// Member with NO resolved linkage fails closed.
+	if code, body = do("GET", "/v1/claims/"+id, member3Tok, ""); code != 403 || body["code"] != "FORBIDDEN" {
+		t.Fatalf("unmapped member read = %d %v, want 403 FORBIDDEN", code, body)
+	}
+	// Staff still read any claim.
+	if code, _ = do("GET", "/v1/claims/"+id, checkerTok, ""); code != 200 {
+		t.Fatalf("staff read = %d, want 200", code)
+	}
+}
+
 // TestDecisionApproverMismatch: a body approver that contradicts the
 // verified claims identity is rejected fail-closed (no silent override).
 func TestDecisionApproverMismatch(t *testing.T) {

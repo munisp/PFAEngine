@@ -240,6 +240,7 @@ func main() {
 	var snapRepo *store.SnapshotRepo
 	var ledgerRepo *store.LedgerRepo
 	var ledgerAcctRepo *store.LedgerAccountRepo
+	var memberRepo *store.MemberRepo
 	var geoDB *store.DB
 	var authStore authn.AccountStore = authn.NewMemStore()
 	if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
@@ -269,6 +270,11 @@ func main() {
 		snapRepo = store.NewSnapshotRepo(db)
 		ledgerRepo = store.NewLedgerRepo(db)
 		ledgerAcctRepo = store.NewLedgerAccountRepo(db)
+		memberRepo = store.NewMemberRepo(db)
+		// Wave 6: audit hash chain writes through to the durable WORM
+		// audit_event table (fork-safe per-tenant serialization).
+		audit.OnError = func(err error) { log.Printf("member-svc: audit write-through: %v", err) }
+		aud.AttachRepo(store.NewAuditRepo(db))
 		persist.OnError = func(err error) { log.Printf("member-svc: snapshot persist: %v", err) }
 		log.Printf("member-svc: DATABASE_URL set — onboarding + prefs + mpg + pencare + invmandate + innovations + casemgmt + engine snapshots persist to Postgres")
 	}
@@ -420,6 +426,20 @@ func main() {
 		log.Printf("member-svc: ledger write-through to Postgres (single ledger authority)")
 	} else {
 		log.Printf("member-svc: DATABASE_URL unset — ledger is in-memory only (state evaporates on restart)")
+	}
+	// Wave 6 (NFR-10): member registry (persons, RSAs, PIN lifecycle,
+	// nominees) writes through to Postgres and rehydrates on boot. DB is
+	// authoritative: restored state replaces the tenant's in-memory maps.
+	if memberRepo != nil {
+		d.members.SetRepo(memberRepo)
+		for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+			if t = strings.TrimSpace(t); t == "" {
+				continue
+			}
+			if err := d.members.Restore(context.Background(), t); err != nil {
+				log.Printf("member-svc: member registry restore %s: %v", t, err)
+			}
+		}
 	}
 
 	// Wave 3 event backbone: one bus attached to every engine. Kafka-backed

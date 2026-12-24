@@ -28,7 +28,14 @@ type Claims struct {
 	// own verifiable token.
 	Approver1 string `json:"-"`
 	Approver2 string `json:"-"`
-	Exp       int64  `json:"exp"`
+	// RSAIDs lists the Retirement Savings Account IDs the account is
+	// entitled to self-service against (member account→person→RSA
+	// linkage, resolved at login by the identity service — Wave 6).
+	// Empty for staff accounts and for members with no verified linkage;
+	// consumers MUST treat an empty list as "no self-service scope"
+	// (fail closed).
+	RSAIDs []string `json:"rsa_ids,omitempty"`
+	Exp    int64    `json:"exp"`
 }
 
 // Verifier verifies a bearer token and returns its claims. *Service
@@ -93,6 +100,24 @@ func (c *Claims) HasStaffRole() bool {
 		}
 	}
 	return false
+}
+
+// OwnsRSA reports whether the claims entitle the caller to self-service
+// against the given RSA ID (member-scoped reads, Wave 6). It is true when
+// the RSA ID is listed in the login-resolved RSAIDs claim, or — the
+// legacy dev-bridge / RSA-PIN-subject convention — when the claims
+// subject or actor literally IS the RSA ID. An empty mapping never
+// matches: unknown linkage fails closed.
+func (c *Claims) OwnsRSA(rsaID string) bool {
+	if c == nil || rsaID == "" {
+		return false
+	}
+	for _, id := range c.RSAIDs {
+		if id == rsaID {
+			return true
+		}
+	}
+	return c.Subject == rsaID || c.Actor == rsaID
 }
 
 // DevClaimsFromHeaders reifies the legacy identity headers into Claims.

@@ -170,25 +170,9 @@ func (d *DB) PostEntry(ctx context.Context, tenantID, entryID, memo, reference, 
 }
 
 // ---- audit (WORM) ----
-
-// AppendAudit writes one hash-chained event inside the WORM table (SC-02).
-// The DB enforces no UPDATE/DELETE on audit_event (see migration).
-func (d *DB) AppendAudit(ctx context.Context, tenantID, actor, action, entityType, entityID string,
-	before, after []byte, consentRef, kycRef, prevHash, hash string) error {
-	_, err := d.sql.ExecContext(ctx,
-		`INSERT INTO audit_event (tenant_id, actor, action, entity_type, entity_id, before, after, consent_ref, kyc_ref, prev_hash, hash)
-		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-		tenantID, actor, action, entityType, entityID, before, after, consentRef, kycRef, prevHash, hash)
-	return err
-}
-
-// AuditTip returns the current chain tip hash for a tenant.
-func (d *DB) AuditTip(ctx context.Context, tenantID string) (string, error) {
-	var tip string
-	err := d.sql.QueryRowContext(ctx,
-		`SELECT hash FROM audit_event WHERE tenant_id=$1 ORDER BY seq DESC LIMIT 1`, tenantID).Scan(&tip)
-	if err == sql.ErrNoRows {
-		return "", nil
-	}
-	return tip, err
-}
+//
+// The audit chain write-through moved to AuditRepo (audit_repo.go, Wave 6):
+// the repo assigns the durable seq and hash-chain links atomically under a
+// tenant-scoped advisory lock (the old AppendAudit/AuditTip pair raced —
+// two concurrent appends read the same tip and forked the chain) and never
+// had a caller. See audit_repo.go for the fork analysis.

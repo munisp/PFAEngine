@@ -72,6 +72,12 @@ func main() {
 		}
 		defer pgAuth.Close()
 		auth = authn.NewServiceWithStore(signingSecret, pgAuth)
+		// Wave 6 member self-service: resolve the account→member→RSA
+		// linkage at login and embed the account's RSA IDs in the token
+		// (rsa_ids claim), so member-scoped readers (benefit GET
+		// /v1/claims/{id}) authorize statelessly. Accounts with no
+		// resolvable linkage get an empty list and fail closed downstream.
+		auth.SetRSAResolver(pgAuth)
 		onbRepo = store.NewOnboardingRepo(db)
 		log.Printf("identity: DATABASE_URL set — onboarding + auth accounts persist to Postgres")
 	}

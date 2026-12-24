@@ -84,34 +84,89 @@ Route policy (`cmd/benefit`):
 | `POST /v1/claims/{id}/decision` | Staff; approver = verified claims identity, maker-checker (approver ≠ submitter); a body `approver` that contradicts the claims → 403 `APPROVER_MISMATCH` |
 | `POST /v1/claims/{id}/instruct-payment` | Staff; audit actor = verified claims identity |
 | `POST /v1/claims/{id}/confirm-paid` | Staff; audit actor = verified claims identity |
-| `GET /v1/claims/{id}` | Any authenticated caller; non-staff callers are scoped to their **own** claim (claims subject/actor must equal the claim's `rsa_id`), else 403 `FORBIDDEN` |
+| `GET /v1/claims/{id}` | Any authenticated caller; non-staff callers are scoped to their **own** claim: the claim's `rsa_id` must be covered by the caller's `rsa_ids` token claim (Wave 6 — resolved from the account→member→RSA linkage at login), or match the legacy subject/actor==`rsa_id` convention (dev bridge / RSA-PIN-subject tokens); else 403 `FORBIDDEN` |
 | `POST /v1/death-claims`, `POST /v1/death-claims/{id}/verify-docs`, `POST /v1/death-claims/{id}/approve` | Staff; actor = verified claims subject; approve keeps dual control (approver ≠ submitter, 403 `MAKER_CHECKER`) |
 | `GET /v1/death-claims`, `GET /v1/death-claims/{id}` | Staff only |
 
+Member self-service account→RSA mapping (Wave 6):
+
+- The identity service resolves the account→member→RSA linkage at **login
+  time** and embeds the result in the signed token claims as `rsa_ids`
+  (`[]string`). Design choice: login-time resolution keeps benefit-svc
+  (and any future member-scoped reader) stateless — no extra datastore or
+  cache on the read path, and the scope is pinned for the token's 8-hour
+  lifetime. The alternative (read-time lookup in benefit-svc) was
+  rejected: benefit would need a direct DB dependency and every reader
+  would re-implement the mapping.
+- Linkage data: `auth_account.username` (login email, migration 0012)
+  matches `person.email`, and `rsa_account` links the person to their
+  RSAs (migration 0001) — the only schema linkage that exists today
+  (`internal/authn.PGStore.RSAIDsForAccount`; only `ACTIVE` RSAs are
+  returned). An explicit `auth_account.person_id` FK is the planned
+  hardening (migration SQL in the Wave-6 report; email is not a stable
+  member identifier). Until the member registry persists persons to the
+  `person`/`rsa_account` tables, member accounts resolve to an **empty**
+  `rsa_ids` list and fail closed (403) — access is never widened.
+- Resolution errors (DB down, schema missing) fail CLOSED: the login
+  still succeeds but the token carries no `rsa_ids`, so the member simply
+  cannot self-serve until the linkage is repaired.
+- The legacy convention (claims subject/actor == `rsa_id`) still
+  authorizes so the dev bridge and RSA-PIN-subject tokens keep working
+  (e2e harnesses unchanged).
+
 Known scoping limitations (deliberately NOT silently widened):
 
-- Member self-service claim reads work only when the member's verified
-  identity equals the RSA ID (dev bridge, or member tokens whose subject is
-  the RSA PIN). Strict-mode member tokens carry an account-ID subject, and
-  benefit-svc has no member-account→RSA mapping, so those members cannot
-  self-serve here yet — they read through staff/member-svc until the
-  mapping lands.
+- Member accounts with no resolvable linkage (no `rsa_ids` claim) cannot
+  self-serve claim reads and receive 403 — they read through
+  staff/member-svc until the linkage data exists.
 - Death-claim reads are staff-only: a claim exposes the deceased member's
-  data and NOK KYC status, and there is no next-of-kin identity mapping to
-  scope by.
+  data and NOK KYC status, and there is no next-of-kin identity mapping
+  to scope by.
 
 Regression coverage: `cmd/benefit/main_test.go`
 (`TestStrictModeDualControl`) proves strict mode rejects forged identity
 headers without a token (401), gates members out of mutating routes (403
 `STAFF_REQUIRED`), and drives maker-checker from the verified claims
 subject for both the death-claim approve and the benefit-claim decision
-paths.
+paths. Wave 6 adds `TestClaimReadMemberTokenRSAIDs` (mapped member reads
+own claim 200; other-RSA and unmapped members 403; staff read any) and
+`internal/authn` coverage for login-time RSA resolution
+(`TestLoginEmbedsRSAIDs`, `TestLoginResolverFailsClosed`,
+`TestPGStoreRSAResolution` against Postgres).
 
 ## WORM audit trail and dual control
 
 - `internal/audit` is an append-only, hash-chained event store:
   `H(n) = sha256(H(n-1) | record)`; there is no update or delete path (WORM,
   SC-02/NFR-05/FR-306). `Verify()` recomputes the whole chain (nightly job).
+- **Durable write-through (Wave 6)**: when `DATABASE_URL` is set, services
+  attach `store.NewAuditRepo(db)` via `aud.AttachRepo(...)` and every
+  `Append` lands atomically in the WORM `audit_event` table — the repo
+  assigns the durable `seq`, `prev_hash` and `hash` inside a tenant-scoped
+  transaction, so Postgres is authoritative and the in-memory `Store` is a
+  projection/cache. Boot recovery: `RestoreAll`/`Restore` (audit-service
+  runs `RestoreAll` at boot) plus a lazy per-tenant fast-forward on first
+  `Append` replay the durable chains into the projection; durable events
+  are merged by `seq`, never duplicated. `VerifyAt` therefore still
+  verifies the full chain for the scheduler audit-verify job; `VerifyDB`
+  verifies all durable chains directly against Postgres (defence in depth
+  behind the WORM triggers — it catches a superuser mutation via
+  `session_replication_role='replica'`, the sanctioned 0017 maintenance
+  path; covered by `TestAuditRepoTamperDetection`).
+- **Chain-fork safety (Wave 6)**: chains are per tenant. Concurrent appends
+  to one tenant chain from several services serialize on a
+  transaction-scoped advisory lock (`pg_advisory_xact_lock` keyed by
+  tenant) taken before the tip read — `SELECT ... FOR UPDATE` cannot lock
+  an empty chain's first append, and SERIALIZABLE would only add retry
+  loops. Projections stay convergent via a read-through refresh around
+  each write-through (`LoadEventsAfter`), so one service's `VerifyAt`
+  never false-alarms on another service's commits. Write-through failures
+  never break the hot path: they are reported via `audit.OnError` and the
+  event stays in the local chain (degraded mode); the next boot restore
+  reconciles because the durable chain is authoritative. Hash fidelity
+  across the JSONB round trip is preserved by canonicalizing the `after`
+  payload at hash time and truncating timestamps to timestamptz
+  microsecond precision (`audit.ComputeHash`).
 - **Database-layer WORM enforcement** (`db/migrations/0013_worm_ledger.sql`):
   `BEFORE UPDATE OR DELETE` triggers reject mutation on all five WORM tables
   — `ledger_entry`, `ledger_posting`, `audit_event`, `kyc_record`,

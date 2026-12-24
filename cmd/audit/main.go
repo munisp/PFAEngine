@@ -16,10 +16,12 @@ import (
 func main() {
 	aud := audit.NewStore()
 
-	// DATABASE_URL wiring (remediation wave): open+ping the pool at boot so
-	// deploy healthchecks are honest. The audit domain has no store repo
-	// adapter yet (the WORM chain is in-memory), so the pool feeds the
-	// /readyz probe only — no new tables are invented here.
+	// Wave 6 (durability): when DATABASE_URL is set the chain write-throughs
+	// to the WORM audit_event table (tenant-scoped, fork-safe — see
+	// internal/store/audit_repo.go) and the in-memory projection is
+	// fast-forwarded from the durable chain on boot. Verification then runs
+	// against the durable chains (VerifyDB — defence in depth behind the
+	// WORM triggers); export reads the durable chain under dual control.
 	var db *store.DB
 	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
 		pool, err := store.Open(context.Background(), dsn)
@@ -28,9 +30,17 @@ func main() {
 		}
 		defer pool.Close()
 		db = pool
-		log.Printf("audit: db: connected (DATABASE_URL set)")
+		audit.OnError = func(err error) { log.Printf("audit: durable write-through: %v", err) }
+		aud.AttachRepo(store.NewAuditRepo(pool))
+		if n, err := aud.RestoreAll(context.Background()); err != nil {
+			// Never boot silent: the projection is degraded but the durable
+			// chain is authoritative; VerifyDB/Export still read Postgres.
+			log.Printf("audit: boot restore failed (projection degraded, VerifyDB still authoritative): %v", err)
+		} else {
+			log.Printf("audit: db: connected; restored %d durable events into the projection", n)
+		}
 	} else {
-		log.Printf("audit: DATABASE_URL unset — in-memory WORM chain only")
+		log.Printf("audit: DATABASE_URL unset — in-memory WORM chain only (state evaporates on restart)")
 	}
 
 	mux := http.NewServeMux()
@@ -48,7 +58,9 @@ func main() {
 	})
 
 	mux.HandleFunc("POST /v1/audit/verify", func(w http.ResponseWriter, r *http.Request) {
-		if err := aud.Verify(); err != nil {
+		tenant, seq, err := aud.VerifyDB(r.Context())
+		if err != nil {
+			log.Printf("audit: chain verification FAILED (tenant=%s seq=%d): %v", tenant, seq, err)
 			appx.Err(w, 500, "CHAIN_BROKEN", err)
 			return
 		}
@@ -63,7 +75,11 @@ func main() {
 		}
 		out, err := aud.Export(appx.TenantOf(r), in.Approver1, in.Approver2)
 		if err != nil {
-			appx.Err(w, 403, "DUAL_CONTROL_REQUIRED", err)
+			if err == audit.ErrDualControl {
+				appx.Err(w, 403, "DUAL_CONTROL_REQUIRED", err)
+			} else {
+				appx.Err(w, 500, "AUDIT_READ_FAILED", err)
+			}
 			return
 		}
 		appx.JSON(w, 200, map[string]any{"tenant_id": appx.TenantOf(r), "events": out, "count": len(out)})

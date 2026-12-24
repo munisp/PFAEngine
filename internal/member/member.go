@@ -49,6 +49,9 @@ type Person struct {
 }
 
 type Nominee struct {
+	// ID is assigned by AddNominee from the registry sequence; empty only
+	// for nominees created before persistence was attached.
+	ID           string `json:"id,omitempty"`
 	Name         string `json:"name"`
 	Relationship string `json:"relationship"`
 	SharePercent int    `json:"share_percent"`
@@ -93,6 +96,7 @@ type Registry struct {
 	byPIN   map[string]string
 	seq     int
 	bus     events.Publisher // nil = no-op (SetBus)
+	repo    Repo             // nil = in-memory only (SetRepo)
 }
 
 func NewRegistry() *Registry {
@@ -127,13 +131,14 @@ func (r *Registry) publish(env events.Envelope) {
 
 func (r *Registry) CreatePerson(tenantID, name, dob, phone, email string) *Person {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.seq++
 	p := &Person{
 		ID: fmt.Sprintf("prs-%d", r.seq), TenantID: tenantID, FullName: name,
 		DOB: dob, Phone: phone, Email: email, Category: CatProspective, CreatedAt: time.Now().UTC(),
 	}
 	r.persons[p.ID] = p
+	r.mu.Unlock()
+	r.savePerson(*p) // write-through (no-op in-memory mode)
 	return p
 }
 
@@ -149,11 +154,12 @@ func (r *Registry) Person(id string) (*Person, bool) {
 // request and transition on acknowledgement.
 func (r *Registry) OpenRSA(tenantID, personID, fundID, schemeID string, kycPassed bool) (*RSA, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if _, ok := r.persons[personID]; !ok {
+		r.mu.Unlock()
 		return nil, ErrNotFound
 	}
 	if !kycPassed {
+		r.mu.Unlock()
 		return nil, ErrKYCIncomplete
 	}
 	r.seq++
@@ -163,8 +169,18 @@ func (r *Registry) OpenRSA(tenantID, personID, fundID, schemeID string, kycPasse
 		PINStatus: PINRequested, OpenedAt: time.Now().UTC(),
 	}
 	r.rsas[rsa.ID] = rsa
+	var personCopy Person
 	if p := r.persons[personID]; p != nil {
-		p.Category = CatActive
+		p.Category = CatActive // SCM-03: PROSPECTIVE -> ACTIVE on RSA open
+		personCopy = *p
+	}
+	rsaCopy := *rsa
+	r.mu.Unlock()
+	// Write-through (no-op in-memory mode): the new RSA and the person's
+	// category transition are durable before the caller proceeds.
+	r.saveRSA(rsaCopy)
+	if personCopy.ID != "" {
+		r.savePerson(personCopy)
 	}
 	return rsa, nil
 }
@@ -201,7 +217,9 @@ func (r *Registry) AckPIN(rsaID, pin string) error {
 	rsa.PINFailReason = ""
 	r.byPIN[pin] = rsaID
 	tenant := rsa.TenantID
+	rsaCopy := *rsa
 	r.mu.Unlock()
+	r.saveRSA(rsaCopy) // write-through before the event fires
 	r.publish(events.New(events.TopicRSAPINIssued, tenant, rsaID, "pencom", map[string]any{
 		"rsa_id": rsaID, "person_id": rsa.PersonID, "pin_status": string(PINIssued),
 	}))
@@ -237,7 +255,9 @@ func (r *Registry) FailPIN(rsaID, reason string) error {
 		}
 		rsa.PINFailReason = reason
 		tenant := rsa.TenantID
+		rsaCopy := *rsa
 		r.mu.Unlock()
+		r.saveRSA(rsaCopy) // write-through before the event fires
 		r.publish(events.New(events.TopicRSAPINFailed, tenant, rsaID, "pencom", map[string]any{
 			"rsa_id": rsaID, "person_id": rsa.PersonID,
 			"pin_status": string(PINFailed), "reason": reason,
@@ -247,7 +267,9 @@ func (r *Registry) FailPIN(rsaID, reason string) error {
 	rsa.PINStatus = PINFailed
 	rsa.PINFailReason = reason
 	tenant := rsa.TenantID
+	rsaCopy := *rsa
 	r.mu.Unlock()
+	r.saveRSA(rsaCopy) // write-through before the event fires
 	r.publish(events.New(events.TopicRSAPINFailed, tenant, rsaID, "pencom", map[string]any{
 		"rsa_id": rsaID, "person_id": rsa.PersonID,
 		"pin_status": string(PINFailed), "reason": reason,
@@ -291,9 +313,9 @@ func (r *Registry) RSAByPerson(personID string) (*RSA, bool) {
 
 func (r *Registry) AddNominee(rsaID string, n Nominee) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	rsa, ok := r.rsas[rsaID]
 	if !ok {
+		r.mu.Unlock()
 		return ErrNotFound
 	}
 	total := n.SharePercent
@@ -301,9 +323,17 @@ func (r *Registry) AddNominee(rsaID string, n Nominee) error {
 		total += ex.SharePercent
 	}
 	if total > 100 {
+		r.mu.Unlock()
 		return errors.New("member: nominee shares exceed 100%")
 	}
+	if n.ID == "" {
+		r.seq++
+		n.ID = fmt.Sprintf("nom-%d", r.seq)
+	}
 	rsa.Nominees = append(rsa.Nominees, n)
+	tenant := rsa.TenantID
+	r.mu.Unlock()
+	r.saveNominee(tenant, rsaID, n) // write-through (no-op in-memory mode)
 	return nil
 }
 
@@ -318,15 +348,19 @@ func (r *Registry) AddEmployment(rsaID string, e Employment) error {
 	return nil
 }
 
-// SetCategory drives lifecycle transitions (SCM-03).
+// SetCategory drives lifecycle transitions (SCM-03). The transition is
+// durable: it writes through to the repo when one is attached.
 func (r *Registry) SetCategory(personID string, c Category) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	p, ok := r.persons[personID]
 	if !ok {
+		r.mu.Unlock()
 		return ErrNotFound
 	}
 	p.Category = c
+	personCopy := *p
+	r.mu.Unlock()
+	r.savePerson(personCopy) // write-through (no-op in-memory mode)
 	return nil
 }
 

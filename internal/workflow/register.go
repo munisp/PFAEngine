@@ -20,18 +20,20 @@ func ActivityRegistry(a Activities) map[string]any {
 		"ReinstateRetiree":   a.ReinstateRetiree,
 		"EscalateDeathClaim": a.EscalateDeathClaim, "PayDeathBenefit": a.PayDeathBenefit,
 		"NotifyNOK": a.NotifyNOK, "InitiateFCYReturn": a.InitiateFCYReturn,
-		"RaiseFCYSLAAlarm": a.RaiseFCYSLAAlarm,
+		"RaiseFCYSLAAlarm": a.RaiseFCYSLAAlarm, "RunRetireeCampaign": a.RunRetireeCampaign,
 	}
 }
 
 // RegisterAll registers all workflows and activities on a live worker.
+// Activities are built from the environment (service base URLs + the
+// service-token issuer) so the worker executes real HTTP activities.
 func RegisterAll(w worker.Worker) {
 	w.RegisterWorkflow(TransferWorkflow)
 	w.RegisterWorkflow(ClaimWorkflow)
 	w.RegisterWorkflow(LivenessCampaignWorkflow)
 	w.RegisterWorkflow(DeathClaimWorkflow)
 	w.RegisterWorkflow(FCYReturnWorkflow)
-	for name, fn := range ActivityRegistry(Activities{}) {
+	for name, fn := range ActivityRegistry(ActivitiesFromEnv()) {
 		w.RegisterActivityWithOptions(fn, activity.RegisterOptions{Name: name})
 	}
 }

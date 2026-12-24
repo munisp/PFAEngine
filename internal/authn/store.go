@@ -101,6 +101,36 @@ func OpenPGStore(ctx context.Context, dsn string) (*PGStore, error) {
 // Close releases the pool.
 func (s *PGStore) Close() error { return s.db.Close() }
 
+// RSAIDsForAccount implements RSAResolver over the canonical data model:
+// the login email (auth_account.username, migration 0012) matches
+// person.email (migration 0001), and rsa_account links the person to
+// their RSAs. Only ACTIVE RSAs are returned (SUSPENDED/CLOSED carry no
+// self-service rights). Rows are tenant-scoped and deduplicated. This is
+// the only schema linkage that exists today — an explicit
+// auth_account.person_id column is the planned hardening (see the Wave-6
+// report / docs/SECURITY.md); until the member registry persists persons,
+// unresolved accounts simply yield an empty list (fail closed).
+func (s *PGStore) RSAIDsForAccount(tenantID, email string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT r.id
+		FROM rsa_account r JOIN person p ON p.id = r.person_id
+		WHERE r.tenant_id = $1 AND p.tenant_id = $1
+		  AND lower(p.email) = lower($2) AND r.status = 'ACTIVE'
+		ORDER BY r.id`, tenantID, email)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func joinRoles(roles []Role) string {
 	ss := make([]string, len(roles))
 	for i, r := range roles {

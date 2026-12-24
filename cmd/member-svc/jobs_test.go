@@ -261,3 +261,46 @@ func TestJobRoutesStaffGating(t *testing.T) {
 		}
 	}
 }
+
+// TestJobRetireeCampaignExecutorModes covers the Wave-6 flip: without
+// Temporal the campaign runs direct (executor=direct); the
+// X-Workflow-Executor: direct marker (sent by the workflow's
+// RunRetireeCampaign activity) forces the direct run and is reported as
+// executor=workflow-callback — it must NOT re-enqueue a workflow.
+func TestJobRetireeCampaignExecutorModes(t *testing.T) {
+	d := newTestDeps()
+	h := d.handler()
+	now := time.Now().UTC()
+	d.retirees.Enroll("t1", "rsa-lapsed", money.NGN(180000), "bank-2", now.AddDate(-1, -4, 0))
+
+	var sum struct {
+		Executor       string   `json:"executor"`
+		WorkflowID     string   `json:"workflow_id"`
+		SuspendedCount int      `json:"suspended_count"`
+		Suspended      []string `json:"suspended"`
+	}
+
+	// Default (no Temporal): direct execution.
+	rr := doJob(t, h, "/api/v1/jobs/retiree-campaign", "STAFF")
+	if err := json.Unmarshal(decodeJob(t, rr).Summary, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.Executor != "direct" || sum.WorkflowID != "" || sum.SuspendedCount != 1 {
+		t.Fatalf("default run = %+v", sum)
+	}
+
+	// Executor marker (workflow callback): direct run, no re-enqueue, and
+	// idempotent — the lapsed retiree is already SUSPENDED (derived state).
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/jobs/retiree-campaign", strings.NewReader(""))
+	req.Header.Set(httpsrv.TenantHeader, "t1")
+	req.Header.Set("X-Actor-Role", "STAFF")
+	req.Header.Set("X-Workflow-Executor", "direct")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if err := json.Unmarshal(decodeJob(t, rr).Summary, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.Executor != "workflow-callback" || sum.WorkflowID != "" || sum.SuspendedCount != 0 {
+		t.Fatalf("executor-marker run = %+v", sum)
+	}
+}

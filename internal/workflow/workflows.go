@@ -25,8 +25,6 @@ const (
 
 // ---------- Activities (implemented in activities.go) ----------
 
-type Activities struct{}
-
 var activityOpts = workflow.ActivityOptions{
 	StartToCloseTimeout: 2 * time.Minute,
 	RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 5}, // idempotent retries (INT-02)
@@ -58,12 +56,12 @@ func TransferWorkflow(ctx workflow.Context, ti TransferInput) (string, error) {
 
 	// Wait until the quarterly submission window opens (durable timer).
 	state = "QUEUED_FOR_CYCLE:" + ti.Quarter
-	if err := workflow.ExecuteActivity(ao, "AwaitRTSWindow", ti.Quarter).Get(ctx, nil); err != nil {
+	if err := workflow.ExecuteActivity(ao, "AwaitRTSWindow", ti.TenantID, ti.Quarter).Get(ctx, nil); err != nil {
 		return state, err
 	}
 
 	state = "SUBMITTED_TO_RTS"
-	if err := workflow.ExecuteActivity(ao, "SubmitToRTS", ti.TransferID).Get(ctx, nil); err != nil {
+	if err := workflow.ExecuteActivity(ao, "SubmitToRTS", ti.TenantID, ti.TransferID).Get(ctx, nil); err != nil {
 		return state, err
 	}
 
@@ -80,16 +78,16 @@ func TransferWorkflow(ctx workflow.Context, ti TransferInput) (string, error) {
 	sel.AddFuture(slaTimer, func(f workflow.Future) { /* SLA breach */ })
 	sel.Select(ctx)
 	if !settled {
-		_ = workflow.ExecuteActivity(ao, "RaiseSLAAlarm", ti.TransferID).Get(ctx, nil)
+		_ = workflow.ExecuteActivity(ao, "RaiseSLAAlarm", ti.TenantID, ti.TransferID).Get(ctx, nil)
 		return "SLA_BREACHED", fmt.Errorf("transfer %s exceeded RTS SLA", ti.TransferID)
 	}
 
 	state = "SETTLED"
-	if err := workflow.ExecuteActivity(ao, "SettleTransferValue", ti.TransferID, ti.ValueKobo).Get(ctx, nil); err != nil {
+	if err := workflow.ExecuteActivity(ao, "SettleTransferValue", ti.TenantID, ti.TransferID, ti.ValueKobo).Get(ctx, nil); err != nil {
 		return state, err
 	}
 	state = "NOTIFIED"
-	_ = workflow.ExecuteActivity(ao, "NotifyMember", ti.TransferID).Get(ctx, nil)
+	_ = workflow.ExecuteActivity(ao, "NotifyMember", ti.TenantID, ti.TransferID).Get(ctx, nil)
 	return state, nil
 }
 
@@ -127,7 +125,7 @@ func ClaimWorkflow(ctx workflow.Context, ci ClaimInput) (string, error) {
 	sel.AddFuture(workflow.NewTimer(ctx, 7*24*time.Hour), func(f workflow.Future) {})
 	sel.Select(ctx)
 	if !docsOK {
-		_ = workflow.ExecuteActivity(ao, "EscalateClaim", ci.ClaimID).Get(ctx, nil)
+		_ = workflow.ExecuteActivity(ao, "EscalateClaim", ci.TenantID, ci.ClaimID).Get(ctx, nil)
 		return "ESCALATED_DOCS_PENDING", nil
 	}
 	state = "DOCS_VERIFIED"
@@ -141,18 +139,18 @@ func ClaimWorkflow(ctx workflow.Context, ci ClaimInput) (string, error) {
 	sel2.Select(ctx)
 	if !decision.Approve {
 		state = "REJECTED"
-		_ = workflow.ExecuteActivity(ao, "NotifyMember", ci.ClaimID).Get(ctx, nil)
+		_ = workflow.ExecuteActivity(ao, "NotifyMember", ci.TenantID, ci.ClaimID).Get(ctx, nil)
 		return state, nil
 	}
 	state = "APPROVED"
 
 	// Custodian payment instruction (INT-05) with compensation on failure.
-	if err := workflow.ExecuteActivity(ao, "InstructCustodianPayment", ci.ClaimID, ci.AmountKobo).Get(ctx, nil); err != nil {
-		_ = workflow.ExecuteActivity(ao, "CompensateClaimApproval", ci.ClaimID).Get(ctx, nil)
+	if err := workflow.ExecuteActivity(ao, "InstructCustodianPayment", ci.TenantID, ci.ClaimID, ci.AmountKobo).Get(ctx, nil); err != nil {
+		_ = workflow.ExecuteActivity(ao, "CompensateClaimApproval", ci.TenantID, ci.ClaimID).Get(ctx, nil)
 		return "PAYMENT_FAILED_COMPENSATED", err
 	}
 	state = "PAYMENT_INSTRUCTED"
-	_ = workflow.ExecuteActivity(ao, "NotifyMember", ci.ClaimID).Get(ctx, nil)
+	_ = workflow.ExecuteActivity(ao, "NotifyMember", ci.TenantID, ci.ClaimID).Get(ctx, nil)
 	return state, nil
 }
 
@@ -163,17 +161,34 @@ type LivenessInput struct {
 	RSAID    string
 }
 
-// LivenessCampaignWorkflow runs the 12-month cycle: reminders → 3-month
-// grace → suspension; a liveness-done signal resets the cycle. Long-running
-// workflow (continue-as-new each cycle).
+// LivenessCampaignWorkflow has two modes:
+//
+//   - Batch mode (RSAID == "", enqueued by member-svc's retiree-campaign
+//     job route / scheduler tick): the workflow IS the executor — it runs
+//     the campaign once via RunRetireeCampaign, which calls back into
+//     member-svc's campaign job route in executor mode. The engine
+//     re-derives GRACE / SUSPENDED / NOK-notification state from liveness
+//     timestamps, so duplicate executions (retries, same-day re-ticks
+//     deduped by the deterministic workflow ID) are safe.
+//   - Per-retiree mode (RSAID set): the original long-running 12-month
+//     cycle — reminders → 3-month grace → suspension; a liveness-done
+//     signal resets the cycle (continue-as-new each cycle).
 func LivenessCampaignWorkflow(ctx workflow.Context, li LivenessInput) error {
 	ao := workflow.WithActivityOptions(ctx, activityOpts)
+
+	if li.RSAID == "" {
+		// Batch campaign tick (Wave 6): the workflow is the executor.
+		// Suspension decisions stay exactly-once at the engine level —
+		// Campaign() is a derived-state transition, not an event log, so
+		// re-running it never double-suspends or double-pays.
+		return workflow.ExecuteActivity(ao, "RunRetireeCampaign", li.TenantID).Get(ctx, nil)
+	}
 
 	// 12-month timer (durable); remind at due date.
 	if err := workflow.Sleep(ctx, 365*24*time.Hour); err != nil {
 		return err
 	}
-	_ = workflow.ExecuteActivity(ao, "SendLivenessReminder", li.RSAID).Get(ctx, nil)
+	_ = workflow.ExecuteActivity(ao, "SendLivenessReminder", li.TenantID, li.RSAID).Get(ctx, nil)
 
 	// 3-month grace window awaiting completion.
 	verified := false
@@ -186,10 +201,10 @@ func LivenessCampaignWorkflow(ctx workflow.Context, li LivenessInput) error {
 	sel.Select(ctx)
 
 	if !verified {
-		_ = workflow.ExecuteActivity(ao, "SuspendRetiree", li.RSAID).Get(ctx, nil)
+		_ = workflow.ExecuteActivity(ao, "SuspendRetiree", li.TenantID, li.RSAID).Get(ctx, nil)
 		// Stay suspended until verification arrives (no further timers needed).
 		workflow.GetSignalChannel(ctx, SignalLivenessDone).Receive(ctx, nil)
-		_ = workflow.ExecuteActivity(ao, "ReinstateRetiree", li.RSAID).Get(ctx, nil)
+		_ = workflow.ExecuteActivity(ao, "ReinstateRetiree", li.TenantID, li.RSAID).Get(ctx, nil)
 	}
 	// Continue as new for the next 12-month cycle.
 	return workflow.NewContinueAsNewError(ctx, LivenessCampaignWorkflow, li)
@@ -227,7 +242,7 @@ func DeathClaimWorkflow(ctx workflow.Context, di DeathClaimInput) (string, error
 	sel.AddFuture(workflow.NewTimer(ctx, 7*24*time.Hour), func(f workflow.Future) {})
 	sel.Select(ctx)
 	if !docsOK {
-		_ = workflow.ExecuteActivity(ao, "EscalateDeathClaim", di.ClaimID).Get(ctx, nil)
+		_ = workflow.ExecuteActivity(ao, "EscalateDeathClaim", di.TenantID, di.ClaimID).Get(ctx, nil)
 		return "ESCALATED_DOCS_PENDING", nil
 	}
 	state = "DOCS_VERIFIED"
@@ -242,17 +257,17 @@ func DeathClaimWorkflow(ctx workflow.Context, di DeathClaimInput) (string, error
 	sel2.Select(ctx)
 	if !decision.Approve {
 		state = "REJECTED"
-		_ = workflow.ExecuteActivity(ao, "NotifyNOK", di.NOKID, di.ClaimID).Get(ctx, nil)
+		_ = workflow.ExecuteActivity(ao, "NotifyNOK", di.TenantID, di.NOKID, di.ClaimID).Get(ctx, nil)
 		return state, nil
 	}
 	state = "APPROVED"
 
 	// Payout to beneficiaries, then notify the next-of-kin.
-	if err := workflow.ExecuteActivity(ao, "PayDeathBenefit", di.ClaimID, di.AmountKobo).Get(ctx, nil); err != nil {
+	if err := workflow.ExecuteActivity(ao, "PayDeathBenefit", di.TenantID, di.ClaimID, di.AmountKobo).Get(ctx, nil); err != nil {
 		return "PAYOUT_FAILED", err
 	}
 	state = "PAID"
-	_ = workflow.ExecuteActivity(ao, "NotifyNOK", di.NOKID, di.ClaimID).Get(ctx, nil)
+	_ = workflow.ExecuteActivity(ao, "NotifyNOK", di.TenantID, di.NOKID, di.ClaimID).Get(ctx, nil)
 	return "NOK_NOTIFIED", nil
 }
 
@@ -277,7 +292,7 @@ func FCYReturnWorkflow(ctx workflow.Context, fi FCYReturnInput) (string, error) 
 	_ = workflow.SetQueryHandler(ctx, QueryState, func() (string, error) { return state, nil })
 	ao := workflow.WithActivityOptions(ctx, activityOpts)
 
-	if err := workflow.ExecuteActivity(ao, "InitiateFCYReturn", fi.Ref, fi.AmountCents).Get(ctx, nil); err != nil {
+	if err := workflow.ExecuteActivity(ao, "InitiateFCYReturn", fi.TenantID, fi.Ref, fi.AmountCents).Get(ctx, nil); err != nil {
 		return state, err
 	}
 	state = "RETURN_INITIATED"
@@ -291,10 +306,10 @@ func FCYReturnWorkflow(ctx workflow.Context, fi FCYReturnInput) (string, error) 
 	sel.AddFuture(workflow.NewTimer(ctx, 48*time.Hour), func(f workflow.Future) {})
 	sel.Select(ctx)
 	if !returned {
-		_ = workflow.ExecuteActivity(ao, "RaiseFCYSLAAlarm", fi.Ref).Get(ctx, nil)
+		_ = workflow.ExecuteActivity(ao, "RaiseFCYSLAAlarm", fi.TenantID, fi.Ref).Get(ctx, nil)
 		return "SLA_BREACHED", nil
 	}
 	state = "RETURNED"
-	_ = workflow.ExecuteActivity(ao, "NotifyMember", fi.Ref).Get(ctx, nil)
+	_ = workflow.ExecuteActivity(ao, "NotifyMember", fi.TenantID, fi.Ref).Get(ctx, nil)
 	return state, nil
 }

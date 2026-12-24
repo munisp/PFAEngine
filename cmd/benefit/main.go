@@ -57,6 +57,10 @@ func main() {
 		// Wave 5 (0017): payout account opens land in the durable
 		// ledger_account registry.
 		lg.AttachAccountRecorder(store.NewLedgerAccountRepo(db))
+		// Wave 6: audit hash chain writes through to the durable WORM
+		// audit_event table (fork-safe per-tenant serialization).
+		audit.OnError = func(err error) { log.Printf("benefit: audit write-through: %v", err) }
+		aud.AttachRepo(store.NewAuditRepo(db))
 		ledger.OnError = func(err error) { log.Printf("benefit: ledger write-through: %v", err) }
 		log.Printf("benefit: ledger write-through to Postgres (single ledger authority)")
 		// Wave 4: claim store persistence — claims write through to the
@@ -259,12 +263,13 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 
 	// Member-facing read: any authenticated caller may check claim status,
 	// but non-staff callers are scoped to their OWN records — a member may
-	// only read a claim whose RSA matches their verified identity. The
-	// benefit service has no member-account→RSA mapping, so the only
-	// self-service scope supported today is subject (or actor) == rsa_id;
-	// strict-mode member tokens whose subject is an account ID therefore
-	// cannot self-serve here yet and must go through staff (limitation
-	// documented in docs/SECURITY.md — access is NOT silently widened).
+	// only read a claim whose RSA is covered by their verified claims.
+	// Wave 6: the identity service resolves the account→member→RSA linkage
+	// at login and embeds the caller's RSA IDs in the token (rsa_ids
+	// claim), so this check is stateless; the legacy subject/actor ==
+	// rsa_id convention (dev bridge, RSA-PIN-subject tokens) is kept by
+	// authn.OwnsRSA. Members with no resolved linkage get NO rsa_ids and
+	// fail closed (403) — access is never silently widened.
 	mux.HandleFunc("GET /v1/claims/{id}", func(w http.ResponseWriter, r *http.Request) {
 		c, ok := svc.Get(appx.Path(r, "id"))
 		if !ok {
@@ -272,7 +277,7 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 			return
 		}
 		if cl := authn.ClaimsOf(r); cl != nil && !cl.HasStaffRole() {
-			if cl.Subject != c.RSAID && cl.Actor != c.RSAID {
+			if !cl.OwnsRSA(c.RSAID) {
 				appx.Err(w, 403, "FORBIDDEN", errS("members may only read their own claims"))
 				return
 			}
