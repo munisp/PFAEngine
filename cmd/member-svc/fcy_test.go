@@ -2,10 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/munisp/pfaengine/internal/fcy"
+	"github.com/munisp/pfaengine/internal/ledger"
 )
 
 func newFCYDeps() *deps {
@@ -433,5 +436,99 @@ func TestFCYUSDReportJob(t *testing.T) {
 	}
 	if hist.Summary.Report.InflowCount != 0 || hist.Summary.Report.RetirementCents != 800000 {
 		t.Fatalf("historical report = %+v", hist.Summary.Report)
+	}
+}
+
+// TestFCYWithholdingAtPayout covers the Wave-9 G3 follow-up: an early
+// (in-window) withdrawal posts the member the NET payout and withholds the
+// tax to fcy-tax-payable:{tenant} in the SAME ledger entry, so the journal
+// reconciles gross = net + tax and the TaxRemittance record links the
+// entry. The engine account is seeded backdated (7-month seasoning) so the
+// wall-clock HTTP handler can execute a valid withdrawal.
+func TestFCYWithholdingAtPayout(t *testing.T) {
+	d := newFCYDeps()
+	h := d.handler()
+	memberID := onboardFCYMember(t, h)
+	base := "/api/v1/members/" + memberID + "/fcy"
+
+	// Seed a seasoned account directly in the engine (opened 7 months ago)
+	// and mirror the $2,000 contribution into the ledger (deterministic
+	// ref, same shape as the HTTP contribution posting).
+	opened := time.Now().UTC().AddDate(0, -7, 0)
+	if _, _, err := d.fcy.Open("t1", memberID, opened, fcy.Source{}); err != nil {
+		t.Fatal(err)
+	}
+	seedPost := func() error {
+		if err := d.ensureFCYCustody("t1"); err != nil {
+			return err
+		}
+		if err := d.ledger.OpenAccount(ledger.Account{
+			ID: fcyMemberID(memberID), TenantID: "t1",
+			Name: "Fund VII FCY RSA (USD) " + memberID, Type: ledger.Liability, Currency: "USD",
+		}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+			return err
+		}
+		_, err := d.ledger.Post("t1", "FCY contribution seed-1", fcyRef("t1", memberID, "seed-1"),
+			[]ledger.Posting{
+				{AccountID: fcyCustodyID("t1"), Debit: 200000},
+				{AccountID: fcyMemberID(memberID), Credit: 200000},
+			})
+		return err
+	}
+	if _, err := d.fcy.Contribute("t1", memberID, 200000, opened, fcy.Source{}, seedPost); err != nil {
+		t.Fatal(err)
+	}
+
+	// Early withdrawal $1,000 (in the 5-year window): 10% tax = $100
+	// withheld; the member receives the $900 net.
+	rr := doHdr(t, h, http.MethodPost, base+"/withdrawals", "t1",
+		`{"amount_cents":100000,"tx_id":"w1"}`, staffHdr)
+	if rr.Code != 201 {
+		t.Fatalf("withdrawal status = %d (%s)", rr.Code, rr.Body.String())
+	}
+	var out struct {
+		GrossCents int64 `json:"gross_cents"`
+		NetCents   int64 `json:"net_cents"`
+		Early      bool  `json:"early_withdrawal"`
+		Tax        struct {
+			TaxCents  int64  `json:"tax_cents"`
+			LedgerRef string `json:"ledger_ref"`
+		} `json:"tax_remittance"`
+		Reference string `json:"reference"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if out.GrossCents != 100000 || out.NetCents != 90000 || !out.Early {
+		t.Fatalf("withholding response = %+v", out)
+	}
+	if out.Tax.TaxCents != 10000 || out.Tax.LedgerRef != out.Reference {
+		t.Fatalf("tax remittance must link the withholding entry: %+v (ref %q)", out.Tax, out.Reference)
+	}
+	// Ledger reconciliation: gross = net + tax, all in the same entry.
+	if got := d.ledger.Balance(fcyMemberID(memberID)); int64(got) != 100000 {
+		t.Fatalf("member RSA = %d, want 100000 (gross debited)", int64(got))
+	}
+	if got := d.ledger.Balance(fcyCustodyID("t1")); int64(got) != 110000 {
+		t.Fatalf("custody = %d, want 110000 (only the NET left)", int64(got))
+	}
+	if got := d.ledger.Balance(fcyTaxPayableID("t1")); int64(got) != 10000 {
+		t.Fatalf("tax payable = %d, want 10000 withheld", int64(got))
+	}
+	// Engine balance still matches the ledger projection.
+	if bal := d.ledger.Balance(fcyMemberID(memberID)); int64(bal) != 100000 {
+		t.Fatalf("ledger projection = %d", int64(bal))
+	}
+	if a, _ := d.fcy.Account("t1", memberID); int64(a.Contingent+a.Retirement) != 100000 {
+		t.Fatalf("engine balance = %+v", a)
+	}
+	// Replay the same tx_id: read-back no-op, nothing double-posts.
+	rr = doHdr(t, h, http.MethodPost, base+"/withdrawals", "t1",
+		`{"amount_cents":100000,"tx_id":"w1"}`, staffHdr)
+	if rr.Code != 200 {
+		t.Fatalf("replay status = %d (%s)", rr.Code, rr.Body.String())
+	}
+	if got := d.ledger.Balance(fcyTaxPayableID("t1")); int64(got) != 10000 {
+		t.Fatalf("replay double-withheld: tax payable = %d", int64(got))
 	}
 }

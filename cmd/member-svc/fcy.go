@@ -60,6 +60,41 @@ func fcyMemberID(memberID string) string { return "fcy-usd:" + memberID }
 // receipts until they are returned inside the BR-22 48-hour window.
 func fcyUnappliedID(tenant string) string { return "fcy-unapplied-usd:" + tenant }
 
+// fcyTaxPayableID is the per-tenant USD LIABILITY account holding
+// early-withdrawal tax withheld at payout (Wave 9, PenCom FCY Guidelines
+// Sep 2025): the member receives the net; the withheld tax accrues here
+// until the PFC remits it to the tax authority within 21 days.
+func fcyTaxPayableID(tenant string) string { return "fcy-tax-payable:" + tenant }
+
+// fcyWithholdPostings builds the withholding payout entry for a Fund VII
+// withdrawal: the member RSA is debited the GROSS amount; the USD custody
+// asset is credited only the NET (gross − tax) that actually leaves; the
+// withheld tax is credited to fcy-tax-payable:{tenant} in the SAME entry,
+// so the journal always reconciles gross = net + tax.
+func fcyWithholdPostings(memberAcct, custodyAcct, taxAcct string, gross, tax money.Kobo) []ledger.Posting {
+	out := []ledger.Posting{
+		{AccountID: memberAcct, Debit: gross},
+		{AccountID: custodyAcct, Credit: gross - tax},
+	}
+	if tax > 0 {
+		out = append(out, ledger.Posting{AccountID: taxAcct, Credit: tax})
+	}
+	return out
+}
+
+// ensureFCYTaxPayable opens the per-tenant withheld-tax liability account
+// (idempotent), USD-denominated like every Fund VII ledger account.
+func (d *deps) ensureFCYTaxPayable(tenant string) error {
+	err := d.ledger.OpenAccount(ledger.Account{
+		ID: fcyTaxPayableID(tenant), TenantID: tenant,
+		Name: "FCY early-withdrawal tax payable (USD) " + tenant, Type: ledger.Liability, Currency: "USD",
+	})
+	if err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+		return err
+	}
+	return nil
+}
+
 // fcyRef is the deterministic idempotency reference for one FCY money
 // movement (contribution, withdrawal, return). The ledger journal is the
 // idempotency store — a replay with the same tx_id never double-posts.
@@ -115,6 +150,8 @@ func fcyView(memberID string, a fcy.Account) fcyAccountView {
 }
 
 // fcyTaxView is the API form of a 21-day tax remittance-due record.
+// ledger_ref links the record to the ledger entry that withheld the tax at
+// payout (Wave 9 withholding).
 func fcyTaxView(tr fcy.TaxRemittance) map[string]any {
 	return map[string]any{
 		"id":            tr.ID,
@@ -125,6 +162,7 @@ func fcyTaxView(tr fcy.TaxRemittance) map[string]any {
 		"due_at":        tr.DueAt,
 		"remitted":      tr.Remitted,
 		"remitted_at":   tr.RemittedAt,
+		"ledger_ref":    tr.LedgerRef,
 	}
 }
 
@@ -382,32 +420,55 @@ func (d *deps) fcyWithdraw(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	now := time.Now().UTC()
+	rateMille := regx.FCYEarlyWithdrawalTaxMille()
+	// Wave 9 withholding-at-payout: preview the early-withdrawal tax with
+	// the same deterministic rule the engine applies, so the ledger entry
+	// can post the member NET and the tax to fcy-tax-payable:{tenant} in
+	// one reconciling entry (gross = net + tax).
+	var previewTax fcy.Cents
+	if cur, ok := d.fcy.Account(tenant, id); ok {
+		previewTax = fcy.EarlyWithdrawalTax(cur, fcy.Cents(in.AmountCents), now, rateMille)
+	}
 	post := func() error {
 		if err := d.ensureFCYCustody(tenant); err != nil {
 			return err
 		}
-		amt := money.Kobo(in.AmountCents)
-		_, err := d.ledger.Post(tenant, "FCY withdrawal "+txID, ref, []ledger.Posting{
-			{AccountID: fcyMemberID(id), Debit: amt},
-			{AccountID: fcyCustodyID(tenant), Credit: amt},
-		})
+		if previewTax > 0 {
+			if err := d.ensureFCYTaxPayable(tenant); err != nil {
+				return err
+			}
+		}
+		_, err := d.ledger.Post(tenant, "FCY withdrawal "+txID, ref,
+			fcyWithholdPostings(fcyMemberID(id), fcyCustodyID(tenant), fcyTaxPayableID(tenant),
+				money.Kobo(in.AmountCents), money.Kobo(previewTax)))
 		return err
 	}
-	a, tax, err := d.fcy.Withdraw(tenant, id, fcy.Cents(in.AmountCents),
-		time.Now().UTC(), regx.FCYEarlyWithdrawalTaxMille(), post)
+	a, tax, err := d.fcy.Withdraw(tenant, id, fcy.Cents(in.AmountCents), now, rateMille, post)
 	if err != nil {
 		fcyWithdrawError(w, err)
 		return
 	}
 	early := tax.TaxCents > 0
+	if early {
+		// The remittance record links the withholding ledger entry (the
+		// deterministic reference IS the entry's idempotency key).
+		if err := d.fcy.LinkTaxLedgerRef(tenant, id, tax.ID, ref); err != nil {
+			httpsrv.WriteError(w, http.StatusInternalServerError, "TAX_LINK_FAILED", err)
+			return
+		}
+		tax.LedgerRef = ref
+	}
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "fcy.withdrawal.posted",
 		EntityType: "fcy_account", EntityID: id, After: map[string]any{
 			"amount_cents": in.AmountCents, "tx_id": txID, "reference": ref,
 			"early_withdrawal": early, "tax_cents": int64(tax.TaxCents),
+			"net_cents": in.AmountCents - int64(tax.TaxCents),
 		}})
 	httpsrv.WriteJSON(w, http.StatusCreated, map[string]any{
 		"account": fcyView(id, a), "tx_id": txID, "reference": ref,
 		"early_withdrawal": early, "tax_remittance": fcyTaxView(tax),
+		"gross_cents": in.AmountCents, "net_cents": in.AmountCents - int64(tax.TaxCents),
 	})
 }
 
@@ -484,32 +545,50 @@ func (d *deps) fcyRetirementWithdraw(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	now := time.Now().UTC()
+	rateMille := regx.FCYEarlyWithdrawalTaxMille()
+	// Wave 9 withholding-at-payout (same rule as fcyWithdraw).
+	var previewTax fcy.Cents
+	if cur, ok := d.fcy.Account(tenant, id); ok {
+		previewTax = fcy.EarlyWithdrawalTax(cur, fcy.Cents(in.AmountCents), now, rateMille)
+	}
 	post := func() error {
 		if err := d.ensureFCYCustody(tenant); err != nil {
 			return err
 		}
-		amt := money.Kobo(in.AmountCents)
-		_, err := d.ledger.Post(tenant, "FCY retirement withdrawal "+txID, ref, []ledger.Posting{
-			{AccountID: fcyMemberID(id), Debit: amt},
-			{AccountID: fcyCustodyID(tenant), Credit: amt},
-		})
+		if previewTax > 0 {
+			if err := d.ensureFCYTaxPayable(tenant); err != nil {
+				return err
+			}
+		}
+		_, err := d.ledger.Post(tenant, "FCY retirement withdrawal "+txID, ref,
+			fcyWithholdPostings(fcyMemberID(id), fcyCustodyID(tenant), fcyTaxPayableID(tenant),
+				money.Kobo(in.AmountCents), money.Kobo(previewTax)))
 		return err
 	}
-	a, tax, err := d.fcy.WithdrawRetirement(tenant, id, fcy.Cents(in.AmountCents),
-		time.Now().UTC(), regx.FCYEarlyWithdrawalTaxMille(), post)
+	a, tax, err := d.fcy.WithdrawRetirement(tenant, id, fcy.Cents(in.AmountCents), now, rateMille, post)
 	if err != nil {
 		fcyWithdrawError(w, err)
 		return
 	}
 	early := tax.TaxCents > 0
+	if early {
+		if err := d.fcy.LinkTaxLedgerRef(tenant, id, tax.ID, ref); err != nil {
+			httpsrv.WriteError(w, http.StatusInternalServerError, "TAX_LINK_FAILED", err)
+			return
+		}
+		tax.LedgerRef = ref
+	}
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "fcy.retirement_withdrawal.posted",
 		EntityType: "fcy_account", EntityID: id, After: map[string]any{
 			"amount_cents": in.AmountCents, "tx_id": txID, "reference": ref,
 			"early_withdrawal": early, "tax_cents": int64(tax.TaxCents),
+			"net_cents": in.AmountCents - int64(tax.TaxCents),
 		}})
 	httpsrv.WriteJSON(w, http.StatusCreated, map[string]any{
 		"account": fcyView(id, a), "tx_id": txID, "reference": ref,
 		"early_withdrawal": early, "tax_remittance": fcyTaxView(tax),
+		"gross_cents": in.AmountCents, "net_cents": in.AmountCents - int64(tax.TaxCents),
 	})
 }
 

@@ -26,8 +26,7 @@ void main() {
         captured = req;
         expect(req.url.path, '/api/v1/members/m-1/balance');
         return http.Response(
-            jsonEncode({'member_id': 'm-1', 'balance_kobo': 123456}),
-            200,
+            jsonEncode({'member_id': 'm-1', 'balance_kobo': 123456}), 200,
             headers: {'content-type': 'application/json'});
       }));
       final bal = await api.balance('m-1');
@@ -45,8 +44,8 @@ void main() {
             401)),
         onUnauthorized: () => notified++,
       );
-      await expectLater(api.balance('m-1'),
-          throwsA(isA<SessionExpiredException>()));
+      await expectLater(
+          api.balance('m-1'), throwsA(isA<SessionExpiredException>()));
       expect(notified, greaterThan(0));
     });
 
@@ -75,8 +74,7 @@ void main() {
         }),
         maxRetries: 2,
       );
-      await expectLater(
-          api.balance('m-1'), throwsA(isA<OfflineException>()));
+      await expectLater(api.balance('m-1'), throwsA(isA<OfflineException>()));
       expect(calls, 3); // initial + 2 retries
     });
 
@@ -104,6 +102,169 @@ void main() {
       final articles = await api.newsFeed();
       expect(articles, isEmpty);
       expect(calls, 2);
+    });
+  });
+
+  group('wave 9: retirement journeys', () {
+    test('retirementProjection sends kobo + years and parses the glide path',
+        () async {
+      late http.Request captured;
+      final api = clientWith(MockClient((req) async {
+        captured = req;
+        return http.Response(
+            jsonEncode({
+              'sustainable_monthly_kobo': 15230000,
+              'depletion_age': 85,
+              'assumptions': {
+                'real_return_bps': 300,
+                'inflation_bps': 1500,
+                'life_expectancy_years': 85,
+              },
+              'projection': [
+                {
+                  'year': 2045,
+                  'age': 60,
+                  'balance_kobo': 4000000000,
+                  'annual_draw_kobo': 182760000,
+                }
+              ],
+            }),
+            200);
+      }));
+      final p = await api.retirementProjection('m-1', 2500000, 20);
+      expect(captured.url.path, '/api/v1/members/m-1/retirement-projection');
+      expect(captured.url.queryParameters['monthly_contrib_kobo'], '2500000');
+      expect(captured.url.queryParameters['years'], '20');
+      expect(p.sustainableMonthlyKobo, 15230000);
+      expect(p.inflationBps, 1500);
+      expect(p.years.single.age, 60);
+      expect(p.years.single.balanceKobo, 4000000000);
+    });
+
+    test('retirementView parses legs; null fcy stays null', () async {
+      final api = clientWith(MockClient((req) async {
+        return http.Response(
+            jsonEncode({
+              'rsa': {
+                'balance_kobo': 987650,
+                'fund_id': 'II',
+                'fund_name': 'Fund II',
+              },
+              'fcy': null,
+              'legacy': [
+                {
+                  'scheme': 'Legacy DB',
+                  'entitlement_kobo': 45000000,
+                  'note': 'pre-2004',
+                }
+              ],
+              'nsitf_credit_kobo': 150000,
+              'total_kobo': 46137650,
+              'total_note': 'naira legs only',
+            }),
+            200);
+      }));
+      final v = await api.retirementView('m-1');
+      expect(v.rsaBalanceKobo, 987650);
+      expect(v.fcyCents, isNull);
+      expect(v.legacy.single.entitlementKobo, 45000000);
+      expect(v.nsitfKobo, 150000);
+      expect(v.totalKobo, 46137650);
+    });
+
+    test('transferTracking parses the milestone timeline', () async {
+      final api = clientWith(MockClient((req) async {
+        expect(req.url.path, '/api/v1/transfers/tr-9/tracking');
+        return http.Response(
+            jsonEncode({
+              'transfer_id': 'tr-9',
+              'status': 'IN_PROGRESS',
+              'quarter': '2026Q1',
+              'etd': '2026-03-31',
+              'milestones': [
+                {
+                  'at': '2025-12-01T09:00:00Z',
+                  'status': 'REQUESTED',
+                  'note': 'member initiated',
+                },
+                // Go zero-time — still pending.
+                {'at': '0001-01-01T00:00:00Z', 'status': 'SETTLED', 'note': ''},
+              ],
+            }),
+            200);
+      }));
+      final t = await api.transferTracking('tr-9');
+      expect(t.quarter, '2026Q1');
+      expect(t.milestones, hasLength(2));
+      expect(t.milestones.first.done, isTrue);
+      expect(t.milestones.last.done, isFalse);
+    });
+
+    test('instantContribution posts kobo + rail and parses the result',
+        () async {
+      late http.Request captured;
+      final api = clientWith(MockClient((req) async {
+        captured = req;
+        return http.Response(
+            jsonEncode({
+              'reference': 'ref-123',
+              'rail': 'nip',
+              // The real backend sends the structured NIPInstruction.
+              'nip_instruction': {
+                'bank_name': 'Providus Bank',
+                'bank_code': '101',
+                'account_number': '0123456789',
+                'account_name': 'PFAEngine Collections',
+                'amount_kobo': 500000000,
+                'session_id': 'sess-ref-123',
+              },
+              'status': 'pending',
+              'efcc_reportable': true,
+            }),
+            200);
+      }));
+      final r = await api.instantContribution('m-1', 500000000, 'nip');
+      expect(captured.method, 'POST');
+      final body = jsonDecode(captured.body) as Map<String, dynamic>;
+      expect(body, {
+        'member_id': 'm-1',
+        'amount_kobo': 500000000,
+        'rail': 'nip',
+      });
+      expect(r.nipInstruction, contains('0123456789'));
+      expect(r.nipInstruction, contains('sess-ref-123'));
+      expect(r.nipInstruction, contains('Providus Bank'));
+      expect(r.efccReportable, isTrue);
+      expect(r.authorizationUrl, isNull);
+    });
+
+    test('fcyBalance parses the Fund VII account view', () async {
+      final api = clientWith(MockClient((req) async {
+        expect(req.url.path, '/api/v1/members/m-1/fcy/balance');
+        return http.Response(
+            jsonEncode({
+              'account': {
+                'member_id': 'm-1',
+                'currency': 'USD',
+                'retirement_cents': 72000,
+                'contingent_cents': 48050,
+                'total_cents': 120050,
+                'source_type': 'NRNOA',
+                'nfiu_threshold_cents': 1000000,
+              },
+              'ledger_balance_cents': 120050,
+            }),
+            200);
+      }));
+      final b = await api.fcyBalance('m-1');
+      expect(b.totalCents, 120050);
+      expect(b.sourceType, 'NRNOA');
+      expect(b.nfiuThresholdCents, 1000000);
+    });
+
+    test('formatUsd renders integer cents as dollars', () {
+      expect(formatUsd(120050), '\$1,200.50');
+      expect(formatUsd(0), '\$0.00');
     });
   });
 

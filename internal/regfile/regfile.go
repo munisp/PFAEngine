@@ -31,6 +31,10 @@ const (
 	// compliance surface).
 	FilingSecLendPolicySubmission FilingKind = "SECLEND_POLICY_SUBMISSION"
 	FilingSecLendPolicyReview     FilingKind = "SECLEND_POLICY_REVIEW"
+	// PenCom shared-services circular (Sep 2025): each intra-group CSSA
+	// policy (cssa.go) carries an annual board-review obligation, tracked
+	// here as an ordinary filing. Period is the owning policy's ID.
+	FilingCSSAReview FilingKind = "CSSA_POLICY_REVIEW"
 )
 
 // Status is the filing lifecycle.
@@ -64,15 +68,18 @@ type Filing struct {
 // PenaltyMonthlyBps is the PRA s.11 lateness penalty: 2% per month.
 const PenaltyMonthlyBps = 200
 
-// Engine manages the calendar.
+// Engine manages the calendar and the CSSA policy registry (cssa.go).
 type Engine struct {
 	mu      sync.Mutex
 	filings map[string]*Filing
+	cssa    map[string]*CSSAPolicy
 	seq     int
 	sink    persist.Sink
 }
 
-func NewEngine() *Engine { return &Engine{filings: map[string]*Filing{}} }
+func NewEngine() *Engine {
+	return &Engine{filings: map[string]*Filing{}, cssa: map[string]*CSSAPolicy{}}
+}
 
 // Schedule registers a filing obligation.
 func (e *Engine) Schedule(tenantID string, kind FilingKind, period string, due time.Time) Filing {

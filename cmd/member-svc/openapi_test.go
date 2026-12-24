@@ -37,6 +37,7 @@ var documentedElsewhere = map[string]string{
 	"POST /v1/death-claims/{id}/approve":         "cmd/benefit",
 	"POST /v1/death-claims/{id}/pencom-submit":   "cmd/benefit",
 	"POST /v1/death-claims/{id}/pencom-decision": "cmd/benefit",
+	"POST /v1/claims/{id}/pencom-decision":       "cmd/benefit",
 	"POST /v1/transfers":                         "cmd/transfer",
 	"GET /v1/funds/{id}/nav":                     "cmd/fund-pricing",
 	"POST /v1/funds/{id}/nav":                    "cmd/fund-pricing",

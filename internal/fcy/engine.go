@@ -236,6 +236,31 @@ func (e *Engine) WithdrawRetirement(tenantID, memberID string, amount Cents, at 
 	return *a, tr, nil
 }
 
+// LinkTaxLedgerRef binds one early-withdrawal tax remittance record to the
+// ledger entry reference that withheld the tax at payout (Wave 9
+// withholding-at-payout). The service layer calls it right after a
+// successful withdrawal so the compliance record reconciles with the
+// journal (gross = net to member + withheld tax in fcy-tax-payable).
+// Idempotent: re-linking the same reference is a no-op.
+func (e *Engine) LinkTaxLedgerRef(tenantID, memberID, taxID, ref string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	a, ok := e.accounts[key(tenantID, memberID)]
+	if !ok {
+		return ErrNoAccount
+	}
+	for i := range a.TaxRemittances {
+		if a.TaxRemittances[i].ID == taxID {
+			if a.TaxRemittances[i].LedgerRef != ref {
+				a.TaxRemittances[i].LedgerRef = ref
+				persist.Save(e.sink, kindAccount, tenantID, memberID, accountState{TenantID: tenantID, MemberID: memberID, Account: *a})
+			}
+			return nil
+		}
+	}
+	return ErrNoTaxRemittance
+}
+
 // MarkTaxRemitted confirms the PFC remitted one early-withdrawal tax
 // record to the tax authority. Idempotent: re-marking an already remitted
 // record is a no-op read-back.

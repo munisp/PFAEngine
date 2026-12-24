@@ -842,3 +842,99 @@ func TestStrictModeDualControl(t *testing.T) {
 		t.Fatalf("checker decision = %d %v", code, body)
 	}
 }
+
+// TestGeneralClaimEnBlocPenComGate covers the Wave-9 G4 follow-up over
+// HTTP: a GENERAL benefit claim whose payout would exhaust the RSA
+// (en-bloc per the shared s.8(2) detector) is blocked at instruct-payment
+// with 409 PENCOM_APPROVAL_REQUIRED until a staff-recorded PenCom decision
+// (dual-controlled, recorder != internal approver) clears the gate.
+// Non-en-bloc claims flow unchanged (covered by TestFullPayoutLifecycle).
+func TestGeneralClaimEnBlocPenComGate(t *testing.T) {
+	f := newPayoutFixture(t)
+	// Claim amount == the seeded RSA balance (NGN 500,000): en-bloc.
+	id := f.submitApprove(int64(money.NGN(500000)))
+
+	// Instruct-payment is BLOCKED fail-closed; nothing posts.
+	code, body := f.reqActor("POST", "/v1/claims/"+id+"/instruct-payment", "ops1", `{"CustodianRef":"PFC-REF-1"}`)
+	if code != 409 || body["code"] != "PENCOM_APPROVAL_REQUIRED" {
+		t.Fatalf("en-bloc instruct = %d %v, want 409 PENCOM_APPROVAL_REQUIRED", code, body)
+	}
+	if n := len(f.lg.Entries()); n != 1 { // only the seed contribution
+		t.Fatalf("blocked en-bloc payout must not post, entries = %d", n)
+	}
+	code, body = f.reqActor("GET", "/v1/claims/"+id, "ops1", "")
+	if code != 200 || body["state"] != "APPROVED" || body["pencom_required"] != true {
+		t.Fatalf("blocked claim must stay APPROVED + pencom_required: %d %v", code, body)
+	}
+
+	// PenCom decision before any gate detection on a DIFFERENT (non-en-bloc)
+	// claim is fine state-machine-wise, but dual control applies on ours.
+	// The internal approver (checker1) may NOT record the decision.
+	if code, body = f.reqActor("POST", "/v1/claims/"+id+"/pencom-decision", "checker1",
+		`{"pencom_ref":"PENCOM-2026-1001","approved":true}`); code != 403 || body["code"] != "PENCOM_DUAL_CONTROL" {
+		t.Fatalf("pencom-decision by internal approver = %d %v, want 403 PENCOM_DUAL_CONTROL", code, body)
+	}
+	// The reference is mandatory.
+	if code, _ = f.reqActor("POST", "/v1/claims/"+id+"/pencom-decision", "ops2",
+		`{"approved":true}`); code != 400 {
+		t.Fatalf("pencom-decision without ref = %d, want 400", code)
+	}
+	// A third staff identity records PenCom's approval.
+	code, body = f.reqActor("POST", "/v1/claims/"+id+"/pencom-decision", "ops2",
+		`{"pencom_ref":"PENCOM-2026-1001","approved":true,"decided_at":"2026-12-20T09:00:00Z"}`)
+	if code != 200 {
+		t.Fatalf("pencom-decision = %d %v", code, body)
+	}
+	claim, _ := body["claim"].(map[string]any)
+	if got, _ := claim["pencom_ref"].(string); got != "PENCOM-2026-1001" {
+		t.Fatalf("pencom ref not recorded: %v", body)
+	}
+	if got, _ := claim["pencom_recorded_by"].(string); got != "ops2" {
+		t.Fatalf("pencom recorder not attributed: %v", body)
+	}
+
+	// The gate is open: the en-bloc payout posts and exhausts the RSA.
+	code, body = f.reqActor("POST", "/v1/claims/"+id+"/instruct-payment", "ops1", `{"CustodianRef":"PFC-REF-1"}`)
+	if code != 200 {
+		t.Fatalf("instruct after PenCom approval = %d %v", code, body)
+	}
+	if got := f.lg.Balance(benefit.RSAAccount("rsa-1")); got != 0 {
+		t.Fatalf("en-bloc payout must exhaust the RSA, got %s", got.Naira())
+	}
+	if got := f.lg.Balance(benefit.PayoutClearingAccount); got != money.NGN(500000) {
+		t.Fatalf("clearing = %s, want ₦500,000.00", got.Naira())
+	}
+	// Settlement nets the clearing account to zero like any payout.
+	code, body = f.reqActor("POST", "/v1/claims/"+id+"/confirm-paid", "custodian-ops", `{"payment_ref":"PAY-EB1"}`)
+	if code != 200 {
+		t.Fatalf("confirm-paid = %d %v", code, body)
+	}
+	if got := f.lg.Balance(benefit.PayoutClearingAccount); got != 0 {
+		t.Fatalf("clearing must net to zero, got %s", got.Naira())
+	}
+}
+
+// TestGeneralClaimEnBlocPenComRejected: a PenCom rejection on an en-bloc
+// general claim is terminal — the claim is REJECTED and never pays out.
+func TestGeneralClaimEnBlocPenComRejected(t *testing.T) {
+	f := newPayoutFixture(t)
+	id := f.submitApprove(int64(money.NGN(500000)))
+	if code, _ := f.reqActor("POST", "/v1/claims/"+id+"/instruct-payment", "ops1", `{}`); code != 409 {
+		t.Fatalf("en-bloc instruct must block, got %d", code)
+	}
+	code, body := f.reqActor("POST", "/v1/claims/"+id+"/pencom-decision", "ops2",
+		`{"pencom_ref":"PENCOM-2026-1002","approved":false}`)
+	if code != 200 {
+		t.Fatalf("pencom-decision = %d %v", code, body)
+	}
+	claim, _ := body["claim"].(map[string]any)
+	if got, _ := claim["state"].(string); got != "REJECTED" {
+		t.Fatalf("PenCom rejection must reject the claim: %v", body)
+	}
+	if code, _ = f.reqActor("POST", "/v1/claims/"+id+"/instruct-payment", "ops1", `{}`); code != 409 {
+		t.Fatalf("rejected claim must never pay out, got %d", code)
+	}
+	if n := len(f.lg.Entries()); n != 1 { // only the seed contribution
+		t.Fatalf("rejected claim must not post, entries = %d", n)
+	}
+}

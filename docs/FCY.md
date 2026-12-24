@@ -48,9 +48,16 @@ Wave 8 aligned the engine with the published guideline. Rule → code map:
   a documented PLACEHOLDER pending the gazetted PenCom rate. Each
   assessment records a `TaxRemittance` due **21 days** after the
   withdrawal; remittance is confirmed via the `.../remitted` route and
-  the outstanding set feeds the PenCom rendition. (The ledger posts the
-  gross withdrawal; withholding the tax at payout is a documented
-  follow-up — the remittance record is the compliance marker.)
+  the outstanding set feeds the PenCom rendition. **Wave 9: the tax is
+  withheld at payout** — the ledger entry debits the member the GROSS
+  amount, credits the USD custody asset only the NET (gross − tax) that
+  leaves, and credits the withheld tax to **`fcy-tax-payable:{tenant}`**
+  (USD LIABILITY) in the SAME entry, so the journal always reconciles
+  **gross = net + tax**. The `TaxRemittance` record links the withholding
+  entry via `ledger_ref` (the deterministic `fcy:{tenant}|{acct}|{txid}`
+  reference); the PenCom rendition reads the tax leg directly off the
+  entry (legacy pre-withholding entries fall back to the
+  remittance-record match).
 - **Source-account binding**: the account binds an NRNOA (diaspora) or
   Domiciliary (resident) source account (`source_type` + `source_ref`)
   at open or on the first source-carrying contribution. Once bound,
@@ -116,6 +123,18 @@ Member self-service reads use the Wave-6 claims scoping: non-staff
 callers must hold the member's RSA in their login-resolved `rsa_ids`
 claim (or the legacy subject == member-ID dev convention); unknown
 linkage fails closed with 403.
+
+## Fund VII in the funds registry (Wave 9, G11)
+
+`internal/funds.SeedStandard` registers FUND_VII alongside Funds I–VI:
+`Currency = "USD"`, NAV series in **USD cents per unit** (price basis,
+never a conversion), so the fund appears in `/v1/funds/performance` once
+its first USD NAV is published — returns are computed and published in
+USD terms (`internal/returns` `DailyValuationCcy("USD")`; the return
+series is a USD series end to end). Unitization into FUND_VII is gated by
+the FCY account rules above (source binding, seasoning, withdrawal caps)
+before it reaches the registry; `DefaultFund` never auto-assigns it.
+See `docs/WAVE9-APA-CSSA-FUNDVII.md`.
 
 ## Ledger wiring (multi-currency, no conversion)
 

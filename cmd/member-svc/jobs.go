@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,8 @@ import (
 	"github.com/munisp/pfaengine/internal/casemgmt"
 	"github.com/munisp/pfaengine/internal/fcy"
 	"github.com/munisp/pfaengine/internal/httpsrv"
+	"github.com/munisp/pfaengine/internal/investment"
+	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/penalty"
 	"github.com/munisp/pfaengine/internal/reporting"
@@ -431,6 +434,7 @@ func (d *deps) jobFCYUSDReport(w http.ResponseWriter, r *http.Request) {
 			memberID = parts[1]
 		}
 		var amount int64
+		var taxWithheld int64
 		for _, p := range e.Postings {
 			if p.AccountID == custody {
 				amount = int64(p.Debit)
@@ -438,6 +442,25 @@ func (d *deps) jobFCYUSDReport(w http.ResponseWriter, r *http.Request) {
 					amount = int64(p.Credit)
 				}
 			}
+			// Wave 9 withholding: withdrawal entries carry the withheld tax
+			// as a credit to fcy-tax-payable:{tenant}; the custody leg is
+			// then the NET payout, so gross = custody + withheld tax.
+			if p.AccountID == fcyTaxPayableID(tenant) && p.Credit > 0 {
+				taxWithheld = int64(p.Credit)
+			}
+		}
+		// grossPayout reconstructs a withdrawal's gross amount and withheld
+		// tax: withholding entries carry the tax leg so gross = custody
+		// (net) + withheld; legacy (pre-withholding) entries posted the
+		// gross payout with no tax leg — fall back to the remittance-record
+		// match (only consulted for withdrawals).
+		grossPayout := func() (gross, tax int64) {
+			gross = amount + taxWithheld
+			tax = taxWithheld
+			if tax == 0 {
+				tax = matchTax(memberID, gross)
+			}
+			return gross, tax
 		}
 		switch {
 		case strings.HasPrefix(e.Memo, "FCY contribution "):
@@ -446,14 +469,16 @@ func (d *deps) jobFCYUSDReport(w http.ResponseWriter, r *http.Request) {
 				NFIUReportable: fcy.NFIUReportable(fcy.Cents(amount)),
 			})
 		case strings.HasPrefix(e.Memo, "FCY retirement withdrawal "):
+			gross, tax := grossPayout()
 			events = append(events, reporting.FCYUSDEvent{
-				Kind: reporting.FCYUSDRetirementWithdrawal, AmountCents: amount,
-				TaxCents: matchTax(memberID, amount),
+				Kind: reporting.FCYUSDRetirementWithdrawal, AmountCents: gross,
+				TaxCents: tax,
 			})
 		case strings.HasPrefix(e.Memo, "FCY withdrawal "):
+			gross, tax := grossPayout()
 			events = append(events, reporting.FCYUSDEvent{
-				Kind: reporting.FCYUSDWithdrawal, AmountCents: amount,
-				TaxCents: matchTax(memberID, amount),
+				Kind: reporting.FCYUSDWithdrawal, AmountCents: gross,
+				TaxCents: tax,
 			})
 		case strings.HasPrefix(e.Memo, "FCY return "):
 			events = append(events, reporting.FCYUSDEvent{
@@ -558,5 +583,301 @@ func (d *deps) jobPenaltiesAccrue(w http.ResponseWriter, r *http.Request) {
 		"charges_posted":     chargesPosted,
 		"total_due_kobo":     totalDue,
 		"total_penalty_kobo": totalPenalty,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Wave 9 (G5 follow-up): securities-lending/repo MTM job + refund wiring.
+// ---------------------------------------------------------------------------
+
+// seclendMonitor lazily builds the process-singleton MTM Monitor (Sep-2025
+// circular rule (d)). Tolerances are env-configurable basis points:
+// SECLEND_PRICE_TOL_BPS (default 50 — price differential vs the
+// independent mark) and SECLEND_RATE_TOL_BPS (default 25 — rate
+// reasonability). A lazy singleton keeps the Wave-3 deps struct untouched.
+var (
+	seclendMonitorOnce sync.Once
+	seclendMonitorVal  *investment.Monitor
+)
+
+func seclendMonitor() *investment.Monitor {
+	seclendMonitorOnce.Do(func() {
+		seclendMonitorVal = investment.NewMonitor(
+			envBps("SECLEND_PRICE_TOL_BPS", 50),
+			envBps("SECLEND_RATE_TOL_BPS", 25),
+		)
+	})
+	return seclendMonitorVal
+}
+
+// envBps reads an int64 basis-point env var with a default.
+func envBps(name string, def int64) int64 {
+	if v := strings.TrimSpace(httpsrv.Getenv(name, "")); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return def
+}
+
+// pfaCompensationPayableID is the per-tenant PFA liability account that
+// funds seclend/repo MTM-breach compensation (Sep-2025 circular rule (e):
+// the PFA refunds the affected RSA >= 300% of the price differential).
+func pfaCompensationPayableID(tenant string) string { return "pfa-compensation-payable:" + tenant }
+
+// seclendRefundRef is the deterministic idempotency reference for one
+// posted MTM-breach refund: seclend-refund:{tenant}|{instructionID}. The
+// ledger journal is the idempotency store — a replayed job never
+// double-posts a refund.
+func seclendRefundRef(tenant, instructionID string) string {
+	return "seclend-refund:" + tenant + "|" + instructionID
+}
+
+// jobSecLendMTM handles POST /api/v1/jobs/seclend-mtm — the daily
+// mark-to-market confirmation intake for repo / securities-lending
+// agreements (Sep-2025 circular rule (d)). Every confirmation is recorded
+// and assessed against the configured price/rate tolerances; each breach
+// (rule (e)) emits a >=300% RefundInstruction that this job posts to the
+// shared ledger — Dr pfa-compensation-payable:{tenant} / Cr
+// member-rsa:{rsaID} — and mirrors into the WORM audit chain (NFR-05).
+//
+// Idempotent: confirmations are keyed by confirmation_id (default
+// "{agreement_id}-{confirmed date}"); a replayed submission replays the
+// original outcome and the refund posting dedupes on the deterministic
+// ledger reference seclend-refund:{tenant}|{instructionID}. Fail-closed:
+// a ledger posting failure aborts the run with 500 so the failed refund
+// stays unposted and retryable — never silently skipped.
+func (d *deps) jobSecLendMTM(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	var in struct {
+		Confirmations []investment.MTMConfirmation `json:"confirmations"`
+	}
+	if r.ContentLength > 0 {
+		if err := decode(r, &in); err != nil {
+			httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
+			return
+		}
+	}
+	mon := seclendMonitor()
+	refs := ledgerReferences(d.ledger, "seclend-refund:")
+	recorded, breaches, posted, skipped := 0, 0, 0, 0
+	refunds := []map[string]any{}
+	for _, c := range in.Confirmations {
+		if strings.TrimSpace(c.AgreementID) == "" {
+			httpsrv.WriteError(w, http.StatusBadRequest, "BAD_CONFIRMATION",
+				errors.New("every confirmation requires an agreement_id"))
+			return
+		}
+		if c.ConfirmedAt.IsZero() {
+			c.ConfirmedAt = started
+		}
+		if c.ConfirmationID == "" {
+			// Natural idempotency key: one daily confirmation per
+			// agreement — a same-day re-run replays instead of re-emitting.
+			c.ConfirmationID = c.AgreementID + "-" + c.ConfirmedAt.Format("2006-01-02")
+		}
+		recorded++
+		ri, breached := mon.Record(tenant, c)
+		if !breached {
+			continue
+		}
+		breaches++
+		ref := seclendRefundRef(tenant, ri.ID)
+		entry := map[string]any{
+			"instruction_id":      ri.ID,
+			"agreement_id":        ri.AgreementID,
+			"rsa_id":              ri.RSAID,
+			"differential_kobo":   int64(ri.Differential),
+			"refund_pct":          ri.RefundPct,
+			"amount_kobo":         int64(ri.Amount),
+			"rate_deviation_bps":  ri.RateDeviationBps,
+			"reason":              ri.Reason,
+			"ledger_reference":    ref,
+			"ledger_entry_posted": false,
+		}
+		switch {
+		case refs[ref]:
+			skipped++ // already posted (idempotent replay)
+			entry["ledger_entry_posted"] = true
+		case ri.Amount > 0 && ri.RSAID != "":
+			// Rule (e) money path: Dr PFA compensation payable (liability
+			// the PFA funds) / Cr member RSA (the refund the member is
+			// owed). Zero-amount (pure rate breach) or fund-level (no RSA)
+			// instructions are audit-only so the breach is never silent.
+			if err := d.ledger.OpenAccount(ledger.Account{
+				ID: pfaCompensationPayableID(tenant), TenantID: tenant,
+				Name: "PFA seclend compensation payable " + tenant, Type: ledger.Liability, Currency: "NGN",
+			}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+				httpsrv.WriteError(w, http.StatusInternalServerError, "REFUND_ACCOUNT_FAILED", err)
+				return
+			}
+			e, err := d.ledger.Post(tenant, "seclend MTM refund "+ri.ID, ref, []ledger.Posting{
+				{AccountID: pfaCompensationPayableID(tenant), Debit: ri.Amount},
+				{AccountID: rsaAccount(ri.RSAID), Credit: ri.Amount},
+			})
+			if err != nil {
+				// Fail-closed: nothing skipped silently; the refund stays
+				// unposted (no ledger ref) and the next run retries it.
+				httpsrv.WriteError(w, http.StatusInternalServerError, "REFUND_POST_FAILED",
+					fmt.Errorf("refund %s: %w", ri.ID, err))
+				return
+			}
+			refs[ref] = true
+			posted++
+			entry["ledger_entry_posted"] = true
+			entry["ledger_entry_id"] = e.ID
+		}
+		// WORM audit chain mirror (NFR-05): every breach instruction is
+		// recorded, posted or not.
+		d.audit.Append(audit.Record{
+			TenantID: tenant, Actor: "scheduler", Action: "seclend.refund_instruction",
+			EntityType: "seclend_refund", EntityID: ri.ID, After: ri,
+		})
+		refunds = append(refunds, entry)
+	}
+	d.writeJob(w, tenant, "seclend-mtm", started, map[string]any{
+		"as_of":             started,
+		"recorded":          recorded,
+		"breaches":          breaches,
+		"refunds_posted":    posted,
+		"refunds_duplicate": skipped,
+		"refunds":           refunds,
+		"price_tol_bps":     envBps("SECLEND_PRICE_TOL_BPS", 50),
+		"rate_tol_bps":      envBps("SECLEND_RATE_TOL_BPS", 25),
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Wave 9 (G1 follow-up): PPP auto-conversion to the CPS (Sep-2025 PPP
+// Guidelines). Periodic job, modelled on the retiree-campaign pattern.
+// ---------------------------------------------------------------------------
+
+// pppConversionSourceID is the per-tenant liability account funding the
+// CPS credit on PPP auto-conversion: Dr ppp-conversion-source:{tenant} /
+// Cr member-rsa:{memberID} moves the member's PPP balances onto their
+// formal CPS RSA in one idempotent posting.
+func pppConversionSourceID(tenant string) string { return "ppp-conversion-source:" + tenant }
+
+// pppConversionRef is the deterministic idempotency reference for one
+// member's PPP→CPS conversion posting.
+func pppConversionRef(tenant, memberID string) string {
+	return "ppp-cps-conversion:" + tenant + "|" + memberID
+}
+
+// jobPPPCPSConversion handles POST /api/v1/jobs/ppp-cps-conversion — the
+// periodic Sep-2025 PPP auto-conversion check (FR-504 / BR-17). For every
+// unconverted PPP account the job (1) records formal-sector remittances
+// (micropension.Account.RecordFormalRemittance) observed on the shared
+// ledger — the CPS contribution posting path is the employer-schedule
+// journal (reference "contrib:…") crediting the member's RSA — and (2)
+// converts accounts due (1 month of formal remittances) via ConvertToCPS,
+// crediting the member's CPS RSA in the same idempotent ledger posting
+// (reference ppp-cps-conversion:{tenant}|{memberID}). Everything is
+// replay-safe: RecordFormalRemittance keeps the earliest timestamp,
+// ConvertToCPS is a one-way flag, and the ledger reference blocks
+// double-credit — a re-run is a no-op.
+func (d *deps) jobPPPCPSConversion(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	refs := ledgerReferences(d.ledger, "ppp-cps-conversion:")
+	entries := d.ledger.Entries()
+	scanned, marked, convertedCount := 0, 0, 0
+	conversions := []map[string]any{}
+	for _, p := range d.members.ListPersons(tenant) {
+		d.microMu.Lock()
+		acct, ok := d.micro[p.ID]
+		if !ok || acct.ConvertedToCPS {
+			d.microMu.Unlock()
+			continue
+		}
+		scanned++
+		// (1) Formal-sector remittance observation: employer-schedule
+		// contribution postings (the CPS contribution posting path) that
+		// credit this member's RSA. Only the earliest remittance starts the
+		// conversion clock (RecordFormalRemittance is idempotent).
+		hadRemittance := !acct.FormalRemittanceSince.IsZero()
+		rsa := rsaAccount(p.ID)
+		for _, e := range entries {
+			if e.TenantID != tenant || !strings.HasPrefix(e.Reference, "contrib:") {
+				continue
+			}
+			for _, po := range e.Postings {
+				if po.AccountID == rsa && po.Credit > 0 {
+					acct.RecordFormalRemittance(e.PostedAt)
+				}
+			}
+		}
+		if !hadRemittance && !acct.FormalRemittanceSince.IsZero() {
+			marked++
+		}
+		// (2) Auto-conversion once CPSConversionMonths of formal
+		// remittances have elapsed. The balances are zeroed by the engine
+		// and credited to the member's CPS RSA in one idempotent posting.
+		if acct.DueForCPSConversion(started) {
+			conv, converted, err := acct.ConvertToCPS(started)
+			if err != nil {
+				d.microMu.Unlock()
+				httpsrv.WriteError(w, http.StatusInternalServerError, "PPP_CONVERSION_FAILED", err)
+				return
+			}
+			if converted {
+				ref := pppConversionRef(tenant, p.ID)
+				total := conv.Contingent + conv.Retirement
+				posted := false
+				if !refs[ref] {
+					if total > 0 {
+						d.openMemberAccounts(tenant, p.ID) // idempotent
+						if err := d.ledger.OpenAccount(ledger.Account{
+							ID: pppConversionSourceID(tenant), TenantID: tenant,
+							Name: "PPP to CPS conversion source " + tenant, Type: ledger.Liability, Currency: "NGN",
+						}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+							d.microMu.Unlock()
+							httpsrv.WriteError(w, http.StatusInternalServerError, "PPP_CONVERSION_POST_FAILED", err)
+							return
+						}
+						if _, err := d.ledger.Post(tenant, "PPP auto-conversion to CPS "+p.ID, ref, []ledger.Posting{
+							{AccountID: pppConversionSourceID(tenant), Debit: total},
+							{AccountID: rsa, Credit: total},
+						}); err != nil {
+							d.microMu.Unlock()
+							httpsrv.WriteError(w, http.StatusInternalServerError, "PPP_CONVERSION_POST_FAILED", err)
+							return
+						}
+						posted = true
+					}
+					refs[ref] = true
+				}
+				d.audit.Append(audit.Record{
+					TenantID: tenant, Actor: "scheduler", Action: "micropension.cps_converted",
+					EntityType: "micropension_account", EntityID: p.ID,
+					After: map[string]any{
+						"conversion": conv, "ledger_reference": ref, "ledger_entry_posted": posted,
+					},
+				})
+				conversions = append(conversions, map[string]any{
+					"member_id":        p.ID,
+					"contingent_kobo":  int64(conv.Contingent),
+					"retirement_kobo":  int64(conv.Retirement),
+					"converted_at":     conv.ConvertedAt,
+					"ledger_reference": ref,
+				})
+				convertedCount++
+			}
+		}
+		d.microMu.Unlock()
+	}
+	d.writeJob(w, tenant, "ppp-cps-conversion", started, map[string]any{
+		"as_of":                started,
+		"accounts_scanned":     scanned,
+		"remittances_recorded": marked,
+		"converted":            convertedCount,
+		"conversions":          conversions,
 	})
 }

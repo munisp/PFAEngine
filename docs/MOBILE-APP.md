@@ -23,11 +23,23 @@ lib/
     statement.dart        quarterly statement + holdings + QR verify code (FR-501)
     claims.dart           fast-track claim pack + benefit application submit
     funds.dart            glidepath status/election/registration + fund performance
-    family.dart           next-of-kin nominations (versioned)
+    family.dart           next-of-kin nominations (versioned) + G13 staleness nudge
     grow.dart             projection calculator, auto-escalation, round-ups
+    projection.dart       "Wetin my pension go be?" — slider/chips → sustainable
+                          monthly pension + widget-built bar chart (Wave 9)
+    topup.dart            instant PPP top-up: Paystack card / OPay USSD / NIP
+                          transfer + EFCC note at ₦5m+ (Wave 9)
+    transfer_tracking.dart RSA transfer milestone timeline + ETD countdown (Wave 9)
     support.dart          cases: raise, track SLA, CSAT rating
     updates.dart          category-filtered news feed, pinned first
 ```
+
+Dashboard (Wave 9): "All my pension money" card (naira RSA + legacy
+entitlements + NSITF credit + total; the FCY USD leg is shown separately in
+dollars and never converted) and, for diaspora members, a "My dollar
+account" card with the source account type (NRNOA/Domiciliary) and the NFIU
+reporting note. The one-view and FCY calls are best-effort: the cards hide
+silently when the member has no such legs.
 
 ## API client (`lib/api/client.dart`)
 
@@ -64,10 +76,15 @@ last in-memory state on errors (offline-first, PWA parity).
 ```
 flutter pub get
 flutter analyze
-flutter test            # 18 tests: API client unit + widget tests (mock gateway)
+flutter test            # 30 tests: API client unit + widget tests (mock gateway)
 flutter build apk --dart-define=API_BASE=https://gateway.example \
                     --dart-define=TENANT_ID=demo-pfa
 ```
+
+Wave 9 screens are driven against the member-svc contract
+(`retirement-projection`, `retirement-view`, `transfers/{id}/tracking`,
+`contributions/instant`, `fcy/balance`); see docs/MEMBER-CHANNELS.md for the
+cross-channel feature matrix (PWA / Flutter / WhatsApp / USSD).
 
 Known SDK note: Flutter 3.50 pre-release marks `package:flutter/material.dart`
 deprecated in favour of `package:material_ui/material_ui.dart` (info-level

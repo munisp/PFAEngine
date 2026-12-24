@@ -78,6 +78,18 @@ paths:
         - { name: employer, in: query, schema: { type: string } }
         - { name: period, in: query, schema: { type: string } }
       responses: { '201': { description: Reconciled and posted }, '422': { description: Schedule invalid } }
+  /v1/contributions/instant:
+    post:
+      summary: Instant PPP/VC top-up on a Nigerian collection rail (paystack → authorization_url, opay → ussd_code, nip → nip_instruction); PENDING until recon settlement; idempotent on idempotency_key; single lodgments capped at ₦5,000,000 (== ₦5m flagged efcc_reportable per the Jun-2024 VC circular); staff or OwnsRSA self-service
+      tags: [Contributions & Employers]
+      responses:
+        '201': { description: '{reference, rail, authorization_url | ussd_code | nip_instruction, status, efcc_reportable}' }
+        '400': { description: Bad body/rail/amount }
+        '403': { description: Not the member's own account }
+        '404': { description: Unknown member }
+        '422': { description: AMOUNT_CAP — single lodgment over ₦5,000,000 }
+        '502': { description: Rail upstream error }
+        '503': { description: RAIL_UNCONFIGURED — rail credentials not configured }
   /v1/recon/exceptions:
     get:
       summary: List unmatched remittances/suspense items with aging
@@ -142,6 +154,30 @@ paths:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses: { '200': { description: Balance }, '404': { description: Unknown member } }
+  /v1/members/{id}/retirement-projection:
+    get:
+      summary: Programmed-withdrawal sustainability simulator (G8) — sustainable monthly pension, depletion age, documented assumptions and year-by-year projection; staff or OwnsRSA self-service
+      tags: [Statements & Reporting]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: monthly_contrib_kobo, in: query, schema: { type: integer, format: int64 } }
+        - { name: years, in: query, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: '{sustainable_monthly_kobo, depletion_age, assumptions{real_return_bps, inflation_bps, life_expectancy_years}, projection: [{year, age, balance_kobo, annual_draw_kobo}]}' }
+        '400': { description: Bad years/monthly_contrib_kobo }
+        '403': { description: Not the member's own record }
+        '404': { description: Unknown member }
+        '422': { description: Member DOB missing/unparseable }
+  /v1/members/{id}/retirement-view:
+    get:
+      summary: Consolidated one-view (G10) — naira RSA + Fund VII FCY (USD, never converted, excluded from total) + legacy AES/CPFA/ABS entitlements + NSITF credit; staff or OwnsRSA self-service
+      tags: [Statements & Reporting]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: '{rsa: {balance_kobo, fund_id, fund_name}, fcy: {balance_cents, currency} | null, legacy: [{scheme, entitlement_kobo, note}], nsitf_credit_kobo, total_kobo, total_note}' }
+        '403': { description: Not the member's own record }
+        '404': { description: Unknown member }
   /v1/members/{id}/pin/ack:
     post:
       summary: Staff-gated PenCom RSA PIN acknowledgement (INT-01); idempotent ISSUED or FAILED-with-reason; {id} accepts RSA or person ID
@@ -323,6 +359,17 @@ paths:
       summary: Initiate RSA transfer (one per 365 days; PenCom RTS sync)
       tags: [Benefits & Transfers]
       responses: { '201': { description: Initiated }, '422': { description: 365-day rule } }
+  /v1/transfers/{id}/tracking:
+    get:
+      summary: Member-facing "where is my transfer?" — status, RTS quarter, Effective Transfer Date (FR-509) and milestones; staff or OwnsRSA self-service (proxied from transfer-svc; 503 RAIL_UNCONFIGURED when TRANSFER_SVC_URL unset)
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: '{transfer_id, status, quarter, etd, milestones: [{at, status, note}]}' }
+        '403': { description: Not the member's own transfer }
+        '404': { description: Transfer not found }
+        '503': { description: RAIL_UNCONFIGURED — transfer-svc URL not configured }
   /v1/funds/{id}/nav:
     get:
       summary: Query daily NAV per fund
@@ -1079,6 +1126,27 @@ paths:
         - { name: kind, in: query, schema: { type: string, enum: [daily, monthly], example: "daily" } }
         - { name: period, in: query, schema: { type: string, example: "2026-11-02 (daily) or 2026-11 (monthly)" } }
       responses: { '200': { description: "{job, started_at, summary} with the FCY-USD report + CSV" }, '400': { description: Bad kind/period }, '403': { description: Staff role required } }
+  /v1/jobs/seclend-mtm:
+    post:
+      summary: "Scheduler job: PenCom seclend/repo circular (Sep 2025) daily MTM + rate-reasonability confirmation; on breach posts the >=300% refund (Dr pfa-compensation-payable / Cr member-rsa) and mirrors to the WORM audit chain"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with confirmations + refund instructions" }, '403': { description: Staff role required }, '500': { description: Refund posting failed (retryable) } }
+  /v1/jobs/ppp-cps-conversion:
+    post:
+      summary: "Scheduler job: PPP Guidelines (Sep 2025) — records formal-sector remittances for PPP holders and auto-converts PPP accounts to the CPS after 1 month of remittances (idempotent)"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with remittances recorded + conversions" }, '403': { description: Staff role required } }
+  /v1/claims/{id}/pencom-decision:
+    post:
+      summary: "Record PenCom approval/rejection for an en-bloc (depleted-RSA) benefit claim (PRA 2014 s.8(2)); recorder must differ from the internal approver; approved claims proceed to payout"
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: Decision recorded; approved claims pay out }
+        '400': { description: PenCom reference required }
+        '403': { description: Dual-control violation }
+        '409': { description: Wrong claim state }
   /v1/geo/branches/nearest:
     get:
       summary: "Geo: nearest branches by lat/lng (PostGIS KNN, haversine fallback)"

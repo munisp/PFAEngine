@@ -1,6 +1,16 @@
 import 'package:flutter/material.dart';
 import '../api/client.dart';
 
+/// isNominationStale flags nominations due for re-confirmation (G13). The
+/// API exposes next_reconfirm_due (the ~12-month reconfirmation cycle) but
+/// no updated_at timestamp, so staleness is derived from the due date being
+/// in the past — documented limitation, not a contract change.
+bool isNominationStale(Map<String, dynamic> nomination) {
+  if (nomination['superseded'] == true) return false;
+  final due = DateTime.tryParse('${nomination['next_reconfirm_due'] ?? ''}');
+  return due != null && due.isBefore(DateTime.now());
+}
+
 /// Family screen: next-of-kin nominations (versioned, shares total 100%).
 class FamilyScreen extends StatefulWidget {
   final ApiClient api;
@@ -45,6 +55,19 @@ class _FamilyScreenState extends State<FamilyScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Next of kin')),
       body: ListView(padding: const EdgeInsets.all(16), children: [
+        if (nomination != null && isNominationStale(nomination!))
+          Card(
+            color: Theme.of(context).colorScheme.tertiaryContainer,
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(
+                'Your nominee details don pass 1 year — confirm say e '
+                'still correct.',
+                style: TextStyle(
+                    color: Theme.of(context).colorScheme.onTertiaryContainer),
+              ),
+            ),
+          ),
         if (nomination != null)
           Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,

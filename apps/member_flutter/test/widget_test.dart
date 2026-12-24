@@ -15,9 +15,9 @@ import 'package:pfaengine_member/theme/tenant_theme.dart';
 
 /// Mock gateway covering the routes the dashboard shell touches.
 MockClient gatewayMock() => MockClient((req) async {
-      http.Response json(Object body, [int status = 200]) => http.Response(
-          jsonEncode(body), status,
-          headers: {'content-type': 'application/json'});
+      http.Response json(Object body, [int status = 200]) =>
+          http.Response(jsonEncode(body), status,
+              headers: {'content-type': 'application/json'});
       switch (req.url.path) {
         case '/api/v1/members/m-1/balance':
           return json({'member_id': 'm-1', 'balance_kobo': 987650});
@@ -125,8 +125,8 @@ void main() {
         find.widgetWithText(TextField, 'Phone number'), '0803');
     // Invoke the button handler directly: the sandbox Flutter build is
     // missing the ink_sparkle shader asset that pointer taps trigger.
-    final button =
-        tester.widget<FilledButton>(find.widgetWithText(FilledButton, 'Sign in'));
+    final button = tester
+        .widget<FilledButton>(find.widgetWithText(FilledButton, 'Sign in'));
     button.onPressed!();
     await tester.pumpAndSettle();
     expect(find.textContaining('RSA not found'), findsOneWidget);
@@ -140,10 +140,15 @@ void main() {
     await tester.pumpAndSettle();
     // Drive the nav handler directly (sandbox build lacks the ink_sparkle
     // shader asset that pointer taps trigger).
-    tester.widget<NavigationBar>(find.byType(NavigationBar)).onDestinationSelected!(4);
+    tester
+        .widget<NavigationBar>(find.byType(NavigationBar))
+        .onDestinationSelected!(4);
+    await tester.pumpAndSettle();
+    // The More list grew in Wave 9 — scroll the entry into view first.
+    await tester.scrollUntilVisible(find.text('Statements'), 100,
+        scrollable: find.byType(Scrollable));
     await tester.pumpAndSettle();
     expect(find.text('Statements'), findsOneWidget);
-    expect(find.text('Sign out'), findsOneWidget);
 
     tester
         .widget<ListTile>(find.widgetWithText(ListTile, 'Statements'))

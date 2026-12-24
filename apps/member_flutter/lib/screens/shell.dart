@@ -9,8 +9,11 @@ import 'dashboard.dart';
 import 'family.dart';
 import 'funds.dart';
 import 'grow.dart';
+import 'projection.dart';
 import 'statement.dart';
 import 'support.dart';
+import 'topup.dart';
+import 'transfer_tracking.dart';
 import 'updates.dart';
 
 /// Tabbed main shell for the signed-in member. Primary tabs mirror the PWA
@@ -53,6 +56,12 @@ class _MainShellState extends State<MainShell> {
         session: widget.session,
         onSignOut: widget.onSignOut,
         entries: [
+          _MoreEntry(Icons.query_stats, 'Wetin my pension go be?',
+              () => _open(ProjectionScreen(api: widget.api, memberId: memberId))),
+          _MoreEntry(Icons.add_card, 'Top up my pension',
+              () => _open(TopUpScreen(api: widget.api, memberId: memberId))),
+          _MoreEntry(Icons.swap_horiz, 'Track my transfer',
+              () => _open(TransferTrackingScreen(api: widget.api))),
           _MoreEntry(Icons.receipt_long, 'Contributions',
               () => _open(ContributionsScreen(api: widget.api, memberId: memberId))),
           _MoreEntry(Icons.description, 'Statements',

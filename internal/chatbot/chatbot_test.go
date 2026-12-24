@@ -43,6 +43,23 @@ func TestClassifyMatrix(t *testing.T) {
 		{"what is my complaint status", IntentCaseStatus},
 		{"track my case", IntentCaseStatus},
 		{"I want to switch PFA", IntentTransferStatus},
+		// Wave 9: projection (en + pcm).
+		{"wetin my pension go be", IntentProjection},            // pidgin
+		{"how much I go collect every month", IntentProjection}, // pidgin
+		{"abeg project my pension for me", IntentProjection},
+		// Wave 9: transfer tracking (en + pcm).
+		{"where my transfer dey", IntentTransferStatus}, // pidgin
+		{"abeg wetin be my transfer status", IntentTransferStatus},
+		// Wave 9: one retirement view (en + pcm).
+		{"how much I get for all my pension", IntentOneView}, // pidgin
+		{"show me all my money", IntentOneView},
+		{"wetin be my total pension", IntentOneView}, // pidgin
+		{"everything wey I get", IntentOneView},      // pidgin
+		// Wave 9: instant top-up (en + pcm).
+		{"I wan top up my pension", IntentTopup}, // pidgin
+		{"how to add money to my pension", IntentTopup},
+		{"can I make a voluntary contribution", IntentTopup},
+		{"I want to do an instant contribution", IntentTopup},
 		{"hello there", IntentUnknown},
 		{"", IntentUnknown},
 	}
@@ -78,6 +95,10 @@ func TestUSSDMapping(t *testing.T) {
 		{IntentTransferStatus, "5"},
 		{IntentComplaint, "13"},
 		{IntentCaseStatus, "14"},
+		// Wave 9: menu capped at 14 items — one-view is served by the
+		// balance digit and top-up stays in-app/WhatsApp.
+		{IntentOneView, ""},
+		{IntentTopup, ""},
 		{IntentUnknown, ""},
 	}
 	for _, c := range cases {

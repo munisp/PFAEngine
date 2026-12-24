@@ -30,6 +30,11 @@ type Env struct {
 	Remita         *Remita
 	AfricasTalking *AfricasTalking
 	WhatsApp       *Client
+	// G9 instant top-up rails (see rails.go): fail-closed when
+	// unconfigured — Rails() omits them and the API answers 503.
+	Paystack *Paystack
+	OPay     *OPay
+	NIP      *NIP
 
 	// Warnings reports partial or invalid configuration (e.g. only one of a
 	// required credential pair set). Values are human-readable and never
@@ -65,6 +70,9 @@ func getenv(key, def string) string {
 //	Remita:            REMITA_MERCHANT_ID + REMITA_API_KEY
 //	Africa's Talking:  AT_API_KEY + AT_USERNAME
 //	WhatsApp:          WHATSAPP_ACCESS_TOKEN + WHATSAPP_PHONE_NUMBER_ID
+//	Paystack:          PAYSTACK_SECRET_KEY
+//	OPay:              OPAY_MERCHANT_ID + OPAY_SECRET_KEY
+//	NIP:               NIP_ACCOUNT_NUMBER + NIP_BANK_CODE
 func FromEnv() Env {
 	var e Env
 	warn := func(format string, args ...any) {
@@ -132,6 +140,33 @@ func FromEnv() Env {
 		warn("whatsapp: WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID must both be set — adapter disabled")
 	}
 
+	// Paystack (G9 instant VC/PPP top-ups): single secret key.
+	if key := os.Getenv("PAYSTACK_SECRET_KEY"); key != "" {
+		e.Paystack = &Paystack{SecretKey: key,
+			BaseURL: getenv("PAYSTACK_BASE_URL", DefaultPaystackBaseURL)}
+	}
+
+	// OPay (G9 USSD channel): merchant id + private key pair.
+	opayMerchant, opayKey := os.Getenv("OPAY_MERCHANT_ID"), os.Getenv("OPAY_SECRET_KEY")
+	switch {
+	case opayMerchant != "" && opayKey != "":
+		e.OPay = &OPay{MerchantID: opayMerchant, SecretKey: opayKey,
+			BaseURL: getenv("OPAY_BASE_URL", DefaultOPayBaseURL)}
+	case opayMerchant != "" || opayKey != "":
+		warn("opay: OPAY_MERCHANT_ID and OPAY_SECRET_KEY must both be set — adapter disabled")
+	}
+
+	// NIP (G9 NIBSS Instant Payment): the dedicated collection account.
+	nipAcct, nipBankCode := os.Getenv("NIP_ACCOUNT_NUMBER"), os.Getenv("NIP_BANK_CODE")
+	switch {
+	case nipAcct != "" && nipBankCode != "":
+		e.NIP = &NIP{AccountNumber: nipAcct, BankCode: nipBankCode,
+			BankName:    getenv("NIP_BANK_NAME", "NIP collection bank"),
+			AccountName: getenv("NIP_ACCOUNT_NAME", "PFA NIP collection")}
+	case nipAcct != "" || nipBankCode != "":
+		warn("nip: NIP_ACCOUNT_NUMBER and NIP_BANK_CODE must both be set — adapter disabled")
+	}
+
 	return e
 }
 
@@ -183,6 +218,15 @@ func (e Env) Summary() []string {
 	}
 	if e.WhatsApp != nil {
 		out = append(out, "whatsapp (messaging)")
+	}
+	if e.Paystack != nil {
+		out = append(out, "paystack (instant top-ups)")
+	}
+	if e.OPay != nil {
+		out = append(out, "opay (instant top-ups, ussd)")
+	}
+	if e.NIP != nil {
+		out = append(out, "nip (instant top-ups, bank transfer)")
 	}
 	return out
 }

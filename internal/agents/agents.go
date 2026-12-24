@@ -45,27 +45,48 @@ type Enrolment struct {
 	At       time.Time `json:"at"`
 }
 
-// Commission is one WORM commission ledger entry.
+// CommissionKind classifies WORM commission ledger entries.
+type CommissionKind string
+
+const (
+	// KindFlat is the legacy flat basis-point share of first-year
+	// originated contributions. Pre-G7 rows carry an empty kind, which
+	// readers must treat as KindFlat.
+	KindFlat CommissionKind = "FLAT_ORIGINATION"
+	// KindPerformanceBonus is the KPI-conditioned APA performance bonus
+	// (PenCom APA fee circular, Sep 2025) — see kpi.go.
+	KindPerformanceBonus CommissionKind = "APA_PERFORMANCE_BONUS"
+)
+
+// Commission is one WORM commission ledger entry. Entries are appended,
+// never mutated: KPI bonuses are new entries annexed to the measurement
+// period (KindPerformanceBonus), not adjustments to existing rows.
 type Commission struct {
-	ID           string     `json:"id"`
-	TenantID     string     `json:"tenant_id"`
-	AgentID      string     `json:"agent_id"`
-	Contribution money.Kobo `json:"contribution_kobo"`
-	Amount       money.Kobo `json:"amount_kobo"`
-	Period       string     `json:"period"`
-	At           time.Time  `json:"at"`
+	ID           string         `json:"id"`
+	TenantID     string         `json:"tenant_id"`
+	AgentID      string         `json:"agent_id"`
+	Kind         CommissionKind `json:"kind,omitempty"` // empty = KindFlat (legacy rows)
+	Contribution money.Kobo     `json:"contribution_kobo"`
+	Amount       money.Kobo     `json:"amount_kobo"`
+	Period       string         `json:"period"`
+	At           time.Time      `json:"at"`
 }
 
-// Engine holds agents, enrolments and the commission ledger.
+// Engine holds agents, enrolments, the commission ledger, the APA KPI
+// activity log (G7) and the KPI assessments derived from it.
 type Engine struct {
 	mu          sync.Mutex
 	agents      map[string]*Agent // tenantID|id
 	enrolments  []Enrolment
 	commissions []Commission
+	activities  []Activity
+	assessments map[string]*KPIAssessment // tenantID|agentID|period
 	seq         int
 }
 
-func NewEngine() *Engine { return &Engine{agents: map[string]*Agent{}} }
+func NewEngine() *Engine {
+	return &Engine{agents: map[string]*Agent{}, assessments: map[string]*KPIAssessment{}}
+}
 
 // Accredit registers an agent.
 func (e *Engine) Accredit(tenantID, name, phone, stateCode string, commissionBps int64, at time.Time) Agent {
@@ -138,7 +159,8 @@ func (e *Engine) PayCommission(tenantID, agentID string, contribution money.Kobo
 	}
 	e.seq++
 	c := Commission{ID: fmt.Sprintf("agc-%06d", e.seq), TenantID: tenantID, AgentID: agentID,
-		Contribution: contribution, Amount: contribution * money.Kobo(a.CommissionBps) / 10000,
+		Kind: KindFlat, Contribution: contribution,
+		Amount: contribution * money.Kobo(a.CommissionBps) / 10000,
 		Period: period, At: at}
 	e.commissions = append(e.commissions, c)
 	return c, nil

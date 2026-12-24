@@ -229,3 +229,46 @@ func TestMonitorRecordsAndRefunds(t *testing.T) {
 		t.Fatalf("refunds: %+v", got)
 	}
 }
+
+// TestMonitorConfirmationIDIdempotency covers the Wave-9 refund wiring:
+// a daily job re-submission keyed by ConfirmationID replays the ORIGINAL
+// outcome (deterministic "rfnd-<id>" instruction) and never double-emits.
+func TestMonitorConfirmationIDIdempotency(t *testing.T) {
+	m := NewMonitor(40, 40)
+	at := time.Date(2025, 10, 1, 9, 0, 0, 0, time.UTC)
+	breach := MTMConfirmation{ConfirmationID: "r2-2025-10-01", AgreementID: "r2", RSAID: "rsa-1",
+		TradePrice: money.NGN(100000), MarketPrice: money.NGN(101000),
+		TradeRateBps: 1900, MarketRateBps: 1900, ConfirmedAt: at}
+	clean := MTMConfirmation{ConfirmationID: "r1-2025-10-01", AgreementID: "r1",
+		TradePrice: money.NGN(100), MarketPrice: money.NGN(100),
+		TradeRateBps: 1900, MarketRateBps: 1900, ConfirmedAt: at}
+
+	ri1, breached1 := m.Record("t1", breach)
+	if !breached1 || ri1.ID != "rfnd-r2-2025-10-01" || ri1.Amount != money.NGN(3000) {
+		t.Fatalf("keyed breach must emit deterministic refund ID: %+v", ri1)
+	}
+	if _, b := m.Record("t1", clean); b {
+		t.Fatal("clean keyed confirmation must not breach")
+	}
+	// Replay of both: identical outcomes, nothing appended.
+	ri2, breached2 := m.Record("t1", breach)
+	if !breached2 || ri2 != ri1 {
+		t.Fatalf("breach replay must return the original instruction: %+v vs %+v", ri2, ri1)
+	}
+	if _, b := m.Record("t1", clean); b {
+		t.Fatal("clean replay must stay clean")
+	}
+	if got := m.Confirmations(); len(got) != 2 {
+		t.Fatalf("replays must not duplicate confirmations: %d", len(got))
+	}
+	if got := m.Refunds(); len(got) != 1 || got[0].ID != "rfnd-r2-2025-10-01" {
+		t.Fatalf("replays must not duplicate refunds: %+v", got)
+	}
+	// Unkeyed confirmations keep the legacy sequential IDs.
+	ri3, b3 := m.Record("t1", MTMConfirmation{AgreementID: "r3", RSAID: "rsa-9",
+		TradePrice: money.NGN(100000), MarketPrice: money.NGN(101000),
+		TradeRateBps: 1900, MarketRateBps: 1900, ConfirmedAt: at})
+	if !b3 || ri3.ID != "rfnd-000002" {
+		t.Fatalf("unkeyed breach must keep sequential IDs: %+v", ri3)
+	}
+}

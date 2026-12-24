@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/munisp/pfaengine/internal/death"
 	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
@@ -23,6 +24,13 @@ var (
 	ErrEarlyAccessRule     = errors.New("benefit: 25% access requires age 50+ and retirement from employment")
 	ErrInsufficientBalance = errors.New("benefit: member RSA balance insufficient for payout")
 	ErrScheduleExceeded    = errors.New("benefit: programmed withdrawal amount exceeds schedule")
+	// Wave 9 (G4 follow-up): depleted-RSA (en-bloc) payouts are NOT covered
+	// by the PenCom delegated-approvals circular (1 Jun 2025) — PRA 2014
+	// s.8(2) requires an explicit PenCom approval, recorded by staff under
+	// dual control, before the payout may be instructed.
+	ErrPenComApprovalRequired = errors.New("benefit: PenCom approval (PRA 2014 s.8(2)) required — payout would exhaust the RSA (en-bloc)")
+	ErrPenComDualControl      = errors.New("benefit: PenCom decision recorder must differ from the internal approver (dual control)")
+	ErrPenComRefRequired      = errors.New("benefit: PenCom decision reference is required")
 )
 
 // Payout clearing model (INT-05 money path):
@@ -95,6 +103,18 @@ type Claim struct {
 	SettleEntryID  string     `json:"settle_entry_id,omitempty"` // clearing-settlement entry
 	SubmittedAt    time.Time  `json:"submitted_at"`
 	DecidedAt      time.Time  `json:"decided_at,omitempty"`
+	// Wave 9 (G4 follow-up) PenCom gate for depleted-RSA (en-bloc) payouts
+	// (PRA 2014 s.8(2)): PenComRequired is set when InstructPayment detects
+	// the payout would exhaust the RSA; the payout then stays blocked until
+	// staff record PenCom's approval (reference + decision date; dual
+	// control: recorder != internal approver) via RecordPenComDecision.
+	// DEATH-type claims are exempt here — they carry their own PenCom stage
+	// in internal/death (the death engine gates payout before this service
+	// ever instructs it).
+	PenComRequired   bool      `json:"pencom_required,omitempty"`
+	PenComRef        string    `json:"pencom_ref,omitempty"`
+	PenComDecidedAt  time.Time `json:"pencom_decided_at,omitempty"`
+	PenComRecordedBy string    `json:"pencom_recorded_by,omitempty"`
 }
 
 type Service struct {
@@ -242,8 +262,29 @@ func (s *Service) InstructPayment(id, custodianRef string) error {
 			return fmt.Errorf("benefit: payout amount must be positive")
 		}
 		acct := RSAAccount(c.RSAID)
-		if bal := s.ledger.Balance(acct); bal < c.Amount {
+		bal := s.ledger.Balance(acct)
+		if bal < c.Amount {
 			return fmt.Errorf("%w: have %s, need %s", ErrInsufficientBalance, bal.Naira(), c.Amount.Naira())
+		}
+		// Wave 9 (G4 follow-up): en-bloc PenCom gate. A payout that would
+		// exhaust the RSA (amount >= live ledger balance, per the shared
+		// s.8(2) detector) is NOT delegated — it is blocked fail-closed
+		// until a staff-recorded PenCom approval clears it. DEATH-type
+		// claims are exempt: they pass the death engine's own PenCom stage
+		// (PENCOM_APPROVED) before this path ever runs.
+		if c.Type != Death && death.RequiresPenComApproval(c.Amount, bal) {
+			c.PenComRequired = true
+			persist.Save(s.sink, kindClaim, c.TenantID, c.ID, *c)
+			if c.PenComRef == "" {
+				return fmt.Errorf("%w (amount %s, RSA balance %s)", ErrPenComApprovalRequired, c.Amount.Naira(), bal.Naira())
+			}
+			// Defence in depth: the recorded approval must have been made by
+			// someone other than the internal approver (dual control is
+			// already enforced at record time; re-check in case DecidedBy
+			// changed after recording).
+			if c.PenComRecordedBy == c.DecidedBy {
+				return fmt.Errorf("%w: recorder %q approved the claim internally", ErrPenComDualControl, c.PenComRecordedBy)
+			}
 		}
 		if err := s.ensurePayoutAccounts(c.TenantID); err != nil {
 			return err
@@ -261,6 +302,60 @@ func (s *Service) InstructPayment(id, custodianRef string) error {
 	c.State = StatePaymentInstructed
 	persist.Save(s.sink, kindClaim, c.TenantID, c.ID, *c)
 	return nil
+}
+
+// RecordPenComDecision records PenCom's decision on a depleted-RSA
+// (en-bloc) claim (PRA 2014 s.8(2), Wave 9 G4 follow-up). It mirrors the
+// death-claim pattern: the claim must be internally APPROVED first, the
+// decision carries PenCom's reference and decision date, and dual control
+// requires the recorder to differ from the internal approver (DecidedBy).
+// An approval opens the payout gate (InstructPayment); a rejection moves
+// the claim to REJECTED (terminal). Idempotent: replaying the same
+// reference by the same recorder is a no-op read-back.
+func (s *Service) RecordPenComDecision(id, ref string, approved bool, decidedAt time.Time, recorder string) (*Claim, error) {
+	s.mu.Lock()
+	c, ok := s.claims[id]
+	if !ok {
+		s.mu.Unlock()
+		return nil, ErrNotFound
+	}
+	if c.State != StateApproved {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: PenCom decision requires an internally approved claim (state=%s)", ErrBadState, c.State)
+	}
+	if c.PenComRef != "" {
+		if c.PenComRef == ref && c.PenComRecordedBy == recorder {
+			cp := *c
+			s.mu.Unlock()
+			return &cp, nil // idempotent replay of the same decision
+		}
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: PenCom decision already recorded (ref %s)", ErrBadState, c.PenComRef)
+	}
+	if recorder == "" || recorder == c.DecidedBy {
+		s.mu.Unlock()
+		return nil, fmt.Errorf("%w: %q", ErrPenComDualControl, recorder)
+	}
+	if ref == "" {
+		s.mu.Unlock()
+		return nil, ErrPenComRefRequired
+	}
+	c.PenComRequired = true
+	c.PenComRef = ref
+	c.PenComDecidedAt = decidedAt
+	c.PenComRecordedBy = recorder
+	if !approved {
+		c.State = StateRejected
+		c.DecisionReason = "PenCom rejected the s.8(2) application (ref " + ref + ")"
+	}
+	snap := *c
+	persist.Save(s.sink, kindClaim, c.TenantID, c.ID, snap)
+	bus := s.bus
+	s.mu.Unlock()
+	if bus != nil {
+		bus.Publish(claimEvent(events.TopicClaimDecided, &snap, recorder))
+	}
+	return c, nil
 }
 
 // ConfirmPaid records the custodian payment evidence, moves the claim to

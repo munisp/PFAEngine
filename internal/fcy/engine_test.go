@@ -1,6 +1,7 @@
 package fcy
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -304,5 +305,101 @@ func TestEnginePersistenceRoundTrip(t *testing.T) {
 	// Restore tolerates foreign kinds.
 	if err := e2.Restore([]persist.Snapshot{{Kind: "other.kind", Payload: []byte(`{}`)}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestEarlyWithdrawalTaxPurePreview covers the Wave-9 withholding export:
+// the pure preview matches the tax the engine records on commit (so the
+// withholding ledger entry always reconciles gross = net + tax) and never
+// mutates the account.
+func TestEarlyWithdrawalTaxPurePreview(t *testing.T) {
+	opened := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	a := NewAccount(opened)
+	a.Contribute(100000, opened) // stamps FirstContributionAt
+	beforeJSON, _ := json.Marshal(a)
+
+	// Inside the 5-year window: 10% (100 permille).
+	at := opened.AddDate(0, 6, 0)
+	if got := EarlyWithdrawalTax(*a, 10000, at, 100); got != 1000 {
+		t.Fatalf("preview tax = %d, want 1000", got)
+	}
+	// Outside the window and with a non-positive rate: zero.
+	if got := EarlyWithdrawalTax(*a, 10000, opened.AddDate(5, 6, 1), 100); got != 0 {
+		t.Fatalf("preview tax outside window = %d, want 0", got)
+	}
+	if got := EarlyWithdrawalTax(*a, 10000, at, 0); got != 0 {
+		t.Fatalf("preview tax disabled rate = %d, want 0", got)
+	}
+	// Pure: no mutation.
+	afterJSON, _ := json.Marshal(a)
+	if string(afterJSON) != string(beforeJSON) {
+		t.Fatal("EarlyWithdrawalTax must not mutate the account")
+	}
+
+	// The engine's recorded tax equals the preview.
+	e := NewEngine()
+	if _, _, err := e.Open("t1", "mem-1", opened, Source{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Contribute("t1", "mem-1", 100000, opened, Source{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := e.Account("t1", "mem-1")
+	preview := EarlyWithdrawalTax(cur, 10000, at, 100)
+	_, tr, err := e.Withdraw("t1", "mem-1", 10000, at, 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.TaxCents != preview || tr.TaxCents != 1000 {
+		t.Fatalf("engine tax %d must equal preview %d", tr.TaxCents, preview)
+	}
+}
+
+// TestLinkTaxLedgerRef covers the Wave-9 withholding link: the remittance
+// record binds the withholding ledger entry reference, idempotently, and
+// the link survives snapshot restore.
+func TestLinkTaxLedgerRef(t *testing.T) {
+	e := NewEngine()
+	sink := newFakeSink()
+	e.AttachSink(sink)
+	opened := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, _, err := e.Open("t1", "mem-1", opened, Source{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Contribute("t1", "mem-1", 100000, opened, Source{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	at := opened.AddDate(0, 6, 0)
+	_, tr, err := e.Withdraw("t1", "mem-1", 10000, at, 100, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := "fcy:t1|mem-1|tx-1"
+	if err := e.LinkTaxLedgerRef("t1", "mem-1", tr.ID, ref); err != nil {
+		t.Fatal(err)
+	}
+	// Idempotent relink with the same reference.
+	if err := e.LinkTaxLedgerRef("t1", "mem-1", tr.ID, ref); err != nil {
+		t.Fatalf("relink must be a no-op: %v", err)
+	}
+	a, _ := e.Account("t1", "mem-1")
+	if a.TaxRemittances[0].LedgerRef != ref {
+		t.Fatalf("ledger ref not linked: %+v", a.TaxRemittances[0])
+	}
+	// Unknown records fail closed.
+	if err := e.LinkTaxLedgerRef("t1", "mem-1", "ghost", ref); !errors.Is(err, ErrNoTaxRemittance) {
+		t.Fatalf("ghost link = %v, want ErrNoTaxRemittance", err)
+	}
+	if err := e.LinkTaxLedgerRef("t1", "ghost", tr.ID, ref); !errors.Is(err, ErrNoAccount) {
+		t.Fatalf("ghost account link = %v, want ErrNoAccount", err)
+	}
+	// The link survives restore.
+	e2 := NewEngine()
+	if err := e2.Restore(sink.snapshots()); err != nil {
+		t.Fatal(err)
+	}
+	a2, _ := e2.Account("t1", "mem-1")
+	if len(a2.TaxRemittances) != 1 || a2.TaxRemittances[0].LedgerRef != ref {
+		t.Fatalf("restored link lost: %+v", a2.TaxRemittances)
 	}
 }

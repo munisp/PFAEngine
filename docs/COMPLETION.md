@@ -57,7 +57,14 @@ Verification: `go vet` clean, `go build` clean, **41/41 Go test packages pass**,
   (Sep-2025 PPP Guidelines), 3-month seasoning anchored at account
   opening, weekly contingent cadence, supplementary formal-sector
   contributions, auto-conversion to CPS after 1 month of formal-sector
-  remittances.
+  remittances. **Wave 9 wiring**: member-svc opens accounts via
+  `micropension.Open(time.Now())` (seasoning anchored at opening), and the
+  staff-gated job `POST /api/v1/jobs/ppp-cps-conversion` records
+  formal-sector remittances observed on the CPS contribution posting path
+  (employer-schedule `contrib:` journal entries crediting the PPP holder's
+  RSA) and auto-converts due accounts — crediting the member's CPS RSA in
+  one idempotent posting (`ppp-cps-conversion:{tenant}|{memberID}`,
+  Dr `ppp-conversion-source:{tenant}` / Cr `member-rsa:{memberID}`).
 - Voluntary contributions (internal/vc, FR-505/BR-18): 50/50 split;
   post-2025-09-01 lodgments deemed PPP sub-balances (3-month seasoning),
   pre-cutover lodgments grandfathered (1-year contingent lock, <5-year

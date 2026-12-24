@@ -8,6 +8,16 @@ interface Props { api: Api; session: Session; locale: Locale }
 
 const empty: Beneficiary = { name: '', relationship: '', phone: '', share_bps: 10000 }
 
+// isStale flags nominations due for re-confirmation. The API exposes
+// next_reconfirm_due (G13 reconfirmation cycle, ~12 months) but no
+// updated_at timestamp, so staleness is derived from the due date being
+// in the past — documented limitation, not a contract change.
+export function isStale(n: Nomination): boolean {
+  if (n.superseded) return false
+  const due = Date.parse(n.next_reconfirm_due)
+  return !Number.isNaN(due) && due < Date.now()
+}
+
 // Family: versioned next-of-kin nominations (WORM history; shares must total 100%).
 export default function Family({ api, session, locale }: Props) {
   const [nomination, setNomination] = useState<Nomination | null>(null)
@@ -38,6 +48,9 @@ export default function Family({ api, session, locale }: Props) {
   return (
     <main className="view">
       <h2>{t(locale, 'family.title')}</h2>
+      {nomination && isStale(nomination) && (
+        <p className="banner" role="alert">{t(locale, 'family.stale_nudge')}</p>
+      )}
       {nomination && (
         <section className="card">
           <h3>{t(locale, 'family.current')} (v{nomination.version})</h3>

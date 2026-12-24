@@ -289,15 +289,22 @@ const RefundMultiplePct = 300
 // MTMConfirmation is the daily mark-to-market confirmation for one repo /
 // sec-lending agreement: the price and rate the fund transacted at versus
 // the independent daily mark, plus the rate-reasonability inputs.
+// ConfirmationID is the caller-supplied idempotency key (Wave 9 refund
+// wiring): when set, Monitor.Record treats a repeated submission of the
+// same ID as an idempotent replay (returning the original outcome without
+// appending a duplicate), and the refund instruction it emits carries the
+// deterministic ID "rfnd-<ConfirmationID>" so the ledger posting layer
+// keys its idempotency reference on it (seclend-refund:{tenant}|{id}).
 type MTMConfirmation struct {
-	AgreementID   string     `json:"agreement_id"`
-	RSAID         string     `json:"rsa_id"` // affected RSA (empty = fund-level)
-	Counterparty  string     `json:"counterparty"`
-	TradePrice    money.Kobo `json:"trade_price_kobo"`  // price the fund dealt at
-	MarketPrice   money.Kobo `json:"market_price_kobo"` // independent daily mark
-	TradeRateBps  int64      `json:"trade_rate_bps"`
-	MarketRateBps int64      `json:"market_rate_bps"`
-	ConfirmedAt   time.Time  `json:"confirmed_at"`
+	ConfirmationID string     `json:"confirmation_id,omitempty"`
+	AgreementID    string     `json:"agreement_id"`
+	RSAID          string     `json:"rsa_id"` // affected RSA (empty = fund-level)
+	Counterparty   string     `json:"counterparty"`
+	TradePrice     money.Kobo `json:"trade_price_kobo"`  // price the fund dealt at
+	MarketPrice    money.Kobo `json:"market_price_kobo"` // independent daily mark
+	TradeRateBps   int64      `json:"trade_rate_bps"`
+	MarketRateBps  int64      `json:"market_rate_bps"`
+	ConfirmedAt    time.Time  `json:"confirmed_at"`
 }
 
 // PriceDifferential is the amount the fund was disadvantaged: the positive
@@ -388,25 +395,54 @@ type Monitor struct {
 	seq           int
 	confirmations []MTMConfirmation
 	refunds       []RefundInstruction
+	// seen maps a caller-supplied ConfirmationID to the refund outcome
+	// index (into refunds), or -1 when the confirmation did not breach.
+	// It powers idempotent replay of daily job re-submissions (Wave 9).
+	seen map[string]int
 }
 
 // NewMonitor builds a Monitor with the price and rate tolerances (bps).
 func NewMonitor(priceTolBps, rateTolBps int64) *Monitor {
-	return &Monitor{priceTolBps: priceTolBps, rateTolBps: rateTolBps}
+	return &Monitor{priceTolBps: priceTolBps, rateTolBps: rateTolBps, seen: map[string]int{}}
 }
 
 // Record stores the daily confirmation and assesses it. On breach it
-// appends a RefundInstruction (IDs rfnd-000001…) and returns it with
-// breached=true. The refund is NOT posted to any ledger — see
-// RefundInstruction for the wiring point.
+// appends a RefundInstruction and returns it with breached=true. The
+// refund is NOT posted to any ledger — see RefundInstruction for the
+// wiring point.
+//
+// Idempotency (Wave 9 refund wiring): a confirmation carrying a
+// ConfirmationID is deduplicated — a replay returns the ORIGINAL outcome
+// (the same RefundInstruction, or breached=false) without appending
+// duplicates, so a re-run of the daily job never double-emits. Breach
+// instruction IDs are "rfnd-<ConfirmationID>" when the caller keys the
+// confirmation, else sequential rfnd-000001….
 func (m *Monitor) Record(tenantID string, c MTMConfirmation) (ri RefundInstruction, breached bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if c.ConfirmationID != "" {
+		if idx, ok := m.seen[c.ConfirmationID]; ok {
+			if idx < 0 {
+				return RefundInstruction{}, false
+			}
+			return m.refunds[idx], true // idempotent replay
+		}
+	}
+	id := fmt.Sprintf("rfnd-%06d", m.seq+1)
+	if c.ConfirmationID != "" {
+		id = "rfnd-" + c.ConfirmationID
+	}
 	m.confirmations = append(m.confirmations, c)
-	ri, breached = AssessMTM(tenantID, fmt.Sprintf("rfnd-%06d", m.seq+1), c, m.priceTolBps, m.rateTolBps)
+	ri, breached = AssessMTM(tenantID, id, c, m.priceTolBps, m.rateTolBps)
+	if c.ConfirmationID != "" {
+		m.seen[c.ConfirmationID] = -1
+	}
 	if breached {
 		m.seq++
 		m.refunds = append(m.refunds, ri)
+		if c.ConfirmationID != "" {
+			m.seen[c.ConfirmationID] = len(m.refunds) - 1
+		}
 	}
 	return ri, breached
 }

@@ -876,6 +876,12 @@ var apiRoutes = []routeEntry{
 	{"POST", "/api/v1/jobs/penalties-accrue", func(d *deps) http.HandlerFunc { return d.jobPenaltiesAccrue }},
 	// Wave 8: PenCom Sep-2025 FCY guidelines — daily/monthly USD rendition.
 	{"POST", "/api/v1/jobs/fcy-usd-report", func(d *deps) http.HandlerFunc { return d.jobFCYUSDReport }},
+	// Wave 9 (G5 follow-up): daily seclend/repo MTM confirmations + 300%
+	// breach refunds (Sep-2025 circular rules (d)/(e)).
+	{"POST", "/api/v1/jobs/seclend-mtm", func(d *deps) http.HandlerFunc { return d.jobSecLendMTM }},
+	// Wave 9 (G1 follow-up): PPP auto-conversion to the CPS after 1 month
+	// of formal-sector remittances (Sep-2025 PPP Guidelines).
+	{"POST", "/api/v1/jobs/ppp-cps-conversion", func(d *deps) http.HandlerFunc { return d.jobPPPCPSConversion }},
 	// Gap 10: pricing product surface + distribution partner network.
 	{"GET", "/api/v1/pricing/catalog", func(d *deps) http.HandlerFunc { return d.pricingCatalog }},
 	{"POST", "/api/v1/pricing/quote", func(d *deps) http.HandlerFunc { return d.pricingQuote }},
@@ -893,6 +899,13 @@ var apiRoutes = []routeEntry{
 	{"GET", "/api/v1/geo/coverage", func(d *deps) http.HandlerFunc { return d.geoCoverage }},
 	// Channels: Africa's Talking USSD callback (INT-08, BR-09 parity; docs/USSD.md).
 	{"POST", "/api/v1/ussd/callback", func(d *deps) http.HandlerFunc { return d.ussdCallback }},
+	// Wave 9 (Track C): member-facing self-service — G8 programmed-withdrawal
+	// projection, G10 consolidated retirement view, G14 transfer tracking,
+	// G9 instant PPP/VC top-up rails (docs/PROJECTION.md, docs/RAILS.md).
+	{"GET", "/api/v1/members/{id}/retirement-projection", func(d *deps) http.HandlerFunc { return d.retirementProjection }},
+	{"GET", "/api/v1/members/{id}/retirement-view", func(d *deps) http.HandlerFunc { return d.retirementView }},
+	{"GET", "/api/v1/transfers/{id}/tracking", func(d *deps) http.HandlerFunc { return d.transferTracking }},
+	{"POST", "/api/v1/contributions/instant", func(d *deps) http.HandlerFunc { return d.instantTopup }},
 }
 
 // Routes returns the registered route table as "METHOD /path" strings for

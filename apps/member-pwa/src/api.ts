@@ -185,6 +185,27 @@ export class Api {
     return this.req<{ contributions: DiasporaContribution[]; total_kobo: number }>('GET', `/api/v1/diaspora/contributions?rsa_id=${encodeURIComponent(rsaId)}`);
   }
 
+  // ---- Wave 9: retirement journeys (projection, one-view, transfers, instant top-up, FCY) ----
+  retirementProjection(memberId: string, monthlyContribKobo: number, years: number) {
+    const q = `?monthly_contrib_kobo=${monthlyContribKobo}&years=${years}`;
+    return this.req<RetirementProjection>(
+      'GET',
+      `/api/v1/members/${encodeURIComponent(memberId)}/retirement-projection${q}`,
+    );
+  }
+  retirementView(memberId: string) {
+    return this.req<RetirementView>('GET', `/api/v1/members/${encodeURIComponent(memberId)}/retirement-view`);
+  }
+  transferTracking(transferId: string) {
+    return this.req<TransferTracking>('GET', `/api/v1/transfers/${encodeURIComponent(transferId)}/tracking`);
+  }
+  instantContribution(input: InstantContributionRequest) {
+    return this.req<InstantContributionResult>('POST', '/api/v1/contributions/instant', input);
+  }
+  fcyBalance(memberId: string) {
+    return this.req<FcyBalance>('GET', `/api/v1/members/${encodeURIComponent(memberId)}/fcy/balance`);
+  }
+
   // ---- Tranche 20: case management + CRM (member self-service) ----
   myCases(memberId: string) {
     return this.req<{ cases: MemberCase[] }>('GET', `/api/v1/members/${encodeURIComponent(memberId)}/cases`);
@@ -277,6 +298,112 @@ export interface MemberCase {
 /** formatNaira renders integer kobo as ₦ currency (no floats in the API). */
 export const formatNaira = (kobo: number): string =>
   new Intl.NumberFormat('en-NG', { style: 'currency', currency: 'NGN' }).format(kobo / 100);
+
+/** formatUsd renders integer cents as $ currency. FCY balances are NEVER
+    converted to naira — the member's dollar account is shown as-is. */
+export const formatUsd = (cents: number): string =>
+  new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(cents / 100);
+
+// ---- Wave 9 types (backend contract, Track C) ----
+
+/** RetirementProjection answers "wetin my pension go be?" — a sustainable
+    monthly draw plus the year-by-year glide path. */
+export interface RetirementProjection {
+  sustainable_monthly_kobo: number;
+  depletion_age: number;
+  assumptions: {
+    real_return_bps: number;
+    inflation_bps: number;
+    life_expectancy_years: number;
+  };
+  projection: ProjectionYear[] | null;
+}
+
+export interface ProjectionYear {
+  year: number;
+  age: number;
+  balance_kobo: number;
+  annual_draw_kobo: number;
+}
+
+/** RetirementView is the "one retirement view": naira RSA, FCY dollars
+    (never converted), legacy entitlements and the NSITF credit. */
+export interface RetirementView {
+  rsa: { balance_kobo: number; fund_id: string; fund_name: string };
+  fcy: { balance_cents: number; currency: string } | null;
+  legacy: { scheme: string; entitlement_kobo: number; note: string }[] | null;
+  nsitf_credit_kobo: number;
+  total_kobo: number;
+  total_note: string;
+}
+
+/** TransferTracking is the milestone timeline for an RSA transfer window. */
+export interface TransferTracking {
+  transfer_id: string;
+  status: string;
+  quarter: string;
+  etd: string;
+  milestones: TransferMilestone[] | null;
+}
+
+export interface TransferMilestone {
+  at: string;
+  status: string;
+  note: string;
+}
+
+export type InstantRail = 'paystack' | 'opay' | 'nip';
+
+export interface InstantContributionRequest {
+  member_id: string;
+  amount_kobo: number;
+  rail: InstantRail;
+}
+
+/** NipInstruction is the structured NIP bank-transfer instruction
+    (internal/vendors NIPInstruction). The member transfers from their bank
+    app; the session id goes in the transfer narration for recon. */
+export interface NipInstruction {
+  bank_name: string;
+  bank_code: string;
+  account_number: string;
+  account_name: string;
+  amount_kobo: number;
+  session_id?: string;
+}
+
+/** InstantContributionResult: exactly one of authorization_url (Paystack),
+    ussd_code (OPay) or nip_instruction (bank transfer) is set. EFCC-
+    reportable when the amount is ₦5,000,000 or more. The backend renders
+    nip_instruction as the structured NipInstruction object; a plain string
+    is tolerated for older deployments. */
+export interface InstantContributionResult {
+  reference: string;
+  rail: InstantRail;
+  authorization_url?: string;
+  ussd_code?: string;
+  nip_instruction?: string | NipInstruction;
+  status: string;
+  efcc_reportable?: boolean;
+}
+
+/** FcyBalance is the diaspora member's USD (FCY / Fund VII) position.
+    Matches cmd/member-svc fcyBalance: account view + ledger projection,
+    all integer USD cents. Dollars are NEVER converted to naira. */
+export interface FcyAccount {
+  member_id: string;
+  currency: string; // "USD"
+  retirement_cents: number;
+  contingent_cents: number;
+  total_cents: number;
+  source_type: string; // "NRNOA" | "DOMICILIARY"
+  nfiu_threshold_cents: number;
+}
+
+export interface FcyBalance {
+  account: FcyAccount;
+  ledger_balance_cents: number;
+}
 
 // ---- Tranche 19 types (exact Go handler contracts) ----
 export interface AdvisoryProjection {

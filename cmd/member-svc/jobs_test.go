@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/httpsrv"
+	"github.com/munisp/pfaengine/internal/ledger"
+	"github.com/munisp/pfaengine/internal/micropension"
 	"github.com/munisp/pfaengine/internal/money"
 )
 
@@ -302,5 +305,201 @@ func TestJobRetireeCampaignExecutorModes(t *testing.T) {
 	}
 	if sum.Executor != "workflow-callback" || sum.WorkflowID != "" || sum.SuspendedCount != 0 {
 		t.Fatalf("executor-marker run = %+v", sum)
+	}
+}
+
+// doJobBody calls a job route in dev mode with a JSON body and actor role.
+func doJobBody(t *testing.T, h http.Handler, path, role, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(httpsrv.TenantHeader, "t1")
+	if role != "" {
+		req.Header.Set("X-Actor-Role", role)
+	}
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	return rr
+}
+
+// TestJobSecLendMTMRoute covers the Wave-9 G5 follow-up: the daily MTM job
+// records confirmations, emits the >=300% breach refund, posts it
+// Dr pfa-compensation-payable / Cr member-rsa via the shared ledger,
+// mirrors it into the WORM audit chain, and replays idempotently.
+func TestJobSecLendMTMRoute(t *testing.T) {
+	d := newTestDeps()
+	h := d.handler()
+
+	// Staff-gated.
+	if rr := doJobBody(t, h, "/api/v1/jobs/seclend-mtm", "", `{}`); rr.Code != http.StatusForbidden {
+		t.Fatalf("unstaffed seclend-mtm = %d, want 403", rr.Code)
+	}
+
+	member := d.members.CreatePerson("t1", "Sec Lend", "1990-01-01", "+2348000000007", "sl@example.ng")
+	d.openMemberAccounts("t1", member.ID)
+
+	body := fmt.Sprintf(`{"confirmations":[
+		{"confirmation_id":"mtm-jobtest-clean","agreement_id":"repo-clean","rsa_id":%q,
+		 "counterparty":"pdmm-1","trade_price_kobo":10000000,"market_price_kobo":10000000,
+		 "trade_rate_bps":1900,"market_rate_bps":1900},
+		{"confirmation_id":"mtm-jobtest-breach","agreement_id":"repo-breach","rsa_id":%q,
+		 "counterparty":"pdmm-1","trade_price_kobo":10000000,"market_price_kobo":10100000,
+		 "trade_rate_bps":1900,"market_rate_bps":1900}
+	]}`, member.ID, member.ID)
+
+	rr := doJobBody(t, h, "/api/v1/jobs/seclend-mtm", "STAFF", body)
+	env := decodeJob(t, rr)
+	if env.Job != "seclend-mtm" {
+		t.Fatalf("job = %q", env.Job)
+	}
+	var sum struct {
+		Recorded    int `json:"recorded"`
+		Breaches    int `json:"breaches"`
+		Posted      int `json:"refunds_posted"`
+		Duplicate   int `json:"refunds_duplicate"`
+		RefundCount []struct {
+			InstructionID string `json:"instruction_id"`
+			AmountKobo    int64  `json:"amount_kobo"`
+			LedgerPosted  bool   `json:"ledger_entry_posted"`
+			LedgerRef     string `json:"ledger_reference"`
+		} `json:"refunds"`
+	}
+	if err := json.Unmarshal(env.Summary, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.Recorded != 2 || sum.Breaches != 1 || sum.Posted != 1 || sum.Duplicate != 0 {
+		t.Fatalf("summary = %+v", sum)
+	}
+	// Refund = 300% x ₦1,000.00 price diff = ₦3,000.00 = 300,000 kobo.
+	want := int64(money.NGN(3000))
+	if len(sum.RefundCount) != 1 || sum.RefundCount[0].AmountKobo != want || !sum.RefundCount[0].LedgerPosted {
+		t.Fatalf("refund = %+v, want amount %d posted", sum.RefundCount, want)
+	}
+	if got := d.ledger.Balance(rsaAccount(member.ID)); int64(got) != want {
+		t.Fatalf("member RSA = %d, want refund %d credited", int64(got), want)
+	}
+	if got := d.ledger.Balance(pfaCompensationPayableID("t1")); int64(got) != -want {
+		t.Fatalf("compensation payable = %d, want %d (PFA-funded)", int64(got), -want)
+	}
+	// WORM audit chain mirror.
+	foundAudit := false
+	for _, e := range d.audit.Events() {
+		if e.Action == "seclend.refund_instruction" && e.EntityID == "rfnd-mtm-jobtest-breach" {
+			foundAudit = true
+		}
+	}
+	if !foundAudit {
+		t.Fatal("refund instruction must be mirrored into the audit chain")
+	}
+
+	// Replay: same body — the monitor dedupes the keyed confirmations and
+	// the ledger reference dedupes the posting; nothing double-posts.
+	rr = doJobBody(t, h, "/api/v1/jobs/seclend-mtm", "STAFF", body)
+	env = decodeJob(t, rr)
+	if err := json.Unmarshal(env.Summary, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.Posted != 0 || sum.Duplicate != 1 {
+		t.Fatalf("replay summary = %+v, want 0 posted / 1 duplicate", sum)
+	}
+	if got := d.ledger.Balance(rsaAccount(member.ID)); int64(got) != want {
+		t.Fatalf("replay must not double-refund: member RSA = %d", int64(got))
+	}
+}
+
+// TestJobPPPCPSConversionRoute covers the Wave-9 G1 follow-up: the
+// periodic job records formal-sector remittances observed on the CPS
+// contribution posting path (employer-schedule "contrib:" journal) and
+// auto-converts PPP accounts due (1 month of formal remittances), crediting
+// the member's CPS RSA in one idempotent posting.
+func TestJobPPPCPSConversionRoute(t *testing.T) {
+	d := newTestDeps()
+	h := d.handler()
+
+	// Staff-gated.
+	if rr := doJob(t, h, "/api/v1/jobs/ppp-cps-conversion", ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("unstaffed ppp-cps-conversion = %d, want 403", rr.Code)
+	}
+
+	member := d.members.CreatePerson("t1", "Pip Holder", "1988-03-01", "+2348000000008", "ppp@example.ng")
+	d.openMemberAccounts("t1", member.ID)
+	// PPP account opened now (Sep-2025 anchor), funded with ₦100,000.00.
+	acct := micropension.Open(time.Now().UTC())
+	acct.Contribute(money.NGN(100000), time.Now().UTC())
+	d.micro[member.ID] = acct
+
+	// A formal-sector employer schedule posts to the member's RSA
+	// (the CPS contribution posting path; idempotency ref "contrib:…").
+	contribRef := "contrib:t1|emp-1|2026-11|" + member.ID + "|50000000"
+	if _, err := d.ledger.Post("t1", "contribution 2026-11", contribRef, []ledger.Posting{
+		{AccountID: "custody-cash", Debit: money.NGN(500000)},
+		{AccountID: rsaAccount(member.ID), Credit: money.NGN(500000)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1: the remittance is observed but the 1-month clock just started
+	// — recorded, not yet converted.
+	rr := doJob(t, h, "/api/v1/jobs/ppp-cps-conversion", "STAFF")
+	env := decodeJob(t, rr)
+	var sum struct {
+		Scanned     int              `json:"accounts_scanned"`
+		Marked      int              `json:"remittances_recorded"`
+		Converted   int              `json:"converted"`
+		Conversions []map[string]any `json:"conversions"`
+	}
+	if err := json.Unmarshal(env.Summary, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.Scanned != 1 || sum.Marked != 1 || sum.Converted != 0 {
+		t.Fatalf("run 1 = %+v, want scanned=1 marked=1 converted=0", sum)
+	}
+	if acct.FormalRemittanceSince.IsZero() || acct.ConvertedToCPS {
+		t.Fatalf("account after run 1: %+v", acct)
+	}
+
+	// Backdate the formal remittance by 2 months (the job keeps the
+	// earliest observation — this simulates an older employer schedule).
+	acct.RecordFormalRemittance(time.Now().UTC().AddDate(0, -2, 0))
+
+	// Run 2: due — the account converts and the CPS RSA is credited.
+	rr = doJob(t, h, "/api/v1/jobs/ppp-cps-conversion", "STAFF")
+	env = decodeJob(t, rr)
+	if err := json.Unmarshal(env.Summary, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.Converted != 1 || len(sum.Conversions) != 1 {
+		t.Fatalf("run 2 = %+v, want 1 conversion", sum)
+	}
+	// Member RSA = employer contribution + converted PPP balances.
+	want := money.NGN(500000) + money.NGN(100000)
+	if got := d.ledger.Balance(rsaAccount(member.ID)); got != want {
+		t.Fatalf("member RSA = %s, want %s (contribution + converted PPP)", got.Naira(), want.Naira())
+	}
+	if !acct.ConvertedToCPS || acct.Contingent != 0 || acct.Retirement != 0 {
+		t.Fatalf("account must be converted and zeroed: %+v", acct)
+	}
+	// WORM audit mirror.
+	foundAudit := false
+	for _, e := range d.audit.Events() {
+		if e.Action == "micropension.cps_converted" && e.EntityID == member.ID {
+			foundAudit = true
+		}
+	}
+	if !foundAudit {
+		t.Fatal("conversion must be mirrored into the audit chain")
+	}
+
+	// Run 3 (replay): already converted — no double credit.
+	rr = doJob(t, h, "/api/v1/jobs/ppp-cps-conversion", "STAFF")
+	env = decodeJob(t, rr)
+	if err := json.Unmarshal(env.Summary, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.Converted != 0 {
+		t.Fatalf("replay = %+v, want 0 conversions", sum)
+	}
+	if got := d.ledger.Balance(rsaAccount(member.ID)); got != want {
+		t.Fatalf("replay must not double-credit: member RSA = %s", got.Naira())
 	}
 }

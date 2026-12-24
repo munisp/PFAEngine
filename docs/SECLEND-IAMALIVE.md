@@ -16,18 +16,35 @@ now carries the Sep-2025 circular's controls:
 | (d) PDMM-only counterparties + daily MTM/rate checks | `PDMMRegistry` (`Register`/`Deregister`/`ValidateCounterparty` → `NON_PDMM_COUNTERPARTY`); `MTMConfirmation`, `AssessMTM`, `Monitor.Record` | `Monitor` records every daily confirmation and assesses price tolerance (bps of the independent mark) + rate-reasonability (bps deviation) |
 | (e) Breach ⇒ PFA refunds the RSA ≥300% of the price differential | `RefundInstruction`, `RefundMultiplePct` = 300 | `Amount = max(0, MarketPrice−TradePrice) × 300%` computed with `money.MulKobo(diff, 300, 100)` (exact integer ×3). A pure rate breach with no price differential still emits a zero-amount instruction so the breach is never silent |
 
-### Refund-instruction wiring point (for lead / service layer)
+### Refund-instruction wiring (Wave 9 — done in cmd/member-svc)
 
 `Monitor.Record(tenantID, confirmation)` returns `(RefundInstruction, bool)`.
-The engine deliberately never posts to the ledger. The calling route/job
-(investment service) must, on `breached == true`:
+The engine deliberately never posts to the ledger. **Wave 9 wired the
+refund** in `cmd/member-svc/jobs.go` via the staff-gated job route
+`POST /api/v1/jobs/seclend-mtm`:
 
-1. Post the refund as a double-entry: **Dr PFA compensation payable / Cr
-   member RSA** via `internal/ledger` (same pattern as penalty credits,
-   FR-501).
-2. Mirror the `RefundInstruction` into the WORM audit chain (NFR-05) — the
-   record is JSON-tagged for exactly this.
-3. Emit a notification to the affected RSA when `RSAID != ""` (FR-503).
+1. On `breached == true` the job posts the refund as a double-entry
+   **Dr `pfa-compensation-payable:{tenant}` / Cr `member-rsa:{rsaID}`**
+   via the shared ledger (`d.ledger`), idempotent on the deterministic
+   reference `seclend-refund:{tenant}|{instructionID}` — the journal is
+   the idempotency store, so a replayed job never double-refunds.
+2. Every breach instruction is mirrored into the WORM audit chain
+   (`d.audit.Append`, action `seclend.refund_instruction`, NFR-05) —
+   including zero-amount (pure rate-breach) and fund-level (no RSA)
+   instructions, so a breach is never silent; those are audit-only and do
+   not post to the ledger.
+3. Idempotency keys: each confirmation carries a `confirmation_id`
+   (default `{agreement_id}-{confirmed date}`); `Monitor.Record` dedupes
+   keyed replays and emits the deterministic instruction ID
+   `rfnd-<confirmation_id>`, so a re-run of the daily job replays the
+   original outcome end to end.
+4. Tolerances are env-configurable: `SECLEND_PRICE_TOL_BPS` (default 50)
+   and `SECLEND_RATE_TOL_BPS` (default 25).
+5. Fail-closed: a ledger posting failure aborts the run with
+   `500 REFUND_POST_FAILED`; the unposted refund has no ledger reference
+   and is retried on the next run.
+6. Remaining follow-up: emit a notification to the affected RSA when
+   `RSAID != ""` (FR-503) — the notify seam is another track's scope.
 
 ## G6 — "I Am Alive" circular, effective 1 Dec 2026 (`internal/retiree/liveness26.go`)
 

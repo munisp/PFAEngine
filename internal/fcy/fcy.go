@@ -93,7 +93,9 @@ func (s Source) Validate() error {
 
 // TaxRemittance is the PFC's 21-day remittance-due record for the tax
 // assessed on an early withdrawal (within 5 years of the first
-// contribution).
+// contribution). LedgerRef (Wave 9 withholding) links the record to the
+// ledger entry that withheld the tax at payout (the member receives the
+// net; the withheld tax sits in fcy-tax-payable:{tenant} until remitted).
 type TaxRemittance struct {
 	ID           string    `json:"id"`
 	WithdrawalAt time.Time `json:"withdrawal_at"`
@@ -103,6 +105,7 @@ type TaxRemittance struct {
 	DueAt        time.Time `json:"due_at"`     // WithdrawalAt + 21 days
 	Remitted     bool      `json:"remitted"`
 	RemittedAt   time.Time `json:"remitted_at,omitempty"`
+	LedgerRef    string    `json:"ledger_ref,omitempty"` // ledger entry reference of the withholding
 }
 
 // Account is a Fund VII USD balance pair with withdrawal tracking,
@@ -181,6 +184,15 @@ func (a *Account) rollYear(at time.Time) {
 // rateMille is policy-configurable (internal/regx) and resolved by the
 // caller; a non-positive rate disables the tax.
 func (a *Account) earlyWithdrawalTax(amount Cents, at time.Time, rateMille int64) Cents {
+	return EarlyWithdrawalTax(*a, amount, at, rateMille)
+}
+
+// EarlyWithdrawalTax is the pure (non-mutating) tax computation the ledger
+// wiring layer uses to withhold the tax at payout: the same deterministic
+// rule the engine applies when the withdrawal commits, so the withholding
+// ledger entry (net to the member + tax to fcy-tax-payable:{tenant})
+// always reconciles with the recorded TaxRemittance (gross = net + tax).
+func EarlyWithdrawalTax(a Account, amount Cents, at time.Time, rateMille int64) Cents {
 	if rateMille <= 0 || a.FirstContributionAt.IsZero() {
 		return 0
 	}

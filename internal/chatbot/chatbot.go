@@ -32,6 +32,9 @@ const (
 	// and track case status from WhatsApp/USSD/chat.
 	IntentComplaint  // raise a complaint (opens a COMPLAINT ops case)
 	IntentCaseStatus // track an existing case by id
+	// Wave 9: member channel intents for the new retirement journeys.
+	IntentOneView // one retirement view: RSA + FCY + legacy + NSITF total
+	IntentTopup   // instant PPP top-up via Paystack / OPay / NIP rails
 	IntentUnknown
 )
 
@@ -51,6 +54,8 @@ var intentKey = map[Intent]string{
 	IntentLearn:            "chat.learn",
 	IntentComplaint:        "chat.complaint",
 	IntentCaseStatus:       "chat.case_status",
+	IntentOneView:          "chat.oneview",
+	IntentTopup:            "chat.topup",
 	IntentUnknown:          "chat.unknown",
 }
 
@@ -73,8 +78,8 @@ var rules = []keywordRule{
 	{IntentLastContribution, []string{"last contribution", "contribution", "remittance", "dey pay"}},
 	{IntentStatement, []string{"statement", "e-statement"}},
 	{IntentIAmAlive, []string{"i am alive", "dey alive", "liveness", "alive"}},
-	{IntentTransferStatus, []string{"transfer", "moving my rsa", "switch pfa"}},
-	{IntentProjection, []string{"retirement projection", "how much i go get", "project my pension", "retire with", "projection"}},
+	{IntentTransferStatus, []string{"transfer", "moving my rsa", "switch pfa", "where my transfer dey", "my transfer status"}},
+	{IntentProjection, []string{"retirement projection", "wetin my pension go be", "how much i go collect", "how much i go get", "project my pension", "pension go be", "retire with", "projection"}},
 	{IntentGrow, []string{"increase my contribution", "round up", "roundup", "grow my pension", "save more", "step up"}},
 	{IntentFundChoice, []string{"change my fund", "fund choice", "fund ii", "fund i", "aggressive fund", "glidepath"}},
 	{IntentMortgage, []string{"mortgage", "house loan", "equity contribution", "buy house", "25%"}},
@@ -83,6 +88,11 @@ var rules = []keywordRule{
 	{IntentLearn, []string{"learn about pension", "teach me", "financial literacy", "how pension work", "learn"}},
 	{IntentComplaint, []string{"i want to complain", "make a complaint", "lodge a complaint", "i no happy", "this no fair", "wahala", "report a problem", "complaint"}},
 	{IntentCaseStatus, []string{"my case status", "case status", "track my case", "my ticket", "complaint status", "wetin happen to my case"}},
+	// Wave 9: one retirement view + instant top-up. "all my pension"/"all
+	// my money" are longer than the bare "how much" balance keyword, so
+	// "how much i get for all my pension" classifies here as intended.
+	{IntentOneView, []string{"all my pension", "all my money", "one retirement view", "one view", "total pension", "everything wey i get"}},
+	{IntentTopup, []string{"voluntary contribution", "instant contribution", "add money to my pension", "put money for my pension", "i wan top up", "how to add money", "top up", "topup", "top-up"}},
 }
 
 // Classify returns the intent for msg using longest-keyword-first
@@ -128,7 +138,14 @@ func (r Responder) Reply(loc i18n.Locale, msg string) string {
 // chatbot intent (USSD parity):
 //
 //	1 = balance, 2 = last contribution, 3 = statement,
-//	4 = I-Am-Alive, 5 = transfer status; "" for unknown.
+//	4 = I-Am-Alive, 5 = transfer status ... 14 = case status;
+//	"" for unknown.
+//
+// The USSD menu is capped at 14 items (long menus fail on feature
+// phones), so the Wave-9 intents IntentOneView and IntentTopup have no
+// dedicated digit — the balance menu (1) already covers the one-view
+// total, and top-up is initiated in-app/WhatsApp where a payment link
+// can be rendered. Their canned replies say exactly that.
 func USSDCode(i Intent) string {
 	switch i {
 	case IntentBalance:

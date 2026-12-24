@@ -19,12 +19,16 @@ import Learn from './views/Learn'
 import Login from './views/Login'
 import News from './views/News'
 import Performance from './views/Performance'
+import Project from './views/Project'
 import Statement from './views/Statement'
 import Support from './views/Support'
+import TopUp from './views/TopUp'
+import Transfers from './views/Transfers'
 
 type View = 'dashboard' | 'grow' | 'funds' | 'family' | 'more'
   | 'statement' | 'alive' | 'claims' | 'home' | 'learn' | 'support'
   | 'kyc' | 'forms' | 'news' | 'bookings' | 'performance'
+  | 'project' | 'topup' | 'transfers'
 
 const LOCALE_KEY = 'pfa.locale'
 
@@ -69,6 +73,9 @@ export default function App() {
   ]
 
   const moreItems: { id: View; key: string }[] = [
+    { id: 'project', key: 'nav.project' },
+    { id: 'topup', key: 'nav.topup' },
+    { id: 'transfers', key: 'nav.transfers' },
     { id: 'kyc', key: 'nav.kyc' },
     { id: 'statement', key: 'nav.statement' },
     { id: 'alive', key: 'nav.alive' },
@@ -106,8 +113,11 @@ export default function App() {
         <Login locale={locale} onSession={onSession} />
       ) : (
         <>
-          {view === 'dashboard' && <Dashboard api={api} session={session} locale={locale} />}
-          {view === 'grow' && <Grow api={api} session={session} locale={locale} />}
+          {view === 'dashboard' && <Dashboard api={api} session={session} locale={locale} onNavigate={(v) => setView(v as View)} />}
+          {view === 'project' && <Project api={api} session={session} locale={locale} />}
+          {view === 'topup' && <TopUp api={api} session={session} locale={locale} />}
+          {view === 'transfers' && <Transfers api={api} session={session} locale={locale} />}
+          {view === 'grow' && <Grow api={api} session={session} locale={locale} onNavigate={(v) => setView(v as View)} />}
           {view === 'funds' && <Funds api={api} session={session} locale={locale} />}
           {view === 'family' && <Family api={api} session={session} locale={locale} />}
           {view === 'statement' && <Statement api={api} session={session} locale={locale} />}

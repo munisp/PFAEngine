@@ -61,13 +61,16 @@ class ApiClient {
     if (res.statusCode == 422) {
       throw ValidationException(_envelopeMessage(res), _fieldErrors(res));
     }
-    throw ApiException(res.statusCode, _envelopeCode(res), _envelopeMessage(res));
+    throw ApiException(
+        res.statusCode, _envelopeCode(res), _envelopeMessage(res));
   }
 
   static String _envelopeMessage(http.Response res) {
     try {
       final body = jsonDecode(res.body);
-      if (body is Map && body['error'] is String) return body['error'] as String;
+      if (body is Map && body['error'] is String) {
+        return body['error'] as String;
+      }
     } catch (_) {/* non-JSON body */}
     return res.body.isNotEmpty ? res.body : 'HTTP ${res.statusCode}';
   }
@@ -84,8 +87,7 @@ class ApiClient {
     try {
       final body = jsonDecode(res.body);
       if (body is Map && body['fields'] is Map) {
-        return (body['fields'] as Map)
-            .map((k, v) => MapEntry('$k', '$v'));
+        return (body['fields'] as Map).map((k, v) => MapEntry('$k', '$v'));
       }
     } catch (_) {/* no field breakdown */}
     return const {};
@@ -134,18 +136,23 @@ class ApiClient {
     throw lastError ?? OfflineException('network unreachable');
   }
 
-  Future<http.Response> _send(String method, Uri uri, Map<String, dynamic>? body) {
+  Future<http.Response> _send(
+      String method, Uri uri, Map<String, dynamic>? body) {
     switch (method) {
       case 'POST':
         return _http
-            .post(uri, headers: _headers, body: body == null ? null : jsonEncode(body))
+            .post(uri,
+                headers: _headers, body: body == null ? null : jsonEncode(body))
             .timeout(const Duration(seconds: 20));
       case 'PUT':
         return _http
-            .put(uri, headers: _headers, body: body == null ? null : jsonEncode(body))
+            .put(uri,
+                headers: _headers, body: body == null ? null : jsonEncode(body))
             .timeout(const Duration(seconds: 20));
       default:
-        return _http.get(uri, headers: _headers).timeout(const Duration(seconds: 20));
+        return _http
+            .get(uri, headers: _headers)
+            .timeout(const Duration(seconds: 20));
     }
   }
 
@@ -159,7 +166,8 @@ class ApiClient {
     return uri.replace(queryParameters: {...uri.queryParameters, ...query});
   }
 
-  Future<Map<String, dynamic>> _getMap(String path, [Map<String, String>? q]) async {
+  Future<Map<String, dynamic>> _getMap(String path,
+      [Map<String, String>? q]) async {
     final r = await _request('GET', path, query: q);
     return r is Map<String, dynamic> ? r : <String, dynamic>{'value': r};
   }
@@ -198,8 +206,8 @@ class ApiClient {
   }
 
   /// POST /api/v1/kyc/bvn/verify — BVN validation via NIBSS.
-  Future<Map<String, dynamic>> validateBVN(String personId, String bvn,
-      String fullName, String dob, String phone) {
+  Future<Map<String, dynamic>> validateBVN(
+      String personId, String bvn, String fullName, String dob, String phone) {
     return _postMap('/api/v1/kyc/bvn/verify', {
       'person_id': personId,
       'bvn': bvn,
@@ -221,22 +229,23 @@ class ApiClient {
 
   /// POST /api/v1/members/{id}/rsa — open RSA; picks fund; PenCom PIN.
   Future<Map<String, dynamic>> openRSA(String personId, String fund) {
-    return _postMap('/api/v1/members/${Uri.encodeComponent(personId)}/rsa',
-        {'fund': fund});
+    return _postMap(
+        '/api/v1/members/${Uri.encodeComponent(personId)}/rsa', {'fund': fund});
   }
 
   // ---- balance, contributions, statements ---------------------------------
 
   /// GET /api/v1/members/{id}/balance — RSA balance (integer kobo).
   Future<Balance> balance(String memberId) async {
-    final r = await _getMap('/api/v1/members/${Uri.encodeComponent(memberId)}/balance');
+    final r = await _getMap(
+        '/api/v1/members/${Uri.encodeComponent(memberId)}/balance');
     return Balance.fromJson(r);
   }
 
   /// GET /api/v1/members/{id}/contributions — contribution history.
   Future<List<Contribution>> contributions(String memberId) async {
-    final r = await _request(
-        'GET', '/api/v1/members/${Uri.encodeComponent(memberId)}/contributions');
+    final r = await _request('GET',
+        '/api/v1/members/${Uri.encodeComponent(memberId)}/contributions');
     final list = r is List
         ? r
         : (r is Map
@@ -260,13 +269,12 @@ class ApiClient {
   /// URL of the QR-verifiable statement PDF (GET /v1/members/{id}/statement.pdf).
   /// Fetch with the same headers as [statement] — the gateway requires the
   /// tenant header (and bearer token when issued).
-  Uri statementPdfUri(String memberId) =>
-      _uri('/api/v1/members/${Uri.encodeComponent(memberId)}/statement.pdf', null);
+  Uri statementPdfUri(String memberId) => _uri(
+      '/api/v1/members/${Uri.encodeComponent(memberId)}/statement.pdf', null);
 
   /// Downloads the statement PDF bytes.
   Future<List<int>> statementPdf(String memberId) async {
-    final res =
-        await _http.get(statementPdfUri(memberId), headers: _headers);
+    final res = await _http.get(statementPdfUri(memberId), headers: _headers);
     if (res.statusCode != 200) _throwFor(res);
     return res.bodyBytes;
   }
@@ -316,7 +324,8 @@ class ApiClient {
 
   /// POST /api/v1/glidepath/elect — elect a fund (age rules enforced).
   Future<Map<String, dynamic>> glidepathElect(String memberId, String fund) =>
-      _postMap('/api/v1/glidepath/elect', {'member_id': memberId, 'fund': fund});
+      _postMap(
+          '/api/v1/glidepath/elect', {'member_id': memberId, 'fund': fund});
 
   // ---- grow: projection, escalation, round-ups ------------------------------
 
@@ -336,7 +345,8 @@ class ApiClient {
         'max_bps': maxBps,
       });
 
-  Future<Map<String, dynamic>> escalationOptOut(String memberId, String reason) =>
+  Future<Map<String, dynamic>> escalationOptOut(
+          String memberId, String reason) =>
       _postMap('/api/v1/escalation/optout',
           {'member_id': memberId, 'reason': reason});
 
@@ -364,8 +374,8 @@ class ApiClient {
   /// POST /api/v1/claims — full benefit application.
   Future<Map<String, dynamic>> claimSubmit(
           String memberId, String type, Map<String, dynamic> details) =>
-      _postMap('/api/v1/claims',
-          {'member_id': memberId, 'type': type, ...details});
+      _postMap(
+          '/api/v1/claims', {'member_id': memberId, 'type': type, ...details});
 
   // ---- family: succession nominations ----------------------------------------
 
@@ -393,6 +403,54 @@ class ApiClient {
 
   Future<Map<String, dynamic>> rateCase(String caseId, int score) => _postMap(
       '/api/v1/cases/${Uri.encodeComponent(caseId)}/csat', {'score': score});
+
+  // ---- Wave 9: retirement journeys -------------------------------------------
+
+  /// GET /api/v1/members/{id}/retirement-projection?monthly_contrib_kobo=&years=
+  /// — "wetin my pension go be?": sustainable monthly draw + glide path.
+  Future<RetirementProjection> retirementProjection(
+      String memberId, int monthlyContribKobo, int years) async {
+    final r = await _getMap(
+      '/api/v1/members/${Uri.encodeComponent(memberId)}/retirement-projection',
+      {'monthly_contrib_kobo': '$monthlyContribKobo', 'years': '$years'},
+    );
+    return RetirementProjection.fromJson(r);
+  }
+
+  /// GET /api/v1/members/{id}/retirement-view — one retirement view:
+  /// naira RSA + FCY dollars (never converted) + legacy + NSITF credit.
+  Future<RetirementView> retirementView(String memberId) async {
+    final r = await _getMap(
+        '/api/v1/members/${Uri.encodeComponent(memberId)}/retirement-view');
+    return RetirementView.fromJson(r);
+  }
+
+  /// GET /api/v1/transfers/{id}/tracking — transfer milestone timeline.
+  Future<TransferTracking> transferTracking(String transferId) async {
+    final r = await _getMap(
+        '/api/v1/transfers/${Uri.encodeComponent(transferId)}/tracking');
+    return TransferTracking.fromJson(r);
+  }
+
+  /// POST /api/v1/contributions/instant — PPP top-up via Paystack card,
+  /// OPay USSD or NIP bank transfer. Mutations are never retried.
+  Future<InstantContributionResult> instantContribution(
+      String memberId, int amountKobo, String rail) async {
+    final r = await _postMap('/api/v1/contributions/instant', {
+      'member_id': memberId,
+      'amount_kobo': amountKobo,
+      'rail': rail,
+    });
+    return InstantContributionResult.fromJson(r);
+  }
+
+  /// GET /api/v1/members/{id}/fcy/balance — Fund VII USD account (all
+  /// integer cents; dollars are NEVER converted to naira).
+  Future<FcyBalance> fcyBalance(String memberId) async {
+    final r = await _getMap(
+        '/api/v1/members/${Uri.encodeComponent(memberId)}/fcy/balance');
+    return FcyBalance.fromJson(r);
+  }
 
   // ---- updates: news feed -----------------------------------------------------
 
@@ -444,9 +502,20 @@ String formatNaira(int kobo) {
   final naira = kobo / 100;
   final s = naira.toStringAsFixed(2);
   final parts = s.split('.');
-  final intPart = parts[0].replaceAllMapped(
-      RegExp(r'\B(?=(\d{3})+(?!\d))'), (m) => ',');
+  final intPart =
+      parts[0].replaceAllMapped(RegExp(r'\B(?=(\d{3})+(?!\d))'), (m) => ',');
   return '₦$intPart.${parts[1]}';
+}
+
+/// formatUsd renders integer cents as $ currency. FCY balances are NEVER
+/// converted to naira — the diaspora member's dollar account is shown as-is.
+String formatUsd(int cents) {
+  final dollars = cents / 100;
+  final s = dollars.toStringAsFixed(2);
+  final parts = s.split('.');
+  final intPart =
+      parts[0].replaceAllMapped(RegExp(r'\B(?=(\d{3})+(?!\d))'), (m) => ',');
+  return '\$$intPart.${parts[1]}';
 }
 
 class Balance {
@@ -473,8 +542,9 @@ class Contribution {
   factory Contribution.fromJson(Map<String, dynamic> j) => Contribution(
         date: '${j['date'] ?? j['posted_at'] ?? j['period'] ?? ''}',
         description: '${j['description'] ?? j['narration'] ?? 'Contribution'}',
-        amountKobo:
-            (j['amount_kobo'] as num?)?.toInt() ?? (j['amount'] as num?)?.toInt() ?? 0,
+        amountKobo: (j['amount_kobo'] as num?)?.toInt() ??
+            (j['amount'] as num?)?.toInt() ??
+            0,
         balanceKobo: (j['balance_kobo'] as num?)?.toInt(),
       );
 }
@@ -559,7 +629,9 @@ class StatementPayload {
         'period': period,
         'opening_kobo': openingKobo,
         'closing_kobo': closingKobo,
-        'holdings': [for (final h in holdings) {'fund_id': h.fundId, 'units': h.units}],
+        'holdings': [
+          for (final h in holdings) {'fund_id': h.fundId, 'units': h.units}
+        ],
         'transactions': [
           for (final t in transactions)
             {
@@ -597,6 +669,255 @@ class Article {
         pinned: j['pinned'] == true,
         publishedAt: '${j['published_at'] ?? ''}',
       );
+}
+
+// ---- Wave 9 models ----------------------------------------------------------
+
+class ProjectionYear {
+  final int year;
+  final int age;
+  final int balanceKobo;
+  final int annualDrawKobo;
+  const ProjectionYear({
+    required this.year,
+    required this.age,
+    required this.balanceKobo,
+    required this.annualDrawKobo,
+  });
+  factory ProjectionYear.fromJson(Map<String, dynamic> j) => ProjectionYear(
+        year: (j['year'] as num?)?.toInt() ?? 0,
+        age: (j['age'] as num?)?.toInt() ?? 0,
+        balanceKobo: (j['balance_kobo'] as num?)?.toInt() ?? 0,
+        annualDrawKobo: (j['annual_draw_kobo'] as num?)?.toInt() ?? 0,
+      );
+}
+
+/// RetirementProjection answers "wetin my pension go be?" — estimates only,
+/// no be promise.
+class RetirementProjection {
+  final int sustainableMonthlyKobo;
+  final int depletionAge;
+  final int realReturnBps;
+  final int inflationBps;
+  final int lifeExpectancyYears;
+  final List<ProjectionYear> years;
+  const RetirementProjection({
+    required this.sustainableMonthlyKobo,
+    required this.depletionAge,
+    required this.realReturnBps,
+    required this.inflationBps,
+    required this.lifeExpectancyYears,
+    required this.years,
+  });
+  factory RetirementProjection.fromJson(Map<String, dynamic> j) {
+    final a = (j['assumptions'] as Map?)?.cast<String, dynamic>() ?? const {};
+    return RetirementProjection(
+      sustainableMonthlyKobo:
+          (j['sustainable_monthly_kobo'] as num?)?.toInt() ?? 0,
+      depletionAge: (j['depletion_age'] as num?)?.toInt() ?? 0,
+      realReturnBps: (a['real_return_bps'] as num?)?.toInt() ?? 0,
+      inflationBps: (a['inflation_bps'] as num?)?.toInt() ?? 0,
+      lifeExpectancyYears: (a['life_expectancy_years'] as num?)?.toInt() ?? 0,
+      years: [
+        for (final y in (j['projection'] as List?) ?? const [])
+          if (y is Map<String, dynamic>) ProjectionYear.fromJson(y),
+      ],
+    );
+  }
+}
+
+class LegacyEntitlement {
+  final String scheme;
+  final int entitlementKobo;
+  final String note;
+  const LegacyEntitlement({
+    required this.scheme,
+    required this.entitlementKobo,
+    required this.note,
+  });
+  factory LegacyEntitlement.fromJson(Map<String, dynamic> j) =>
+      LegacyEntitlement(
+        scheme: '${j['scheme'] ?? ''}',
+        entitlementKobo: (j['entitlement_kobo'] as num?)?.toInt() ?? 0,
+        note: '${j['note'] ?? ''}',
+      );
+}
+
+/// RetirementView is the "one retirement view" — all the member's pension
+/// money. The FCY leg is in USD cents and is NEVER folded into totalKobo.
+class RetirementView {
+  final int rsaBalanceKobo;
+  final String fundId;
+  final String fundName;
+  final int? fcyCents;
+  final String fcyCurrency;
+  final List<LegacyEntitlement> legacy;
+  final int nsitfKobo;
+  final int totalKobo;
+  final String totalNote;
+  const RetirementView({
+    required this.rsaBalanceKobo,
+    required this.fundId,
+    required this.fundName,
+    required this.fcyCents,
+    required this.fcyCurrency,
+    required this.legacy,
+    required this.nsitfKobo,
+    required this.totalKobo,
+    required this.totalNote,
+  });
+  factory RetirementView.fromJson(Map<String, dynamic> j) {
+    final rsa = (j['rsa'] as Map?)?.cast<String, dynamic>() ?? const {};
+    final fcy = (j['fcy'] as Map?)?.cast<String, dynamic>();
+    return RetirementView(
+      rsaBalanceKobo: (rsa['balance_kobo'] as num?)?.toInt() ?? 0,
+      fundId: '${rsa['fund_id'] ?? ''}',
+      fundName: '${rsa['fund_name'] ?? ''}',
+      fcyCents: fcy == null ? null : (fcy['balance_cents'] as num?)?.toInt(),
+      fcyCurrency: '${fcy?['currency'] ?? ''}',
+      legacy: [
+        for (final l in (j['legacy'] as List?) ?? const [])
+          if (l is Map<String, dynamic>) LegacyEntitlement.fromJson(l),
+      ],
+      nsitfKobo: (j['nsitf_credit_kobo'] as num?)?.toInt() ?? 0,
+      totalKobo: (j['total_kobo'] as num?)?.toInt() ?? 0,
+      totalNote: '${j['total_note'] ?? ''}',
+    );
+  }
+}
+
+class TransferMilestone {
+  final String at;
+  final String status;
+  final String note;
+  const TransferMilestone({
+    required this.at,
+    required this.status,
+    required this.note,
+  });
+
+  /// Go zero-time ("0001-01-01…") and empty both mean the milestone is
+  /// still pending.
+  bool get done => at.isNotEmpty && !at.startsWith('0001');
+  factory TransferMilestone.fromJson(Map<String, dynamic> j) =>
+      TransferMilestone(
+        at: '${j['at'] ?? ''}',
+        status: '${j['status'] ?? ''}',
+        note: '${j['note'] ?? ''}',
+      );
+}
+
+class TransferTracking {
+  final String transferId;
+  final String status;
+  final String quarter;
+  final String etd;
+  final List<TransferMilestone> milestones;
+  const TransferTracking({
+    required this.transferId,
+    required this.status,
+    required this.quarter,
+    required this.etd,
+    required this.milestones,
+  });
+  factory TransferTracking.fromJson(Map<String, dynamic> j) => TransferTracking(
+        transferId: '${j['transfer_id'] ?? ''}',
+        status: '${j['status'] ?? ''}',
+        quarter: '${j['quarter'] ?? ''}',
+        etd: '${j['etd'] ?? ''}',
+        milestones: [
+          for (final m in (j['milestones'] as List?) ?? const [])
+            if (m is Map<String, dynamic>) TransferMilestone.fromJson(m),
+        ],
+      );
+}
+
+/// InstantContributionResult: exactly one of authorizationUrl (Paystack),
+/// ussdCode (OPay) or nipInstruction (bank transfer) is set. EFCC-reportable
+/// at ₦5,000,000 and above. The backend renders nip_instruction as the
+/// structured NIPInstruction object; [nipInstruction] flattens it to the
+/// member-facing sentence (a plain string is tolerated too).
+class InstantContributionResult {
+  final String reference;
+  final String rail;
+  final String? authorizationUrl;
+  final String? ussdCode;
+  final String? nipInstruction;
+  final String status;
+  final bool efccReportable;
+  const InstantContributionResult({
+    required this.reference,
+    required this.rail,
+    this.authorizationUrl,
+    this.ussdCode,
+    this.nipInstruction,
+    required this.status,
+    required this.efccReportable,
+  });
+
+  static String? _parseNipInstruction(Object? v) {
+    if (v == null) return null;
+    if (v is String) return v;
+    if (v is Map) {
+      final m = v.cast<String, dynamic>();
+      final name = '${m['account_name'] ?? ''}'.trim();
+      final acct = '${m['account_number'] ?? ''}'.trim();
+      final bank = '${m['bank_name'] ?? ''}'.trim();
+      final session = '${m['session_id'] ?? ''}'.trim();
+      final buf = StringBuffer('Transfer ');
+      if (m['amount_kobo'] is num) {
+        buf.write(formatNaira((m['amount_kobo'] as num).toInt()));
+        buf.write(' ');
+      }
+      buf.write('to $name ($acct)');
+      if (bank.isNotEmpty) buf.write(', $bank');
+      if (session.isNotEmpty) buf.write(' — ref $session');
+      return buf.toString();
+    }
+    return '$v';
+  }
+
+  factory InstantContributionResult.fromJson(Map<String, dynamic> j) =>
+      InstantContributionResult(
+        reference: '${j['reference'] ?? ''}',
+        rail: '${j['rail'] ?? ''}',
+        authorizationUrl: j['authorization_url'] as String?,
+        ussdCode: j['ussd_code'] as String?,
+        nipInstruction: _parseNipInstruction(j['nip_instruction']),
+        status: '${j['status'] ?? ''}',
+        efccReportable: j['efcc_reportable'] == true,
+      );
+}
+
+/// FcyBalance is the diaspora member's Fund VII USD position (integer cents).
+class FcyBalance {
+  final int retirementCents;
+  final int contingentCents;
+  final int totalCents;
+  final String currency;
+  final String sourceType; // "NRNOA" | "DOMICILIARY"
+  final int nfiuThresholdCents;
+  const FcyBalance({
+    required this.retirementCents,
+    required this.contingentCents,
+    required this.totalCents,
+    required this.currency,
+    required this.sourceType,
+    required this.nfiuThresholdCents,
+  });
+  factory FcyBalance.fromJson(Map<String, dynamic> j) {
+    final a = (j['account'] as Map?)?.cast<String, dynamic>() ?? const {};
+    return FcyBalance(
+      retirementCents: (a['retirement_cents'] as num?)?.toInt() ?? 0,
+      contingentCents: (a['contingent_cents'] as num?)?.toInt() ?? 0,
+      totalCents: (a['total_cents'] as num?)?.toInt() ??
+          (j['ledger_balance_cents'] as num?)?.toInt() ??
+          0,
+      currency: '${a['currency'] ?? 'USD'}',
+      sourceType: '${a['source_type'] ?? ''}',
+      nfiuThresholdCents: (a['nfiu_threshold_cents'] as num?)?.toInt() ?? 0,
+    );
+  }
 }
 
 class FundPerf {

@@ -149,3 +149,44 @@ button.secondary {
   .shell { padding-top: 2rem; }
   .balance-card .amount { font-size: 2.5rem; }
 }
+
+/* ---- Wave 9: chips, rail picker, timeline, one-view, chart (light CSS only) ---- */
+.chip-row { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.chip {
+  border: 1px solid var(--border); border-radius: 999px; background: var(--surface);
+  color: var(--ink); padding: 0.5rem 0.95rem; font-size: 0.9rem; font-weight: 600; cursor: pointer;
+}
+.chip.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+
+input[type="range"] { padding: 0; accent-color: var(--accent); }
+
+.rail-list { display: flex; flex-direction: column; gap: 0.5rem; }
+.rail {
+  display: flex; flex-direction: column; gap: 0.15rem; text-align: left;
+  border: 1px solid var(--border); border-radius: 0.9rem; background: var(--surface);
+  padding: 0.8rem 1rem; font: inherit; cursor: pointer;
+}
+.rail.active { border-color: var(--accent); background: var(--accent-soft); }
+.rail.active strong { color: var(--accent); }
+
+.oneview-row { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; font-size: 0.95rem; }
+.oneview-row.total { border-top: 1px solid var(--border); padding-top: 0.6rem; font-size: 1.05rem; }
+.amount-line { font-size: 1.1rem; }
+
+.timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 0.9rem; }
+.timeline li { display: flex; gap: 0.75rem; align-items: flex-start; }
+.timeline .dot {
+  flex: none; width: 0.8rem; height: 0.8rem; border-radius: 50%; margin-top: 0.35rem;
+  background: var(--border);
+}
+.timeline li.done .dot { background: var(--ok); }
+.timeline li.pending .dot { background: var(--border); outline: 2px solid var(--accent-soft); }
+
+figure.chart { margin: 0; display: flex; flex-direction: column; gap: 0.4rem; }
+.chart-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+.chart-table th, .chart-table td { text-align: left; padding: 0.3rem 0.4rem; border-bottom: 1px solid var(--border); }
+
+p.error, .error { color: var(--warn); font-size: 0.9rem; }
+p.ok, .ok { color: var(--ok); font-size: 0.9rem; }
+p.warn, .warn { color: var(--warn); font-size: 0.9rem; }
+.row { display: flex; gap: 0.75rem; flex-wrap: wrap; }

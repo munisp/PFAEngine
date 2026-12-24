@@ -3,6 +3,7 @@ package benefit
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
@@ -170,5 +171,104 @@ func TestConfirmBeforeInstructRejected(t *testing.T) {
 	c := approve(t, s, "rsa-1", money.NGN(200000))
 	if err := s.ConfirmPaid(c.ID, "PAY-1"); err != ErrBadState {
 		t.Fatalf("confirm before instruct must fail, got %v", err)
+	}
+}
+
+// TestEnBlocPenComGate covers the Wave-9 G4 follow-up: a payout that would
+// exhaust the RSA (amount == live ledger balance, per the shared s.8(2)
+// en-bloc detector) is blocked with ErrPenComApprovalRequired until a
+// staff-recorded PenCom approval (dual-controlled) clears it; non-en-bloc
+// payouts are untouched.
+func TestEnBlocPenComGate(t *testing.T) {
+	lg := fundedLedger(t, "rsa-1", money.NGN(500000))
+	s := NewService()
+	s.AttachLedger(lg)
+
+	// En-bloc: claim amount equals the full RSA balance.
+	c := approve(t, s, "rsa-1", money.NGN(500000))
+	if err := s.InstructPayment(c.ID, "PFC-REF-1"); !errors.Is(err, ErrPenComApprovalRequired) {
+		t.Fatalf("en-bloc payout must be blocked, got %v", err)
+	}
+	got, _ := s.Get(c.ID)
+	if !got.PenComRequired {
+		t.Fatal("en-bloc detection must flag pencom_required")
+	}
+	if got.State != StateApproved {
+		t.Fatalf("blocked claim must stay APPROVED, got %s", got.State)
+	}
+	if n := len(lg.Entries()); n != 1 { // only the seed contribution
+		t.Fatalf("blocked en-bloc payout must not post, entries = %d", n)
+	}
+
+	// Dual control: the internal approver may not record the decision.
+	if _, err := s.RecordPenComDecision(c.ID, "PENCOM-2026-1", true, time.Now().UTC(), "checker1"); !errors.Is(err, ErrPenComDualControl) {
+		t.Fatalf("recorder == approver must be rejected, got %v", err)
+	}
+	// Reference is mandatory.
+	if _, err := s.RecordPenComDecision(c.ID, "", true, time.Now().UTC(), "ops2"); !errors.Is(err, ErrPenComRefRequired) {
+		t.Fatalf("empty ref must be rejected, got %v", err)
+	}
+	// Staff-recorded approval (recorder != approver) opens the gate.
+	if _, err := s.RecordPenComDecision(c.ID, "PENCOM-2026-1", true, time.Now().UTC(), "ops2"); err != nil {
+		t.Fatal(err)
+	}
+	// Idempotent replay of the same decision.
+	if _, err := s.RecordPenComDecision(c.ID, "PENCOM-2026-1", true, time.Now().UTC(), "ops2"); err != nil {
+		t.Fatalf("decision replay must be a no-op, got %v", err)
+	}
+	if err := s.InstructPayment(c.ID, "PFC-REF-1"); err != nil {
+		t.Fatalf("instruct after PenCom approval: %v", err)
+	}
+	if got := lg.Balance(RSAAccount("rsa-1")); got != 0 {
+		t.Fatalf("en-bloc payout must exhaust the RSA, got %s", got.Naira())
+	}
+}
+
+// TestEnBlocPenComRejected: a PenCom rejection is terminal (claim REJECTED,
+// no payout ever posts).
+func TestEnBlocPenComRejected(t *testing.T) {
+	lg := fundedLedger(t, "rsa-1", money.NGN(500000))
+	s := NewService()
+	s.AttachLedger(lg)
+
+	c := approve(t, s, "rsa-1", money.NGN(500000))
+	if err := s.InstructPayment(c.ID, "PFC-REF-1"); !errors.Is(err, ErrPenComApprovalRequired) {
+		t.Fatalf("en-bloc payout must be blocked, got %v", err)
+	}
+	if _, err := s.RecordPenComDecision(c.ID, "PENCOM-2026-2", false, time.Now().UTC(), "ops2"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Get(c.ID)
+	if got.State != StateRejected {
+		t.Fatalf("PenCom rejection must reject the claim, got %s", got.State)
+	}
+	if err := s.InstructPayment(c.ID, "PFC-REF-1"); !errors.Is(err, ErrBadState) {
+		t.Fatalf("rejected claim must never pay out, got %v", err)
+	}
+	if n := len(lg.Entries()); n != 1 {
+		t.Fatalf("rejected claim must not post, entries = %d", n)
+	}
+}
+
+// TestDeathClaimExemptFromEnBlocGate: DEATH-type benefit claims carry their
+// own PenCom stage (internal/death) and must not be double-gated here —
+// the death engine already verified PENCOM_APPROVED before this payout.
+func TestDeathClaimExemptFromEnBlocGate(t *testing.T) {
+	lg := fundedLedger(t, "rsa-1", money.NGN(500000))
+	s := NewService()
+	s.AttachLedger(lg)
+
+	c, err := s.Submit("t1", "rsa-1", Death, money.NGN(500000), money.NGN(500000), 0, 0, "death-claim/v1", "maker1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Decide(c.ID, "checker1", true, "death claim dcl-1 approved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InstructPayment(c.ID, "PFC-D1"); err != nil {
+		t.Fatalf("death payout must not hit the general en-bloc gate: %v", err)
+	}
+	if got := lg.Balance(RSAAccount("rsa-1")); got != 0 {
+		t.Fatalf("death full payout must exhaust the RSA, got %s", got.Naira())
 	}
 }

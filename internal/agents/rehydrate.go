@@ -48,6 +48,31 @@ func (e *Engine) LoadCommission(c Commission) {
 	e.commissions = append(e.commissions, c)
 }
 
+// LoadActivity rehydrates one KPI activity-log entry (G7). Duplicate IDs
+// are skipped (the log is append-only).
+func (e *Engine) LoadActivity(a Activity) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, ex := range e.activities {
+		if ex.ID == a.ID {
+			return
+		}
+	}
+	bumpSeq(&e.seq, a.ID)
+	e.activities = append(e.activities, a)
+}
+
+// LoadKPIAssessment rehydrates one KPI assessment (G7). The assessment's
+// bonus commission row is restored separately via LoadCommission — the
+// WORM ledger stays the single source of truth for money.
+func (e *Engine) LoadKPIAssessment(a KPIAssessment) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	bumpSeq(&e.seq, a.ID)
+	cp := a
+	e.assessments[cp.TenantID+"|"+cp.AgentID+"|"+cp.Period] = &cp
+}
+
 // bumpSeq advances seq past the numeric suffix of id ("agt-000012" → 12).
 func bumpSeq(seq *int, id string) {
 	i := len(id)

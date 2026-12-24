@@ -5,10 +5,10 @@ import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
 
-interface Props { api: Api; session: Session; locale: Locale }
+interface Props { api: Api; session: Session; locale: Locale; onNavigate?: (view: string) => void }
 
 // Grow: retirement projection (advisory) + auto-escalation rule + round-ups.
-export default function Grow({ api, session, locale }: Props) {
+export default function Grow({ api, session, locale, onNavigate }: Props) {
   const [projection, setProjection] = useState<AdvisoryProjection | null>(null)
   const [rule, setRule] = useState<EscalationRule | null>(null)
   const [wallet, setWallet] = useState<RoundupWallet | null>(null)
@@ -72,6 +72,16 @@ export default function Grow({ api, session, locale }: Props) {
   return (
     <main className="view">
       <h2>{t(locale, 'grow.title')}</h2>
+
+      {onNavigate && (
+        <section className="card">
+          <h3>{t(locale, 'project.title')}</h3>
+          <p>{t(locale, 'project.blurb')}</p>
+          <button type="button" className="primary" onClick={() => onNavigate('project')}>
+            {t(locale, 'project.cta')}
+          </button>
+        </section>
+      )}
 
       <section className="card">
         <h3>{t(locale, 'grow.projection')}</h3>

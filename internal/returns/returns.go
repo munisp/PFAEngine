@@ -16,29 +16,46 @@ import (
 
 var ErrNegativeValue = errors.New("returns: valuation figures must be non-negative")
 
-// ValuationReport is the daily fund valuation return (FR-511).
+// ValuationReport is the daily fund valuation return (FR-511). Currency
+// is the ISO code of the fund's denomination: "NGN" for Funds I–VI (all
+// amounts kobo), "USD" for FUND_VII — where NAV/UnitPrice are integer
+// USD CENTS and returns are computed in USD terms. There is NO currency
+// conversion anywhere in this package; the return series of the USD fund
+// is a USD return series end to end (FCY Guidelines, Sep 2025).
 type ValuationReport struct {
 	TenantID   string     `json:"tenant_id"`
 	FundCode   string     `json:"fund_code"`
+	Currency   string     `json:"currency,omitempty"` // NGN (default) | USD
 	Date       time.Time  `json:"date"`
-	NAV        money.Kobo `json:"nav_kobo"`
-	UnitPrice  money.Kobo `json:"unit_price_kobo"` // kobo per whole unit
+	NAV        money.Kobo `json:"nav_kobo"`        // minor units of Currency
+	UnitPrice  money.Kobo `json:"unit_price_kobo"` // minor units per whole unit
 	UnitsTotal money.Unit `json:"units_total"`
 }
 
 // DailyValuation builds a ValuationReport, rejecting negative figures.
 func DailyValuation(tenantID, fundCode string, date time.Time, nav, unitPrice money.Kobo, units money.Unit) (ValuationReport, error) {
+	return DailyValuationCcy(tenantID, fundCode, "", date, nav, unitPrice, units)
+}
+
+// DailyValuationCcy is DailyValuation with an explicit denomination. Use
+// "USD" for FUND_VII: figures stay integer USD cents and every derived
+// return (RollingReturn, TWR, Sharpe — all currency-agnostic integer
+// series operations) is then a USD-terms return by construction.
+func DailyValuationCcy(tenantID, fundCode, currency string, date time.Time, nav, unitPrice money.Kobo, units money.Unit) (ValuationReport, error) {
 	if nav < 0 || unitPrice < 0 || units < 0 {
 		return ValuationReport{}, ErrNegativeValue
 	}
 	return ValuationReport{
-		TenantID: tenantID, FundCode: fundCode, Date: date,
+		TenantID: tenantID, FundCode: fundCode, Currency: currency, Date: date,
 		NAV: nav, UnitPrice: unitPrice, UnitsTotal: units,
 	}, nil
 }
 
 // RollingReturn computes the annualized return of a daily unit-price
-// series in basis points. Approximation: the holding-period return
+// series in basis points. The series may be denominated in any currency's
+// minor units — kobo (Funds I–VI) or USD cents (FUND_VII); the return is
+// computed in the series' own terms with no conversion. Approximation:
+// the holding-period return
 // (last−first)/first is scaled linearly by 365/len(prices) — simple
 // annualization without compounding, matching the regulator's published
 // 36-month rolling convention to integer precision.

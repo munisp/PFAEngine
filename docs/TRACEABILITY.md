@@ -88,7 +88,7 @@ spec's FR-501..503.
 | FR-501 penalty engine | `internal/penalty` + tests | Implemented |
 | FR-502 fee engine | `internal/fees` + tests | Implemented |
 | FR-503 fund assignment/movement | `internal/fund` + tests | Implemented |
-| FR-504 micro-pension service | `internal/micropension` + tests | Implemented |
+| FR-504 micro-pension service | `internal/micropension` + tests; Wave-9 CPS-conversion wiring `POST /api/v1/jobs/ppp-cps-conversion` (cmd/member-svc) | Implemented |
 | FR-505 voluntary contributions | `internal/vc` + tests | Implemented |
 | FR-506 SRBC benefit computation | `benefit.LumpSumBounds/ValidateLumpSum/EnBloc` | Implemented |
 | FR-507 job-loss 25% withdrawal | `benefit.JobLossEligible` | Implemented |

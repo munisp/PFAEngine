@@ -48,6 +48,8 @@
 //	SCHED_PENALTIES         default "29 6 3 * *"    (monthly 3rd 06:29)
 //	SCHED_FCY_USD_REPORT    default "37 1 * * *"    (daily 01:37 PenCom USD report)
 //	SCHED_FCY_USD_REPORT_MONTHLY default "47 2 1 * *" (monthly 1st 02:47)
+//	SCHED_SECLEND_MTM       default "41 2 * * *"     (daily 02:41 seclend MTM)
+//	SCHED_PPP_CPS_CONVERSION default "43 3 * * *"    (daily 03:43 PPP→CPS)
 //	SCHED_ANALYTICS_REFRESH default "*/30 * * * *"  (every 30m)
 //	ANALYTICS_REFRESH_CMD   optional shell command executed on the
 //	                        analytics schedule (the refresh is the Python
@@ -86,6 +88,10 @@ var httpJobs = []httpJob{
 	// Wave 8: PenCom FCY Guidelines (Sep 2025) — daily + monthly USD reports.
 	{name: "fcy-usd-report", env: "SCHED_FCY_USD_REPORT", spec: "37 1 * * *", path: "/api/v1/jobs/fcy-usd-report"},
 	{name: "fcy-usd-report-monthly", env: "SCHED_FCY_USD_REPORT_MONTHLY", spec: "47 2 1 * *", path: "/api/v1/jobs/fcy-usd-report?kind=monthly"},
+	// Wave 9: seclend daily MTM confirmation (Sep-2025 circular) and PPP
+	// auto-conversion to the CPS after 1 month of formal remittances.
+	{name: "seclend-mtm", env: "SCHED_SECLEND_MTM", spec: "41 2 * * *", path: "/api/v1/jobs/seclend-mtm"},
+	{name: "ppp-cps-conversion", env: "SCHED_PPP_CPS_CONVERSION", spec: "43 3 * * *", path: "/api/v1/jobs/ppp-cps-conversion"},
 }
 
 // analyticsJobName is the job_run name for the analytics shell refresh.

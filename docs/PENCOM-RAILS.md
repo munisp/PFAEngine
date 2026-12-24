@@ -140,6 +140,32 @@ routes use it:
   decision (reference + decision date; dual control: recorder ≠ internal
   approver). Approval executes the payout; rejection is terminal.
 
+### General-claim en-bloc gating (Wave 9, G4 follow-up)
+
+Depleted-RSA (en-bloc) GENERAL benefit claims are likewise excluded from
+the delegated-approvals circular: `benefit-svc` blocks payout instruction
+fail-closed when the payout would exhaust the RSA (the shared
+`death.RequiresPenComApproval(amount, live ledger balance)` detector —
+amount ≤ 0 or ≥ balance). The gate lives in
+`internal/benefit` (`Service.InstructPayment`):
+
+- An en-bloc payout attempt is rejected **`409 PENCOM_APPROVAL_REQUIRED`**
+  and the claim is flagged `pencom_required` — nothing posts, the claim
+  stays `APPROVED`.
+- Staff record PenCom's decision on the claim via
+  `POST /v1/claims/{id}/pencom-decision` (`pencom_ref` + `decided_at`;
+  **dual control: recorder ≠ the internal approver**, enforced both at
+  record time and re-checked at payout). The route mirrors the death-claim
+  pattern; recording requires the claim to be internally `APPROVED`.
+  Approval opens the payout gate (the next `instruct-payment` posts);
+  rejection moves the claim to `REJECTED` (terminal).
+- `DEATH`-type benefit claims are exempt from this gate — they already
+  carry the death engine's own `PENCOM_SUBMITTED`/`PENCOM_APPROVED` stage
+  (above) before their payout is ever instructed.
+- Non-en-bloc claims are untouched (delegated approvals regime). The
+  PenCas submission route for general en-bloc claims is a follow-up — the
+  recorded decision is the compliance gate today.
+
 ## Suggested routes (for the API layer — not wired here)
 
 | Method | Route | Handler sketch |

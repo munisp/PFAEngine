@@ -230,6 +230,13 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 				appx.Err(w, 404, "NOT_FOUND", err)
 			case errors.Is(err, benefit.ErrInsufficientBalance):
 				appx.Err(w, 422, "INSUFFICIENT_BALANCE", err)
+			case errors.Is(err, benefit.ErrPenComApprovalRequired):
+				// Wave 9 (G4 follow-up): en-bloc (depleted-RSA) payout —
+				// not delegated; a staff-recorded PenCom approval must
+				// clear the gate first.
+				appx.Err(w, 409, "PENCOM_APPROVAL_REQUIRED", err)
+			case errors.Is(err, benefit.ErrPenComDualControl):
+				appx.Err(w, 403, "PENCOM_DUAL_CONTROL", err)
 			case errors.Is(err, benefit.ErrBadState):
 				appx.Err(w, 409, "BAD_STATE", err)
 			default:
@@ -240,6 +247,74 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 		c, _ := svc.Get(id)
 		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: actor, Action: "claim.payment_instructed", EntityType: "claim", EntityID: id, After: c})
 		appx.JSON(w, 200, map[string]string{"status": "PAYMENT_INSTRUCTED", "ledger_entry_id": c.LedgerEntryID})
+	})
+
+	// Wave 9 (G4 follow-up): record PenCom's decision on a depleted-RSA
+	// (en-bloc) GENERAL benefit claim — the payout-instruction gate opens
+	// only after a staff-recorded approval. Mirrors the death-claim
+	// pattern: reference + decision date, dual control (recorder !=
+	// internal approver), fail-closed (the claim stays APPROVED and
+	// un-payable until this clears).
+	mux.HandleFunc("POST /v1/claims/{id}/pencom-decision", func(w http.ResponseWriter, r *http.Request) {
+		recorder, ok := staffActor(w, r)
+		if !ok {
+			return
+		}
+		var in struct {
+			PenComRef string `json:"pencom_ref"`
+			Approved  bool   `json:"approved"`
+			DecidedAt string `json:"decided_at"` // RFC3339; default now
+		}
+		if err := appx.Decode(r, &in); err != nil {
+			appx.Err(w, 400, "BAD_REQUEST", err)
+			return
+		}
+		if strings.TrimSpace(in.PenComRef) == "" {
+			appx.Err(w, 400, "PENCOM_REF_REQUIRED", errS("pencom_ref is required"))
+			return
+		}
+		decidedAt := time.Now().UTC()
+		if in.DecidedAt != "" {
+			ts, err := time.Parse(time.RFC3339, in.DecidedAt)
+			if err != nil {
+				appx.Err(w, 400, "BAD_REQUEST", errS("decided_at must be RFC3339"))
+				return
+			}
+			decidedAt = ts.UTC()
+		}
+		tenant := appx.TenantOf(r)
+		id := appx.Path(r, "id")
+		c, err := svc.RecordPenComDecision(id, in.PenComRef, in.Approved, decidedAt, recorder)
+		switch {
+		case errors.Is(err, benefit.ErrNotFound):
+			appx.Err(w, 404, "NOT_FOUND", err)
+			return
+		case errors.Is(err, benefit.ErrPenComDualControl):
+			appx.Err(w, 403, "PENCOM_DUAL_CONTROL", err)
+			return
+		case errors.Is(err, benefit.ErrPenComRefRequired):
+			appx.Err(w, 400, "PENCOM_REF_REQUIRED", err)
+			return
+		case err != nil:
+			appx.Err(w, 409, "PENCOM_BAD_STATE", err)
+			return
+		}
+		action := "claim.pencom_approved"
+		if !in.Approved {
+			action = "claim.pencom_rejected"
+		}
+		aud.Append(audit.Record{TenantID: tenant, Actor: recorder, Action: action, EntityType: "claim", EntityID: id, After: c})
+		status := "PENCOM_APPROVED"
+		if !in.Approved {
+			status = "PENCOM_REJECTED"
+		}
+		appx.JSON(w, 200, map[string]any{
+			"claim": c,
+			"payout": map[string]string{
+				"status": status,
+				"next":   "POST /v1/claims/{id}/instruct-payment",
+			},
+		})
 	})
 
 	mux.HandleFunc("POST /v1/claims/{id}/confirm-paid", func(w http.ResponseWriter, r *http.Request) {

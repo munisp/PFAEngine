@@ -16,7 +16,9 @@ import (
 
 var ErrNoPrice = errors.New("funds: no NAV published for that date")
 
-// PenCom multi-fund structure (rules://ng/pencom/multifund@2023).
+// PenCom multi-fund structure (rules://ng/pencom/multifund@2023), plus
+// Fund VII under the Foreign Currency Pension Contributions Guidelines
+// (Sep 2025).
 const (
 	FundI   = "FUND_I"   // aggressive, active opt-in only
 	FundII  = "FUND_II"  // default, age ≤49
@@ -24,9 +26,23 @@ const (
 	FundIV  = "FUND_IV"  // retirees
 	FundV   = "FUND_V"   // micro pension (PPP)
 	FundVI  = "FUND_VI"  // non-interest (Sharia, SCM-12)
+	// FundVII is the foreign-currency (USD) RSA fund. Its NAV/price
+	// series is USD-denominated: the money.Kobo price field carries
+	// integer USD CENTS per unit for this fund (same integer machinery,
+	// different minor unit), and returns are computed in USD terms —
+	// there is NO currency conversion anywhere in the registry. Units
+	// are likewise USD-denominated. Movements into and out of Fund VII
+	// are gated by the FCY account rules enforced in internal/fcy
+	// (source-account binding NRNOA/domiciliary, 60/40 contingent/
+	// retirement split, 6-month seasoning, 2-withdrawal annual cap,
+	// early-withdrawal tax) BEFORE unitization ever reaches this
+	// registry; the registry itself records units and prices only.
+	FundVII = "FUND_VII"
 )
 
-// DefaultFund assigns a fund by age and status (multi-fund rules).
+// DefaultFund assigns a fund by age and status (multi-fund rules). Fund
+// VII is NEVER auto-assigned: it is opt-in via the FCY account flow
+// (internal/fcy), not part of the age/status default ladder.
 func DefaultFund(ageYears int, retired bool, shariaOptIn bool, aggressiveOptIn bool) string {
 	if shariaOptIn {
 		return FundVI
@@ -50,11 +66,13 @@ type Fund struct {
 	Currency string `json:"currency"`
 }
 
-// NAV is the daily price per unit in kobo (FR-304).
+// NAV is the daily price per whole unit (FR-304). The price is integer
+// minor units OF THE FUND'S CURRENCY: kobo for the NGN funds (I–VI), USD
+// cents for FUND_VII — the field is a price basis, never a conversion.
 type NAV struct {
 	FundID string     `json:"fund_id"`
 	Date   string     `json:"date"`       // YYYY-MM-DD
-	Price  money.Kobo `json:"price_kobo"` // per whole unit
+	Price  money.Kobo `json:"price_kobo"` // minor units (kobo / USD cents) per whole unit
 }
 
 // Holding is one RSA's unit position in one fund. NAVDate/NAVKobo/
@@ -253,7 +271,12 @@ func (r *Registry) FundIDs() []string {
 	return out
 }
 
-// SeedStandard registers the six PenCom multi-fund RSA funds for a tenant.
+// SeedStandard registers the seven PenCom multi-fund RSA funds for a
+// tenant: Funds I–VI (NGN) plus Fund VII, the foreign-currency fund under
+// the FCY Guidelines (Sep 2025). Fund VII is USD price basis — its NAV
+// series and returns are computed and published in USD terms with no
+// currency conversion, and movements into/out of it are gated upstream by
+// the FCY account rules (internal/fcy) before unitization.
 func (r *Registry) SeedStandard(tenantID string) {
 	names := map[string]string{
 		FundI: "RSA Fund I (Aggressive)", FundII: "RSA Fund II (Default ≤49)",
@@ -263,4 +286,6 @@ func (r *Registry) SeedStandard(tenantID string) {
 	for id, name := range names {
 		r.Register(Fund{ID: id, TenantID: tenantID, Name: name, Currency: "NGN"})
 	}
+	r.Register(Fund{ID: FundVII, TenantID: tenantID,
+		Name: "Fund VII (Foreign Currency, USD)", Currency: "USD"})
 }

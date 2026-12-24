@@ -18,9 +18,10 @@ func (e *Engine) AttachSink(s persist.Sink) {
 	e.sink = s
 }
 
-// Restore rehydrates filings from snapshots, ignoring foreign kinds. It
-// performs no side-effects and does not re-persist. The ID sequence is
-// advanced past every restored ID so post-restore IDs never collide.
+// Restore rehydrates filings and CSSA policies (kind "regfile.cssa",
+// cssa.go) from snapshots, ignoring foreign kinds. It performs no
+// side-effects and does not re-persist. The ID sequence is advanced past
+// every restored ID so post-restore IDs never collide.
 func (e *Engine) Restore(snaps []persist.Snapshot) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -31,6 +32,14 @@ func (e *Engine) Restore(snaps []persist.Snapshot) error {
 		}
 		bumpSeq(&e.seq, f.ID)
 		e.filings[f.TenantID+"|"+f.ID] = &f
+	}
+	for _, sn := range persist.OfKind(snaps, kindCSSA) {
+		var p CSSAPolicy
+		if err := json.Unmarshal(sn.Payload, &p); err != nil {
+			return err
+		}
+		bumpSeq(&e.seq, p.ID)
+		e.cssa[p.TenantID+"|"+p.ID] = &p
 	}
 	return nil
 }
