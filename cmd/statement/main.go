@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
@@ -10,8 +11,10 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/appx"
+	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/statement"
+	"github.com/munisp/pfaengine/internal/store"
 )
 
 // devStatementSigningSecret is a well-known, public value. It may only be
@@ -41,8 +44,24 @@ func main() {
 		log.Fatalf("[statement] %v", err)
 	}
 
+	// DATABASE_URL wiring (remediation wave): open+ping the pool at boot so
+	// deploy healthchecks are honest. The statement service has no store
+	// repo adapter yet, so the pool feeds the /readyz probe only.
+	var db *store.DB
+	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
+		pool, err := store.Open(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("[statement] DATABASE_URL set but store.Open failed: %v", err)
+		}
+		defer pool.Close()
+		db = pool
+		log.Printf("[statement] db: connected (DATABASE_URL set)")
+	} else {
+		log.Printf("[statement] DATABASE_URL unset — statements are in-memory only")
+	}
+
 	mux := http.NewServeMux()
-	appx.Health(mux, "statement")
+	httpsrv.HealthProbes(mux, "statement", httpsrv.DBReady(db))
 
 	build := func(r *http.Request) statement.Payload {
 		rsaID := appx.Path(r, "id")

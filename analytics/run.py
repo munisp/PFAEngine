@@ -2,8 +2,17 @@
 Postgres `analytics` schema export (so BI tools query Postgres, never
 parquet, and credentials/row counts stay governed).
 
+Least-privilege DSN split (db/migrations/0016_analytics_read_role.sql):
+the bronze extract is SELECT-only and runs as pfaengine_read
+(--read-dsn / ANALYTICS_READ_DATABASE_URL); the gold export runs as
+pfaengine_analytics (--export-dsn / ANALYTICS_DATABASE_URL). Both fall
+back to --dsn / DATABASE_URL for local dev.
+
 Usage:
     python3 run.py --dsn postgres://... --lake ./lake
+    ANALYTICS_READ_DATABASE_URL=postgres://pfaengine_read:...@... \
+    ANALYTICS_DATABASE_URL=postgres://pfaengine_analytics:...@... \
+        python3 run.py --lake ./lake
     python3 run.py --lake ./lake --skip-extract     # rebuild models only
     python3 run.py --lake ./lake --skip-export      # models only, no pg
     python3 run.py --lake ./lake --skip-extract --incremental
@@ -295,7 +304,16 @@ def export_gold(con, dsn: str, gold_tables: list[str]) -> dict:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="PFAEngine lakehouse runner")
     p.add_argument("--dsn", default=os.environ.get("DATABASE_URL", ""),
-                   help="Postgres DSN (extract source AND analytics export target)")
+                   help="Postgres DSN — base default for both paths "
+                        "(see --read-dsn / --export-dsn)")
+    p.add_argument("--read-dsn",
+                   default=os.environ.get("ANALYTICS_READ_DATABASE_URL", ""),
+                   help="Bronze-extract source DSN — least-privilege "
+                        "pfaengine_read role (0016); defaults to --dsn")
+    p.add_argument("--export-dsn",
+                   default=os.environ.get("ANALYTICS_DATABASE_URL", ""),
+                   help="Gold export target DSN — pfaengine_analytics "
+                        "role (0016); defaults to --dsn")
     p.add_argument("--lake", default=os.environ.get("LAKE_DIR", "./lake"))
     p.add_argument("--migrations", default="db/migrations")
     p.add_argument("--ds", default=None, help="partition date YYYY-MM-DD")
@@ -310,10 +328,16 @@ def main(argv: list[str] | None = None) -> int:
 
     import duckdb
 
+    # Least-privilege split (0016): the extract reads every operational
+    # table as pfaengine_read; the export writes the analytics schema as
+    # pfaengine_analytics. Neither needs superuser.
+    read_dsn = a.read_dsn or a.dsn
+    export_dsn = a.export_dsn or a.dsn
+
     if not a.skip_extract:
         sys.path.insert(0, str(HERE))
         from extract_full import extract_all
-        manifest = extract_all(a.dsn, a.lake, a.migrations, a.ds)
+        manifest = extract_all(read_dsn, a.lake, a.migrations, a.ds)
         if manifest["errors"]:
             log.warning("extract finished with %d table errors: %s",
                         len(manifest["errors"]), list(manifest["errors"]))
@@ -346,13 +370,14 @@ def main(argv: list[str] | None = None) -> int:
         pass
 
     if not a.skip_export:
-        if not a.dsn:
-            log.error("--dsn (or DATABASE_URL) required for export")
+        if not export_dsn:
+            log.error("--export-dsn (or ANALYTICS_DATABASE_URL / "
+                      "DATABASE_URL) required for export")
             return 2
         # Transactional swap per table (export_gold) — incremental mode
         # exports only the affected gold tables, leaving the rest of the
         # analytics schema untouched.
-        export_gold(con, a.dsn, gold)
+        export_gold(con, export_dsn, gold)
     con.close()
     if a.incremental:
         mark_incremental_run(a.lake)

@@ -432,6 +432,10 @@ func main() {
 		d.onb.SetBus(bus)
 		d.docupload.SetBus(bus)
 		d.ekyc.SetBus(bus)
+		d.members.SetBus(bus)
+		// eKYC kyc.verified -> onboarding identity-evidence backfill +
+		// activation (FR-520 bridge; see onboarding.go).
+		d.subscribeEvents(bus)
 	}
 	if snapRepo != nil {
 		d.docslib.AttachSink(snapRepo)
@@ -454,6 +458,9 @@ func main() {
 		d.diaspora.AttachSink(snapRepo)
 		d.regfile.AttachSink(snapRepo)
 		d.esg.AttachSink(snapRepo)
+		// Wave 4: retiree engine (liveness campaigns, suspension, payroll
+		// runs) survives restarts via the snapshot store.
+		d.retirees.AttachSink(snapRepo)
 		d.snapRepo = snapRepo
 		tenantList := httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo"))
 		n := 0
@@ -480,6 +487,7 @@ func main() {
 				"readiness": d.readiness.Restore, "diaspora": d.diaspora.Restore,
 				"regfile": d.regfile.Restore, "esg": d.esg.Restore,
 				"pricing": d.pricing.Restore, "partners": d.partners.Restore,
+				"retiree": d.retirees.Restore,
 			} {
 				if err := restore(snaps); err != nil {
 					log.Printf("member-svc: restore %s/%s: %v", name, t, err)
@@ -534,6 +542,77 @@ func main() {
 		}
 		log.Printf("member-svc: casemgmt rehydrated %d cases across [%s]", n, tenantList)
 	}
+	// Wave 4 (gap: innovate rows were write-only): rehydrate innovation
+	// engines (fraud queue, embedded API keys/webhooks, agent network,
+	// succession nominations, mortgage applications, escalation rules)
+	// from the durable innovate store on boot. Loaders are idempotent
+	// upserts that advance each engine's ID sequence past restored IDs.
+	if innovateRepo != nil {
+		ctx := context.Background()
+		tenantList := httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo"))
+		n := 0
+		for _, t := range strings.Split(tenantList, ",") {
+			t = strings.TrimSpace(t)
+			if t == "" {
+				continue
+			}
+			if rows, err := innovateRepo.FraudCases(ctx, t, false); err == nil {
+				for _, c := range rows {
+					d.fraud.LoadCase(c)
+					n++
+				}
+			}
+			if rows, err := innovateRepo.APIKeys(ctx, t); err == nil {
+				for _, k := range rows {
+					d.embedded.LoadKey(k)
+					n++
+				}
+			}
+			if rows, err := innovateRepo.Webhooks(ctx, t); err == nil {
+				for _, w := range rows {
+					d.embedded.LoadWebhook(w)
+					n++
+				}
+			}
+			if rows, err := innovateRepo.Agents(ctx, t); err == nil {
+				for _, a := range rows {
+					d.agents.LoadAgent(a)
+					n++
+				}
+			}
+			if rows, err := innovateRepo.AgentEnrolments(ctx, t); err == nil {
+				for _, e := range rows {
+					d.agents.LoadEnrolment(e)
+					n++
+				}
+			}
+			if rows, err := innovateRepo.AgentCommissions(ctx, t); err == nil {
+				for _, c := range rows {
+					d.agents.LoadCommission(c)
+					n++
+				}
+			}
+			if rows, err := innovateRepo.Nominations(ctx, t); err == nil {
+				for _, s := range rows {
+					d.succession.Load(s)
+					n++
+				}
+			}
+			if rows, err := innovateRepo.MortgageApps(ctx, t, ""); err == nil {
+				for _, a := range rows {
+					d.mortgage.Load(a)
+					n++
+				}
+			}
+			if rows, err := innovateRepo.EscalationRules(ctx, t); err == nil {
+				for _, r := range rows {
+					d.escalation.LoadRule(r)
+					n++
+				}
+			}
+		}
+		log.Printf("member-svc: innovations rehydrated %d records across [%s]", n, tenantList)
+	}
 	// Default staff rosters (round-robin auto-assignment); override via
 	// POST /api/v1/cases/roster.
 	caseEngine.SetRoster(casemgmt.QueueFraudOps, []string{"fraud-ops-1", "fraud-ops-2"})
@@ -561,6 +640,7 @@ var apiRoutes = []routeEntry{
 	{"PUT", "/api/v1/members/{id}/locale", func(d *deps) http.HandlerFunc { return d.setLocale }},
 	{"GET", "/api/v1/members/{id}/locale", func(d *deps) http.HandlerFunc { return d.getLocale }},
 	{"GET", "/api/v1/members/{id}/balance", func(d *deps) http.HandlerFunc { return d.balance }},
+	{"POST", "/api/v1/members/{id}/pin/ack", func(d *deps) http.HandlerFunc { return d.ackMemberPIN }},
 	{"GET", "/api/v1/members/{id}/statement", func(d *deps) http.HandlerFunc { return d.statementJSON }},
 	{"POST", "/api/v1/statements/verify", func(d *deps) http.HandlerFunc { return d.verifyStatement }},
 	{"POST", "/api/v1/contributions/upload", func(d *deps) http.HandlerFunc { return d.uploadContributions }},

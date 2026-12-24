@@ -5,17 +5,38 @@ package main
 import (
 	"net/http"
 
+	"context"
 	"github.com/munisp/pfaengine/internal/appx"
+	"log"
+
+	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/regx"
 	"github.com/munisp/pfaengine/internal/reporting"
+	"github.com/munisp/pfaengine/internal/store"
 )
 
 func main() {
 	svc := reporting.NewService()
 	regAdapters := regx.NewRegistry()
 
+	// DATABASE_URL wiring (remediation wave): open+ping the pool at boot so
+	// deploy healthchecks are honest. The reporting service has no store
+	// repo adapter yet, so the pool feeds the /readyz probe only.
+	var db *store.DB
+	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
+		pool, err := store.Open(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("reporting: DATABASE_URL set but store.Open failed: %v", err)
+		}
+		defer pool.Close()
+		db = pool
+		log.Printf("reporting: db: connected (DATABASE_URL set)")
+	} else {
+		log.Printf("reporting: DATABASE_URL unset — reports are in-memory only")
+	}
+
 	mux := http.NewServeMux()
-	appx.Health(mux, "reporting")
+	httpsrv.HealthProbes(mux, "reporting", httpsrv.DBReady(db))
 
 	mux.HandleFunc("GET /v1/reports/formats", func(w http.ResponseWriter, r *http.Request) {
 		j := r.URL.Query().Get("jurisdiction")

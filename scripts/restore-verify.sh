@@ -98,6 +98,7 @@ with opener(path, "rt", encoding="utf-8") as f:
                 if dline.rstrip("\n") == "\\.":
                     break
                 buf.write(dline)
+            buf.seek(0)  # copy_expert reads from the buffer position
             cur.copy_expert(line.strip(), buf)
             continue
         if stmt == "" and (line.startswith("--") or not line.strip()):
@@ -156,7 +157,7 @@ EOF
 else
   # No psql: single python pass over the manifest.
   rc=0
-  TARGET="$TARGET" PAIRS="$PAIRS" python3 - <<'PY' || rc=$?
+  TARGET="$TARGET" PAIRS="$PAIRS" python3 - <<'PY'
 import os, sys
 import psycopg2
 conn = psycopg2.connect(os.environ["TARGET"])

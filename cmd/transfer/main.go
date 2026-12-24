@@ -6,9 +6,14 @@ import (
 	"net/http"
 	"time"
 
+	"context"
 	"github.com/munisp/pfaengine/internal/appx"
+	"log"
+
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/transfer"
 )
 
@@ -16,8 +21,24 @@ func main() {
 	svc := transfer.NewService()
 	aud := audit.NewStore()
 
+	// DATABASE_URL wiring (remediation wave): open+ping the pool at boot so
+	// deploy healthchecks are honest. The transfer service has no store
+	// repo adapter yet, so the pool feeds the /readyz probe only.
+	var db *store.DB
+	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
+		pool, err := store.Open(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("transfer: DATABASE_URL set but store.Open failed: %v", err)
+		}
+		defer pool.Close()
+		db = pool
+		log.Printf("transfer: db: connected (DATABASE_URL set)")
+	} else {
+		log.Printf("transfer: DATABASE_URL unset — transfers are in-memory only")
+	}
+
 	mux := http.NewServeMux()
-	appx.Health(mux, "transfer")
+	httpsrv.HealthProbes(mux, "transfer", httpsrv.DBReady(db))
 
 	mux.HandleFunc("POST /v1/transfers", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

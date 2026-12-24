@@ -17,9 +17,11 @@ import (
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/chatbot"
+	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/i18n"
 	"github.com/munisp/pfaengine/internal/notify"
 	"github.com/munisp/pfaengine/internal/prefs"
+	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/tenancy"
 	"github.com/munisp/pfaengine/internal/vendors"
 )
@@ -43,6 +45,9 @@ type deps struct {
 	// sendText delivers a chatbot reply; injectable for tests. When nil the
 	// reply is computed but not sent (WhatsApp send not configured).
 	sendText func(ctx context.Context, to, body string) (string, error)
+	// ready is the /readyz probe (DB liveness when DATABASE_URL is wired);
+	// nil means always ready (in-memory mode).
+	ready func(context.Context) error
 }
 
 func main() {
@@ -93,6 +98,21 @@ func main() {
 		log.Fatalf("[notification] provision default tenant: %v", err)
 	}
 
+	// DATABASE_URL wiring (remediation wave): open+ping the pool at boot so
+	// deploy healthchecks are honest. The notify service has no store repo
+	// adapter yet, so the pool feeds the /readyz probe only.
+	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
+		pool, err := store.Open(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("[notification] DATABASE_URL set but store.Open failed: %v", err)
+		}
+		defer pool.Close()
+		d.ready = httpsrv.DBReady(pool)
+		log.Printf("[notification] db: connected (DATABASE_URL set)")
+	} else {
+		log.Printf("[notification] DATABASE_URL unset — sender is in-memory only")
+	}
+
 	appx.Serve("notification", appx.Env("PORT", "8089"), d.handler())
 }
 
@@ -101,7 +121,7 @@ func main() {
 // stays tenant-scoped.
 func (d *deps) handler() http.Handler {
 	mux := http.NewServeMux()
-	appx.Health(mux, "notification")
+	httpsrv.HealthProbes(mux, "notification", d.ready)
 
 	mux.HandleFunc("POST /v1/notifications/send", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

@@ -37,6 +37,10 @@ const (
 	// TopicKYCReview fires when eKYC routes a session to human review
 	// (casemgmt KYC_REVIEW); complements kyc.verified (auto-approve).
 	TopicKYCReview = "kyc.review"
+	// TopicRSAPINIssued / TopicRSAPINFailed fire when PenCom acknowledges
+	// (or fails) RSA PIN issuance (INT-01); complements rsa.opened.
+	TopicRSAPINIssued = "rsa.pin.issued"
+	TopicRSAPINFailed = "rsa.pin.failed"
 )
 
 // Publisher is the minimal publish surface engines take via their SetBus

@@ -391,7 +391,24 @@ func main() {
 		appx.JSON(w, 200, kycSvc.Consents(r.URL.Query().Get("person_id")))
 	})
 
-	appx.Serve("identity", appx.Env("PORT", "8081"), appx.TenantMiddleware(mux))
+	// Route auth (remediation wave): fail-closed verified-claims on every
+	// route except the anonymous allowlist (token issuance). Tenant
+	// resolution stays outermost, matching the member-svc chain order.
+	appx.Serve("identity", appx.Env("PORT", "8081"), secure(auth, devMode, mux))
+}
+
+// identityPublicPath is the anonymous allowlist: login (token issuance)
+// only. Everything else — tenant/staff provisioning, onboarding
+// maker-checker, accounts/MFA enrollment, consents, and any
+// service-to-service call — requires a verified bearer token.
+func identityPublicPath(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Path == "/v1/login"
+}
+
+// secure wraps the identity mux with verified-claims auth inside tenant
+// resolution (same chain order as member-svc).
+func secure(v authn.Verifier, devMode bool, next http.Handler) http.Handler {
+	return appx.TenantMiddleware(httpsrv.RequireAuth(v, devMode, identityPublicPath)(next))
 }
 
 // writeOnbError maps onboarding domain errors onto HTTP statuses.

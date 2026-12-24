@@ -8,12 +8,22 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/munisp/pfaengine/internal/events"
 )
 
 var (
 	ErrNotFound      = errors.New("member: not found")
 	ErrDuplicatePIN  = errors.New("member: RSA PIN already registered")
 	ErrKYCIncomplete = errors.New("member: KYC incomplete; RSA cannot open")
+	// ErrPINAlreadyIssued rejects re-issuing a different PIN (or failing) an
+	// RSA whose PIN PenCom already issued.
+	ErrPINAlreadyIssued = errors.New("member: RSA PIN already issued")
+	// ErrPINNotRequested rejects failure acknowledgement for an RSA with no
+	// outstanding PenCom PIN request.
+	ErrPINNotRequested = errors.New("member: no outstanding PIN request")
+	// ErrReasonRequired rejects a FAILED acknowledgement without a reason.
+	ErrReasonRequired = errors.New("member: PIN failure reason required")
 )
 
 // Lifecycle categories drive rights and workflows (SCM-03).
@@ -66,6 +76,7 @@ type RSA struct {
 	PersonID       string       `json:"person_id"`
 	PIN            string       `json:"pin"` // PenCom RSA PIN
 	PINStatus      PINStatus    `json:"pin_status"`
+	PINFailReason  string       `json:"pin_fail_reason,omitempty"` // PenCom rejection reason
 	FundID         string       `json:"fund_id"`
 	SchemeID       string       `json:"scheme_id"`
 	Status         string       `json:"status"` // ACTIVE, SUSPENDED, CLOSED
@@ -81,10 +92,37 @@ type Registry struct {
 	rsas    map[string]*RSA
 	byPIN   map[string]string
 	seq     int
+	bus     events.Publisher // nil = no-op (SetBus)
 }
 
 func NewRegistry() *Registry {
 	return &Registry{persons: map[string]*Person{}, rsas: map[string]*RSA{}, byPIN: map[string]string{}}
+}
+
+// SetBus attaches the event backbone (nil-safe: publishing becomes a
+// no-op). AckPIN emits rsa.pin.issued and FailPIN emits rsa.pin.failed;
+// envelopes carry IDs and statuses only — never the PIN itself.
+func (r *Registry) SetBus(b events.Publisher) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bus = b
+}
+
+// publish emits an envelope outside the registry lock; a nil registry or
+// bus is a no-op.
+func (r *Registry) publish(env events.Envelope) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	bus := r.bus
+	r.mu.Unlock()
+	if bus != nil {
+		bus.Publish(env)
+	}
 }
 
 func (r *Registry) CreatePerson(tenantID, name, dob, phone, email string) *Person {
@@ -131,20 +169,89 @@ func (r *Registry) OpenRSA(tenantID, personID, fundID, schemeID string, kycPasse
 	return rsa, nil
 }
 
-// AckPIN records PenCom PIN issuance (INT-01).
+// AckPIN records PenCom PIN issuance (INT-01): REQUESTED (or FAILED, after
+// PenCom re-processing) -> ISSUED. Idempotent: repeating the ack with the
+// same PIN on an already-ISSUED RSA is a no-op; a different PIN is rejected
+// (ErrPINAlreadyIssued) and a PIN registered to another RSA is rejected
+// (ErrDuplicatePIN). Publishes rsa.pin.issued after the lock releases.
 func (r *Registry) AckPIN(rsaID, pin string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if _, taken := r.byPIN[pin]; taken {
-		return ErrDuplicatePIN
+	if r == nil {
+		return ErrNotFound
 	}
+	r.mu.Lock()
 	rsa, ok := r.rsas[rsaID]
 	if !ok {
+		r.mu.Unlock()
 		return ErrNotFound
+	}
+	if rsa.PINStatus == PINIssued {
+		if rsa.PIN == pin {
+			r.mu.Unlock()
+			return nil // idempotent replay
+		}
+		r.mu.Unlock()
+		return fmt.Errorf("%w (rsa %s)", ErrPINAlreadyIssued, rsaID)
+	}
+	if owner, taken := r.byPIN[pin]; taken && owner != rsaID {
+		r.mu.Unlock()
+		return ErrDuplicatePIN
 	}
 	rsa.PIN = pin
 	rsa.PINStatus = PINIssued
+	rsa.PINFailReason = ""
 	r.byPIN[pin] = rsaID
+	tenant := rsa.TenantID
+	r.mu.Unlock()
+	r.publish(events.New(events.TopicRSAPINIssued, tenant, rsaID, "pencom", map[string]any{
+		"rsa_id": rsaID, "person_id": rsa.PersonID, "pin_status": string(PINIssued),
+	}))
+	return nil
+}
+
+// FailPIN records a failed PenCom PIN issuance (INT-01): REQUESTED ->
+// FAILED with a mandatory reason. Idempotent on replay with the same
+// reason; re-failing with a new reason updates the record. An ISSUED PIN
+// can never fail (ErrPINAlreadyIssued). Publishes rsa.pin.failed after the
+// lock releases.
+func (r *Registry) FailPIN(rsaID, reason string) error {
+	if r == nil {
+		return ErrNotFound
+	}
+	if reason == "" {
+		return ErrReasonRequired
+	}
+	r.mu.Lock()
+	rsa, ok := r.rsas[rsaID]
+	if !ok {
+		r.mu.Unlock()
+		return ErrNotFound
+	}
+	switch rsa.PINStatus {
+	case PINIssued:
+		r.mu.Unlock()
+		return fmt.Errorf("%w (rsa %s)", ErrPINAlreadyIssued, rsaID)
+	case PINFailed:
+		if rsa.PINFailReason == reason {
+			r.mu.Unlock()
+			return nil // idempotent replay
+		}
+		rsa.PINFailReason = reason
+		tenant := rsa.TenantID
+		r.mu.Unlock()
+		r.publish(events.New(events.TopicRSAPINFailed, tenant, rsaID, "pencom", map[string]any{
+			"rsa_id": rsaID, "person_id": rsa.PersonID,
+			"pin_status": string(PINFailed), "reason": reason,
+		}))
+		return nil
+	}
+	rsa.PINStatus = PINFailed
+	rsa.PINFailReason = reason
+	tenant := rsa.TenantID
+	r.mu.Unlock()
+	r.publish(events.New(events.TopicRSAPINFailed, tenant, rsaID, "pencom", map[string]any{
+		"rsa_id": rsaID, "person_id": rsa.PersonID,
+		"pin_status": string(PINFailed), "reason": reason,
+	}))
 	return nil
 }
 
@@ -164,6 +271,22 @@ func (r *Registry) GetRSA(id string) (*RSA, bool) {
 	defer r.mu.Unlock()
 	rsa, ok := r.rsas[id]
 	return rsa, ok
+}
+
+// RSAByPerson returns the (first) RSA registered to a person, so HTTP
+// routes keyed on member/person IDs can resolve the account.
+func (r *Registry) RSAByPerson(personID string) (*RSA, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, rsa := range r.rsas {
+		if rsa.PersonID == personID {
+			return rsa, true
+		}
+	}
+	return nil, false
 }
 
 func (r *Registry) AddNominee(rsaID string, n Nominee) error {

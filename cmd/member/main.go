@@ -3,19 +3,39 @@
 package main
 
 import (
+	"context"
+	"log"
 	"net/http"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/member"
+	"github.com/munisp/pfaengine/internal/store"
 )
 
 func main() {
 	reg := member.NewRegistry()
 	aud := audit.NewStore()
 
+	// DATABASE_URL wiring (remediation wave): open+ping the pool at boot so
+	// deploy healthchecks are honest. The member registry has no store repo
+	// adapter yet, so the pool feeds the /readyz probe only.
+	var db *store.DB
+	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
+		pool, err := store.Open(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("member: DATABASE_URL set but store.Open failed: %v", err)
+		}
+		defer pool.Close()
+		db = pool
+		log.Printf("member: db: connected (DATABASE_URL set)")
+	} else {
+		log.Printf("member: DATABASE_URL unset — registry is in-memory only")
+	}
+
 	mux := http.NewServeMux()
-	appx.Health(mux, "member")
+	httpsrv.HealthProbes(mux, "member", httpsrv.DBReady(db))
 
 	mux.HandleFunc("POST /v1/members", func(w http.ResponseWriter, r *http.Request) {
 		var in struct{ FullName, DOB, Phone, Email string }

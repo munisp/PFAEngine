@@ -3,11 +3,16 @@
 package main
 
 import (
+	"context"
+	"log"
 	"net/http"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/funds"
+	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/persist"
+	"github.com/munisp/pfaengine/internal/store"
 )
 
 func main() {
@@ -24,8 +29,27 @@ func main() {
 		reg.Register(f)
 	}
 
+	// DATABASE_URL wiring (remediation wave): attach the snapshot repo to
+	// the funds registry (NAV/holding write-through, NFR-10) and feed the
+	// /readyz probe. Nil-safe: without DATABASE_URL the registry stays
+	// purely in-memory.
+	var db *store.DB
+	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
+		pool, err := store.Open(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("fund-pricing: DATABASE_URL set but store.Open failed: %v", err)
+		}
+		defer pool.Close()
+		db = pool
+		reg.AttachSink(store.NewSnapshotRepo(pool))
+		persist.OnError = func(err error) { log.Printf("fund-pricing: snapshot persist: %v", err) }
+		log.Printf("fund-pricing: db: connected (fund/NAV/holding snapshots write through to Postgres)")
+	} else {
+		log.Printf("fund-pricing: DATABASE_URL unset — registry is in-memory only")
+	}
+
 	mux := http.NewServeMux()
-	appx.Health(mux, "fund-pricing")
+	httpsrv.HealthProbes(mux, "fund-pricing", httpsrv.DBReady(db))
 
 	mux.HandleFunc("POST /v1/funds/{id}/nav", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

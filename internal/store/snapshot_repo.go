@@ -14,10 +14,39 @@ import (
 
 // SnapshotRepo persists engine state snapshots, tenant-scoped via WithTenant.
 // It implements persist.Sink and persist.Source.
-type SnapshotRepo struct{ db *DB }
+//
+// At-rest encryption: when SNAPSHOT_ENC_KEY is set (32 bytes, hex or
+// base64 — see persist.CipherFromEnv) every payload is sealed with
+// AES-256-GCM before it hits the jsonb column (nonce || ciphertext,
+// AAD = tenant|entity) and transparently opened on read. Legacy
+// plaintext rows pass through unchanged and are sealed on their next
+// write-through; with the variable unset the repo stays plaintext
+// (dev/test mode). A malformed key is reported via persist.OnError and
+// the repo falls back to plaintext — fix the variable; encrypted rows
+// are unreadable without it (persist.ErrKeyRequired surfaces on read).
+type SnapshotRepo struct {
+	db     *DB
+	cipher *persist.Cipher
+}
 
-// NewSnapshotRepo returns the Postgres-backed snapshot repository.
-func NewSnapshotRepo(db *DB) *SnapshotRepo { return &SnapshotRepo{db: db} }
+// NewSnapshotRepo returns the Postgres-backed snapshot repository. The
+// payload cipher comes from SNAPSHOT_ENC_KEY when set.
+func NewSnapshotRepo(db *DB) *SnapshotRepo {
+	c, err := persist.CipherFromEnv()
+	if err != nil {
+		persist.OnError(err)
+	}
+	return &SnapshotRepo{db: db, cipher: c}
+}
+
+// SetCipher overrides the payload cipher (tests, key rotation tooling).
+// Passing nil restores plaintext passthrough.
+func (r *SnapshotRepo) SetCipher(c *persist.Cipher) {
+	if r == nil {
+		return
+	}
+	r.cipher = c
+}
 
 // SaveSnapshot upserts one entity snapshot (persist.Sink). A nil receiver
 // (typed-nil sink in tests) is a safe no-op.
@@ -25,13 +54,17 @@ func (r *SnapshotRepo) SaveSnapshot(kind, tenantID, entityID string, payload []b
 	if r == nil || r.db == nil {
 		return nil
 	}
+	sealed, err := r.cipher.Encrypt(tenantID, entityID, payload)
+	if err != nil {
+		return err
+	}
 	return r.db.WithTenant(context.Background(), tenantID, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`
 			INSERT INTO state_snapshot (kind, tenant_id, entity_id, payload, updated_at)
 			VALUES ($1,$2,$3,$4, now())
 			ON CONFLICT (kind, tenant_id, entity_id) DO UPDATE SET
 				payload = EXCLUDED.payload, updated_at = now()`,
-			kind, tenantID, entityID, string(payload))
+			kind, tenantID, entityID, string(sealed))
 		return err
 	})
 }
@@ -65,6 +98,11 @@ func (r *SnapshotRepo) LoadSnapshots(ctx context.Context, tenantID string) ([]pe
 			if err := rows.Scan(&s.Kind, &s.TenantID, &s.EntityID, &s.Payload); err != nil {
 				return err
 			}
+			pt, err := persist.DecryptIfNeeded(r.cipher, s.TenantID, s.EntityID, s.Payload)
+			if err != nil {
+				return err
+			}
+			s.Payload = pt
 			out = append(out, s)
 		}
 		return rows.Err()

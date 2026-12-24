@@ -106,3 +106,50 @@ func TestNilBusDecideStillWorks(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestOverrideApprovePublishesKYCVerified: a staff approval of a
+// manual-review session emits the same kyc.verified topic as an
+// auto-approve, so the onboarding auto-advance treats both verification
+// paths uniformly. Rejection stays silent.
+func TestOverrideApprovePublishesKYCVerified(t *testing.T) {
+	e, _ := newEngine(stubIntel{enabled: false}) // fail-closed: manual review
+	bus := &fakeBus{}
+	e.SetBus(bus)
+
+	s := drive(t, e, stubIntel{enabled: false})
+	if _, err := e.Decide("t1", s.ID, "tester"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Override("t1", s.ID, true, "ops-1", "docs confirmed"); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := e.Get("t1", s.ID)
+	if got.Decision != DecisionAutoApprove {
+		t.Fatalf("decision = %s, want AUTO_APPROVE after override", got.Decision)
+	}
+	ts := bus.topics()
+	if len(ts) != 2 || ts[1] != events.TopicKYCVerified {
+		t.Fatalf("topics = %v, want [kyc.review kyc.verified]", ts)
+	}
+	if bus.envs[1].AggregateID != s.ID || bus.envs[1].TenantID != "t1" {
+		t.Fatalf("envelope = %+v", bus.envs[1])
+	}
+}
+
+func TestOverrideRejectStaysSilent(t *testing.T) {
+	e, _ := newEngine(stubIntel{enabled: false})
+	bus := &fakeBus{}
+	e.SetBus(bus)
+
+	s := drive(t, e, stubIntel{enabled: false})
+	if _, err := e.Decide("t1", s.ID, "tester"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Override("t1", s.ID, false, "ops-1", "bad doc"); err != nil {
+		t.Fatal(err)
+	}
+	ts := bus.topics()
+	if len(ts) != 1 || !hasTopic(ts, events.TopicKYCReview) {
+		t.Fatalf("topics = %v, want [%s] only", ts, events.TopicKYCReview)
+	}
+}

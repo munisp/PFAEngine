@@ -12,4 +12,8 @@ COPY db/migrations/ /app/db/migrations/
 ENV PYTHONPATH=/app/analytics \
     LAKE_DIR=/lake
 WORKDIR /app/analytics
-CMD ["python", "run.py", "--dsn", "postgres://postgres:pfaengine@postgres:5432/pfaengine", "--lake", "/lake"]
+# DSNs arrive via env: ANALYTICS_READ_DATABASE_URL (pfaengine_read,
+# SELECT-only extract) and ANALYTICS_DATABASE_URL (pfaengine_analytics,
+# gold export) — least-privilege split, db/migrations/0016. DATABASE_URL
+# is the dev fallback for both.
+CMD ["python", "run.py", "--lake", "/lake"]

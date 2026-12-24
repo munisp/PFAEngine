@@ -21,7 +21,7 @@ func TestProxyForwardsPathAndHeaders(t *testing.T) {
 	defer upstream.Close()
 
 	u, _ := url.Parse(upstream.URL)
-	p := proxyFor(backend{name: "member-svc", prefix: "/api/v1/members", base: u})
+	p := proxyFor(backend{name: "member-svc", pattern: "/api/v1/members", base: u})
 
 	req := httptest.NewRequest("GET", "/api/v1/members/prs-1/balance", nil)
 	req.Header.Set("X-Tenant-ID", "t1")
@@ -42,7 +42,7 @@ func TestProxyForwardsPathAndHeaders(t *testing.T) {
 
 func TestProxyUpstreamDownGivesEnvelope502(t *testing.T) {
 	u, _ := url.Parse("http://127.0.0.1:1") // nothing listening
-	p := proxyFor(backend{name: "down", prefix: "/api/v1/x", base: u})
+	p := proxyFor(backend{name: "down", pattern: "/api/v1/x", base: u})
 	rr := httptest.NewRecorder()
 	p.ServeHTTP(rr, httptest.NewRequest("GET", "/api/v1/x", nil))
 	if rr.Code != 502 {
@@ -68,11 +68,11 @@ func TestAllReadyAggregatesBackends(t *testing.T) {
 	u, _ := url.Parse(up.URL)
 	down, _ := url.Parse("http://127.0.0.1:1")
 
-	bs := []backend{{name: "a", prefix: "/a", base: u}}
+	bs := []backend{{name: "a", pattern: "/a", base: u}}
 	if !allReady(bs)() {
 		t.Fatal("allReady = false with healthy backend")
 	}
-	bs = append(bs, backend{name: "b", prefix: "/b", base: down})
+	bs = append(bs, backend{name: "b", pattern: "/b", base: down})
 	if allReady(bs)() {
 		t.Fatal("allReady = true with one unreachable backend")
 	}

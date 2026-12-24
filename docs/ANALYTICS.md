@@ -22,11 +22,23 @@ Scores are deliberately not 9–10: see §5 gaps.
 
 ## 3. Data flow
 
+Least-privilege credentials (db/migrations/0016_analytics_read_role.sql):
+the pipeline no longer uses the postgres superuser. The bronze extract
+(SELECT-only over the operational tables) connects as `pfaengine_read`
+via `ANALYTICS_READ_DATABASE_URL` (flag `--read-dsn`); the gold export
+(CREATE/DROP/COPY inside the `analytics` schema only) connects as
+`pfaengine_analytics` via `ANALYTICS_DATABASE_URL` (flag
+`--export-dsn`). Both fall back to `--dsn`/`DATABASE_URL` for local dev.
+analytics-svc and the Grafana datasource read `analytics.*` as
+`pfaengine_read`. Role bootstrap (passwords) is in
+docs/RUNBOOK-DB.md "First-time setup".
+
 ```
 ┌────────────────────────────────────────────────────────────────────┐
-│ Postgres 18 (OLTP — migrations 0001..0009, integer kobo, DA-03)    │
+│ Postgres 18 (OLTP — migrations 0001..0016, integer kobo, DA-03)    │
 └──────────────┬─────────────────────────────────────────────────────┘
-               │ psycopg2, per-table fault isolation, watermarks
+               │ psycopg2 as pfaengine_read (SELECT-only),
+               │ per-table fault isolation, watermarks
                ▼
    lake/bronze/<table>/dt=YYYY-MM-DD/*.parquet      (raw, hive-partitioned)
                │ duckdb read_parquet(hive_partitioning=1, union_by_name)
@@ -38,8 +50,9 @@ Scores are deliberately not 9–10: see §5 gaps.
    gold_*    (member_growth_daily, contribution_monthly_by_employer,
               fund_aum_daily, case_sla_compliance, kyc_funnel,
               employer_remittance_health, retirement_pipeline)
-               │ psycopg2 full-refresh export (CREATE SCHEMA IF NOT EXISTS
-               │ analytics; drop+create per table inside one transaction)
+               │ psycopg2 as pfaengine_analytics (0016): full-refresh
+               │ export (CREATE SCHEMA IF NOT EXISTS analytics;
+               │ drop+create per table inside one transaction)
                ▼
 ┌──────────────────────────┴─────────────────────────────────────────┐
 │ Postgres schema `analytics`  — the governed BI interface           │

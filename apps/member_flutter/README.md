@@ -1,17 +1,18 @@
 # pfaengine_member
 
-A new Flutter project.
+Member-facing Flutter app (iOS + Android, one codebase, §3.1) for the
+PFAEngine multi-tenant pension platform — feature parity with the member
+PWA (`../member-pwa`). See `../../docs/MOBILE-APP.md` for architecture,
+auth model, offline behaviour and build flags.
 
-## Getting Started
+## Quick start
 
-This project is a starting point for a Flutter application.
+```
+flutter pub get
+flutter test
+flutter run --dart-define=API_BASE=http://localhost:8080 --dart-define=TENANT_ID=demo-pfa
+```
 
-A few resources to get you started if this is your first Flutter project:
-
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
-
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+- `API_BASE` — edge gateway base URL (routes live under `/api/v1/*`).
+- `TENANT_ID` — white-label tenant; sent as `X-Tenant-ID` on every call
+  (PLT-14).

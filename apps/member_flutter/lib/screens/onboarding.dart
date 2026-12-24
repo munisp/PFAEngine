@@ -1,12 +1,25 @@
 import 'package:flutter/material.dart';
-import '../api/client.dart';
 
-/// Digital RSA onboarding: capture → NIN → BVN → selfie liveness →
-/// consent → RSA open (BR-04: under 10 minutes end-to-end).
+import '../api/client.dart';
+import '../session.dart';
+
+/// Digital RSA onboarding: details → NIN → BVN → selfie liveness → RSA open
+/// (BR-04: under 10 minutes end-to-end). Matches the KYC endpoints in
+/// api/openapi.yaml (/v1/members, /v1/kyc/nin/verify, /v1/kyc/bvn/verify,
+/// /v1/kyc/liveness, /v1/members/{id}/rsa).
 class OnboardingScreen extends StatefulWidget {
+  final ApiClient api;
   final String tenantId;
-  final String apiBase;
-  const OnboardingScreen({super.key, required this.tenantId, required this.apiBase});
+  final void Function(Session) onComplete;
+  final VoidCallback? onBack;
+
+  const OnboardingScreen({
+    super.key,
+    required this.api,
+    required this.tenantId,
+    required this.onComplete,
+    this.onBack,
+  });
 
   @override
   State<OnboardingScreen> createState() => _OnboardingScreenState();
@@ -14,6 +27,7 @@ class OnboardingScreen extends StatefulWidget {
 
 class _OnboardingScreenState extends State<OnboardingScreen> {
   int _step = 0;
+  bool _busy = false;
   final _name = TextEditingController();
   final _dob = TextEditingController();
   final _phone = TextEditingController();
@@ -22,62 +36,143 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   String? _personId;
   String _status = '';
 
-  ApiClient get _api => ApiClient(baseUrl: widget.apiBase, tenantId: widget.tenantId);
+  ApiClient get _api => widget.api;
 
   Future<void> _next() async {
-    setState(() => _status = 'Working…');
+    setState(() {
+      _busy = true;
+      _status = 'Working…';
+    });
     try {
       switch (_step) {
         case 0:
-          final p = await _api.createMember(_name.text, _dob.text, _phone.text);
-          _personId = p['id'] as String;
+          if (_name.text.trim().isEmpty ||
+              _dob.text.trim().isEmpty ||
+              _phone.text.trim().isEmpty) {
+            setState(() => _status = 'Please complete all fields');
+            return;
+          }
+          final p = await _api.createMember(
+              _name.text.trim(), _dob.text.trim(), _phone.text.trim());
+          _personId = '${p['id'] ?? p['person_id'] ?? ''}';
+          if (_personId!.isEmpty) {
+            setState(() => _status = 'Server did not return a person id');
+            return;
+          }
         case 1:
-          await _api.verifyNIN(_personId!, _nin.text, _name.text, _dob.text);
+          if (_nin.text.trim().length != 11) {
+            setState(() => _status = 'NIN must be 11 digits');
+            return;
+          }
+          await _api.verifyNIN(
+              _personId!, _nin.text.trim(), _name.text.trim(), _dob.text.trim());
         case 2:
-          await _api.validateBVN(_personId!, _bvn.text, _name.text, _dob.text, _phone.text);
+          await _api.validateBVN(_personId!, _bvn.text.trim(),
+              _name.text.trim(), _dob.text.trim(), _phone.text.trim());
         case 3:
-          // Selfie-video capture happens via camera package on device;
-          // the evidence reference is submitted here (FR-103).
-          final res = await _api.submitLiveness(_personId!, 'clean-selfie');
-          if (res['status'] != 'PASSED') {
-            setState(() => _status = 'Liveness: ${res['status']} — retry or manual review');
+          // Selfie capture happens via the camera package on device; the
+          // evidence reference is submitted here (FR-103).
+          final res =
+              await _api.submitLiveness(_personId!, 'clean-selfie');
+          if (res['status'] != null && res['status'] != 'PASSED') {
+            setState(() =>
+                _status = 'Liveness: ${res['status']} — retry or manual review');
             return;
           }
         case 4:
-          await _api.openRSA(_personId!, 'FUND_II'); // multi-fund default ≤49
-          if (mounted) Navigator.of(context).pushReplacementNamed('/dashboard');
+          final rsa = await _api.openRSA(_personId!, 'FUND_II');
+          if (!mounted) return;
+          widget.onComplete(Session(
+            memberId: '${rsa['member_id'] ?? rsa['rsa_pin'] ?? _personId}',
+            name: _name.text.trim(),
+            phone: _phone.text.trim(),
+            tenantId: widget.tenantId,
+          ));
+          return;
       }
-      setState(() { _step++; _status = ''; });
+      setState(() {
+        _step++;
+        _status = '';
+      });
+    } on ValidationException catch (e) {
+      setState(() => _status = e.fieldErrors.isNotEmpty
+          ? e.fieldErrors.entries.map((kv) => '${kv.key}: ${kv.value}').join('\n')
+          : e.message);
+    } on OfflineException {
+      setState(
+          () => _status = 'You appear to be offline — check your connection.');
     } catch (e) {
       setState(() => _status = e.toString());
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final steps = <Widget>[
-      _form('Your details', [_field(_name, 'Full name'), _field(_dob, 'Date of birth (YYYY-MM-DD)'), _field(_phone, 'Phone')]),
-      _form('NIN verification', [_field(_nin, 'National ID Number (11 digits)')]),
-      _form('BVN validation', [_field(_bvn, 'Bank Verification Number')]),
-      _form('Selfie liveness', [const Text('Center your face and follow the prompts.')]),
-      _form('Open your RSA', [const Text('Fund II (default). You can change funds later.')]),
+      _form('Your details', [
+        _field(_name, 'Full name'),
+        _field(_dob, 'Date of birth (YYYY-MM-DD)'),
+        _field(_phone, 'Phone', keyboard: TextInputType.phone),
+      ]),
+      _form('NIN verification',
+          [_field(_nin, 'National ID Number (11 digits)', keyboard: TextInputType.number)]),
+      _form('BVN validation',
+          [_field(_bvn, 'Bank Verification Number', keyboard: TextInputType.number)]),
+      _form('Selfie liveness',
+          [const Text('Center your face and follow the prompts.')]),
+      _form('Open your RSA',
+          [const Text('Fund II (default). You can change funds later.')]),
     ];
     return Scaffold(
-      appBar: AppBar(title: const Text('Open your RSA')),
+      appBar: AppBar(
+        title: const Text('Open your RSA'),
+        leading: widget.onBack != null
+            ? IconButton(
+                icon: const Icon(Icons.arrow_back), onPressed: widget.onBack)
+            : null,
+      ),
       body: Stepper(
         currentStep: _step,
-        controlsBuilder: (_, d) => ElevatedButton(onPressed: _next, child: Text(_step == 4 ? 'Finish' : 'Continue')),
-        steps: [for (var i = 0; i < steps.length; i++) Step(title: Text('Step ${i + 1}'), content: steps[i], isActive: i <= _step)],
+        controlsBuilder: (_, d) => Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: ElevatedButton(
+            onPressed: _busy ? null : _next,
+            child: Text(_step == 4 ? 'Finish' : 'Continue'),
+          ),
+        ),
+        steps: [
+          for (var i = 0; i < steps.length; i++)
+            Step(
+              title: Text('Step ${i + 1}'),
+              content: steps[i],
+              isActive: i <= _step,
+            ),
+        ],
       ),
-      bottomNavigationBar: _status.isEmpty ? null : Padding(padding: const EdgeInsets.all(12), child: Text(_status)),
+      bottomNavigationBar: _status.isEmpty
+          ? null
+          : Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(_status),
+            ),
     );
   }
 
   Widget _form(String title, List<Widget> children) => Column(
         crossAxisAlignment: CrossAxisAlignment.start,
-        children: [Text(title, style: const TextStyle(fontWeight: FontWeight.bold)), ...children],
+        children: [
+          Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+          ...children,
+        ],
       );
 
-  Widget _field(TextEditingController c, String label) =>
-      TextField(controller: c, decoration: InputDecoration(labelText: label));
+  Widget _field(TextEditingController c, String label,
+          {TextInputType? keyboard}) =>
+      TextField(
+        controller: c,
+        keyboardType: keyboard,
+        decoration: InputDecoration(labelText: label),
+      );
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/persist"
 )
 
 var (
@@ -102,6 +103,7 @@ type Service struct {
 	seq    int
 	ledger Ledger           // nil = legacy state-only mode (tests); injected at boot
 	bus    events.Publisher // nil = no-op (SetBus)
+	sink   persist.Sink     // nil = in-memory only (AttachSink)
 }
 
 func NewService() *Service { return &Service{claims: map[string]*Claim{}} }
@@ -164,6 +166,7 @@ func (s *Service) Submit(tenantID, rsaID string, ct ClaimType, amount, rsaBalanc
 		TermMonths: termMonths, RuleVersion: ruleVersion, SubmittedAt: time.Now().UTC(),
 	}
 	s.claims[c.ID] = c
+	persist.Save(s.sink, kindClaim, tenantID, c.ID, *c)
 	bus := s.bus
 	s.mu.Unlock()
 	if bus != nil {
@@ -201,6 +204,7 @@ func (s *Service) Decide(id, approver string, approve bool, reason string) (*Cla
 		c.State = StateRejected
 	}
 	snap := *c
+	persist.Save(s.sink, kindClaim, c.TenantID, c.ID, snap)
 	bus := s.bus
 	s.mu.Unlock()
 	if bus != nil {
@@ -255,6 +259,7 @@ func (s *Service) InstructPayment(id, custodianRef string) error {
 	}
 	c.CustodianRef = custodianRef
 	c.State = StatePaymentInstructed
+	persist.Save(s.sink, kindClaim, c.TenantID, c.ID, *c)
 	return nil
 }
 
@@ -286,6 +291,7 @@ func (s *Service) ConfirmPaid(id, paymentRef string) error {
 	}
 	c.PaymentRef = paymentRef
 	c.State = StatePaid
+	persist.Save(s.sink, kindClaim, c.TenantID, c.ID, *c)
 	return nil
 }
 
@@ -315,6 +321,7 @@ func (s *Service) transition(id string, from, to ClaimState) error {
 		return ErrBadState
 	}
 	c.State = to
+	persist.Save(s.sink, kindClaim, c.TenantID, c.ID, *c)
 	return nil
 }
 

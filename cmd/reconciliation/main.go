@@ -7,10 +7,15 @@ import (
 	"sync"
 	"time"
 
+	"context"
 	"github.com/munisp/pfaengine/internal/appx"
+	"log"
+
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/contribution"
+	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/recon"
+	"github.com/munisp/pfaengine/internal/store"
 )
 
 type state struct {
@@ -24,8 +29,24 @@ func main() {
 	st := &state{engine: recon.NewEngine(), scheds: map[string]*contribution.Schedule{}, receipts: map[string][]recon.Receipt{}}
 	aud := audit.NewStore()
 
+	// DATABASE_URL wiring (remediation wave): open+ping the pool at boot so
+	// deploy healthchecks are honest. The recon engine has no store repo
+	// adapter yet, so the pool feeds the /readyz probe only.
+	var db *store.DB
+	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
+		pool, err := store.Open(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("reconciliation: DATABASE_URL set but store.Open failed: %v", err)
+		}
+		defer pool.Close()
+		db = pool
+		log.Printf("reconciliation: db: connected (DATABASE_URL set)")
+	} else {
+		log.Printf("reconciliation: DATABASE_URL unset — engine is in-memory only")
+	}
+
 	mux := http.NewServeMux()
-	appx.Health(mux, "reconciliation")
+	httpsrv.HealthProbes(mux, "reconciliation", httpsrv.DBReady(db))
 
 	mux.HandleFunc("POST /v1/reconciliation/run", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {

@@ -1,2 +1,148 @@
-Changed /tmp/df.dart
-Formatted 1 file (1 changed) in 0.00 seconds.
+import 'package:flutter/material.dart';
+
+import '../api/client.dart';
+
+/// Updates screen: PenCom notices, industry news and education — the
+/// category-filtered published feed from GET /api/v1/news, pinned first.
+class UpdatesScreen extends StatefulWidget {
+  final ApiClient api;
+  const UpdatesScreen({super.key, required this.api});
+
+  @override
+  State<UpdatesScreen> createState() => _UpdatesScreenState();
+}
+
+class _UpdatesScreenState extends State<UpdatesScreen> {
+  static const _categories = {
+    '': 'All',
+    'PENCOM_NOTICE': 'PenCom',
+    'INDUSTRY': 'Industry',
+    'PRODUCT': 'Product',
+    'EDUCATION': 'Education',
+  };
+
+  String _category = '';
+  List<Article>? _articles;
+  String _error = '';
+  final _expanded = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _error = '');
+    try {
+      final articles = await widget.api.newsFeed(
+          category: _category.isEmpty ? null : _category);
+      if (mounted) setState(() => _articles = articles);
+    } on OfflineException {
+      if (mounted) {
+        setState(() {
+          _error = 'You are offline — the news feed needs a connection.';
+          _articles = const [];
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = '$e';
+          _articles = const [];
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('News & updates')),
+      body: RefreshIndicator(
+        onRefresh: _load,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.all(16),
+          children: [
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final e in _categories.entries)
+                  ChoiceChip(
+                    label: Text(e.value),
+                    selected: _category == e.key,
+                    onSelected: (_) {
+                      setState(() {
+                        _category = e.key;
+                        _articles = null;
+                      });
+                      _load();
+                    },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            if (_error.isNotEmpty)
+              Text(_error, style: const TextStyle(color: Colors.red)),
+            if (_articles == null)
+              const Padding(
+                padding: EdgeInsets.all(40),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (_articles!.isEmpty && _error.isEmpty)
+              const Padding(
+                padding: EdgeInsets.only(top: 40),
+                child: Center(child: Text('Nothing published yet.')),
+              )
+            else
+              ..._articles!.map((a) {
+                final open = _expanded.contains(a.id);
+                return Card(
+                  child: InkWell(
+                    onTap: () => setState(() =>
+                        open ? _expanded.remove(a.id) : _expanded.add(a.id)),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              if (a.pinned)
+                                const Padding(
+                                  padding: EdgeInsets.only(right: 6),
+                                  child: Icon(Icons.push_pin, size: 16),
+                                ),
+                              Expanded(
+                                child: Text(a.title,
+                                    style: const TextStyle(
+                                        fontWeight: FontWeight.bold)),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '${_categories[a.category] ?? a.category}'
+                            '${a.publishedAt.isNotEmpty ? ' · ${a.publishedAt.substring(0, a.publishedAt.length < 10 ? a.publishedAt.length : 10)}' : ''}',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            a.body,
+                            maxLines: open ? null : 2,
+                            overflow:
+                                open ? TextOverflow.visible : TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              }),
+          ],
+        ),
+      ),
+    );
+  }
+}

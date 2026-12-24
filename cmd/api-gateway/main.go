@@ -3,6 +3,22 @@
 // Tranche 8: path-prefix reverse-proxy routing to backend services with
 // env-driven service discovery, aggregated /readyz across backends, and
 // the shared httpsrv server (probes, request IDs, graceful shutdown).
+//
+// Route-coverage wave: EVERY public API route now transits the gateway.
+// The route table below maps each first-class /api/v1 noun (plus the
+// contested deeper paths) to its owning service. Backends fall into two
+// path conventions:
+//
+//   - member-svc mounts the documented API natively under /api/v1/...
+//     (stripAPI=false — the path is forwarded unchanged);
+//   - every other service mounts its surface under /v1/..., so the
+//     gateway rewrites /api/v1/... -> /v1/... before forwarding
+//     (stripAPI=true).
+//
+// Go 1.22+ ServeMux longest-match resolution arbitrates the contested
+// nouns: e.g. "POST /api/v1/statements/verify" (member-svc HMAC verify)
+// wins over the statement subtree, while GET /api/v1/statements/verify
+// falls through to cmd/statement.
 package main
 
 import (
@@ -13,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -60,43 +77,169 @@ func (b *tokenBucket) Allow(key string) bool {
 	return true
 }
 
-// backend is an upstream service resolved from the environment.
+// backend is an upstream service mount resolved from the environment.
 type backend struct {
-	name   string
-	prefix string // path prefix routed to this service
-	base   *url.URL
+	name     string
+	pattern  string // mux pattern; may carry a method prefix ("POST /...")
+	subtree  bool   // also mount pattern+"/" (prefix routing)
+	stripAPI bool   // forward /api/v1/... to the backend as /v1/...
+	base     *url.URL
+}
+
+// routePath returns the pattern without its optional method prefix (used
+// by the contract/coverage tests).
+func (b backend) routePath() string {
+	if i := strings.IndexByte(b.pattern, ' '); i >= 0 {
+		return b.pattern[i+1:]
+	}
+	return b.pattern
+}
+
+// backendSpec is the env-driven row of the route table.
+type backendSpec struct {
+	name     string
+	pattern  string
+	subtree  bool
+	stripAPI bool
+	env      string
+	def      string
+}
+
+// backendSpecs is the full gateway route table: every public API noun
+// routed to its owning service. Contested paths are mounted as exact (or
+// method-scoped) patterns so ServeMux longest-match picks the documented
+// owner; the /api/v1/members subtree stays on member-svc, which owns the
+// balance/statement/alive/locale/cases surface exercised by scripts/e2e.sh.
+var backendSpecs = []backendSpec{
+	// ---- member-svc (monolith domain surface, native /api/v1 mounts) ----
+	{"member-svc", "/api/v1/contributions/upload", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "POST /api/v1/statements/verify", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "GET /api/v1/audit/export", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/funds/performance", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/funds/{id}/nav/series", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/members", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/recon", true, false, "RECON_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/onboarding", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/mpg", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/ppf", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/pencare", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/investment", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/advisory", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/escalation", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/roundup", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/glidepath", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/literacy", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/mortgage", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/claimsfast", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/succession", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/fraud", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/ml", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/readiness", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/diaspora", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/agents", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/embedded", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/regfile", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/esg", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/cases", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/crm", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/ekyc", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/kyb", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/payroll", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/pencom", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/jobs", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/pricing", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/partners", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/geo", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/ussd", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/forms", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/documents", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/branches", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/appointments", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/disclosures", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/news", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/tenancy", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// ---- cmd/member (RSA registry; native /v1 mounts → strip /api) ----
+	{"member", "/api/v1/members/{id}", false, true, "MEMBER_CORE_SERVICE_URL", "http://member:8083"},
+	{"member", "/api/v1/members/{id}/rsa", false, true, "MEMBER_CORE_SERVICE_URL", "http://member:8083"},
+	{"member", "/api/v1/rsa", true, true, "MEMBER_CORE_SERVICE_URL", "http://member:8083"},
+	{"member", "/api/v1/rsas", true, true, "MEMBER_CORE_SERVICE_URL", "http://member:8083"},
+	// ---- cmd/contribution ----
+	{"contribution", "/api/v1/contributions", true, true, "CONTRIBUTION_SERVICE_URL", "http://contribution:8084"},
+	{"contribution", "/api/v1/employers/{id}/schedules", false, true, "CONTRIBUTION_SERVICE_URL", "http://contribution:8084"},
+	{"contribution", "/api/v1/members/{id}/contributions", false, true, "CONTRIBUTION_SERVICE_URL", "http://contribution:8084"},
+	// ---- cmd/reconciliation ----
+	{"reconciliation", "/api/v1/reconciliation", true, true, "RECONCILIATION_SERVICE_URL", "http://reconciliation:8085"},
+	// ---- cmd/ledger ----
+	{"ledger", "/api/v1/ledger", true, true, "LEDGER_SERVICE_URL", "http://ledger:8086"},
+	// ---- cmd/statement ----
+	{"statement", "/api/v1/statements", true, true, "STATEMENT_SERVICE_URL", "http://statement:8087"},
+	{"statement", "/api/v1/members/{id}/statement.pdf", false, true, "STATEMENT_SERVICE_URL", "http://statement:8087"},
+	// ---- cmd/reporting ----
+	{"reporting", "/api/v1/reports", true, true, "REPORTING_SERVICE_URL", "http://reporting:8088"},
+	// ---- cmd/notification (incl. the public Meta webhook callback) ----
+	{"notification", "/api/v1/notifications", true, true, "NOTIFICATION_SERVICE_URL", "http://notification:8089"},
+	{"notification", "/webhooks/whatsapp", true, false, "NOTIFICATION_SERVICE_URL", "http://notification:8089"},
+	// ---- cmd/audit ----
+	{"audit", "/api/v1/audit", true, true, "AUDIT_SERVICE_URL", "http://audit:8090"},
+	// ---- cmd/employer-portal ----
+	{"employer-portal", "/api/v1/employers", true, true, "EMPLOYER_PORTAL_SERVICE_URL", "http://employer-portal:8091"},
+	// ---- cmd/benefit (documented as /v1/claims + /v1/death-claims) ----
+	{"benefit", "/api/v1/claims", true, true, "BENEFIT_SERVICE_URL", "http://benefit:8092"},
+	{"benefit", "/api/v1/death-claims", true, true, "BENEFIT_SERVICE_URL", "http://benefit:8092"},
+	// ---- cmd/transfer ----
+	{"transfer", "/api/v1/transfers", true, true, "TRANSFER_SERVICE_URL", "http://transfer:8093"},
+	// ---- cmd/fund-pricing ----
+	{"fund-pricing", "/api/v1/funds", true, true, "FUND_PRICING_SERVICE_URL", "http://fund-pricing:8094"},
+	{"fund-pricing", "/api/v1/rsas/{id}/value", false, true, "FUND_PRICING_SERVICE_URL", "http://fund-pricing:8094"},
+	// ---- cmd/kyc ----
+	{"kyc", "/api/v1/kyc", true, true, "KYC_SERVICE_URL", "http://kyc:8082"},
+	// ---- cmd/identity (login is the only anonymous route, enforced
+	// service-side by RequireAuth — see cmd/identity) ----
+	{"identity", "/api/v1/login", true, true, "IDENTITY_SERVICE_URL", "http://identity:8081"},
+	{"identity", "/api/v1/tenants", true, true, "IDENTITY_SERVICE_URL", "http://identity:8081"},
+	{"identity", "/api/v1/staff", true, true, "IDENTITY_SERVICE_URL", "http://identity:8081"},
+	{"identity", "/api/v1/accounts", true, true, "IDENTITY_SERVICE_URL", "http://identity:8081"},
+	{"identity", "/api/v1/consents", true, true, "IDENTITY_SERVICE_URL", "http://identity:8081"},
+	// ---- cmd/scheduler (job-run introspection; triggers live on member-svc) ----
+	{"scheduler", "GET /api/v1/jobs/runs", false, true, "SCHEDULER_SERVICE_URL", "http://scheduler:8098"},
 }
 
 // backends resolves service URLs from env vars (one per service), falling
-// back to the docker-compose defaults.
+// back to the docker-compose/k8s ClusterIP defaults.
 func backends() []backend {
-	specs := []struct {
-		name, prefix, env, def string
-	}{
-		{"member-svc", "/api/v1/members", "MEMBER_SERVICE_URL", "http://member-svc:8096"},
-		{"member-svc", "/api/v1/contributions", "CONTRIBUTION_SERVICE_URL", "http://member-svc:8096"},
-		{"member-svc", "/api/v1/recon", "RECON_SERVICE_URL", "http://member-svc:8096"},
-		{"member-svc", "/api/v1/statements", "STATEMENT_SERVICE_URL", "http://member-svc:8096"},
-		{"member-svc", "/api/v1/audit", "AUDIT_SERVICE_URL", "http://member-svc:8096"},
-		{"kyc", "/api/v1/kyc", "KYC_SERVICE_URL", "http://kyc:8082"},
-		{"benefit", "/api/v1/benefits", "BENEFIT_SERVICE_URL", "http://benefit:8092"},
-		{"transfer", "/api/v1/transfers", "TRANSFER_SERVICE_URL", "http://transfer:8093"},
-	}
-	out := make([]backend, 0, len(specs))
-	for _, s := range specs {
+	out := make([]backend, 0, len(backendSpecs))
+	for _, s := range backendSpecs {
 		u, err := url.Parse(httpsrv.Getenv(s.env, s.def))
 		if err != nil {
 			continue // invalid env URL: leave route unmounted rather than crash
 		}
-		out = append(out, backend{name: s.name, prefix: s.prefix, base: u})
+		out = append(out, backend{
+			name:     s.name,
+			pattern:  s.pattern,
+			subtree:  s.subtree,
+			stripAPI: s.stripAPI,
+			base:     u,
+		})
 	}
 	return out
 }
 
-// proxyFor builds a reverse proxy that forwards the path unchanged and
+// proxyFor builds a reverse proxy that forwards the path (rewriting
+// /api/v1/... -> /v1/... for backends that mount the bare API) and
 // surfaces upstream failures in the canonical error envelope.
 func proxyFor(b backend) http.Handler {
 	p := httputil.NewSingleHostReverseProxy(b.base)
+	director := p.Director
+	p.Director = func(r *http.Request) {
+		director(r)
+		if b.stripAPI {
+			r.URL.Path = strings.TrimPrefix(r.URL.Path, "/api/")
+			if !strings.HasPrefix(r.URL.Path, "/") {
+				r.URL.Path = "/" + r.URL.Path
+			}
+			r.URL.RawPath = ""
+		}
+	}
 	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		httpsrv.WriteError(w, http.StatusBadGateway, "UPSTREAM_UNAVAILABLE", err)
 	}
@@ -164,12 +307,15 @@ func main() {
 
 	mux := http.NewServeMux()
 
-	// Tranche 8: path-prefix routing to backend services (/api/v1/...).
+	// Full route coverage: every public API route transits the gateway.
+	// ServeMux longest-match arbitrates contested nouns (see backendSpecs).
 	bs := backends()
 	for _, b := range bs {
 		p := proxyFor(b)
-		mux.Handle(b.prefix+"/", p)
-		mux.Handle(b.prefix, p)
+		mux.Handle(b.pattern, p)
+		if b.subtree {
+			mux.Handle(b.pattern+"/", p)
+		}
 	}
 
 	// Webhook management + dev event ingress (tenant-scoped, rate limited).
@@ -245,7 +391,8 @@ func wireDispatch(bus *events.Bus, disp *webhk.Dispatcher) {
 
 // Routes returns the gateway's route table for the OpenAPI contract test:
 // concrete routes as "METHOD /path" and reverse-proxy mounts as
-// "PROXY /prefix".
+// "PROXY /path" (method prefixes stripped — the proxy is method-agnostic
+// unless the mount pattern carries one).
 func Routes() []string {
 	out := []string{
 		"POST /v1/webhooks",
@@ -253,7 +400,7 @@ func Routes() []string {
 		"POST /v1/events",
 	}
 	for _, b := range backends() {
-		out = append(out, "PROXY "+b.prefix)
+		out = append(out, "PROXY "+b.routePath())
 	}
 	return out
 }

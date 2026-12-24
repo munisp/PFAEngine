@@ -908,16 +908,22 @@ func (e *Engine) decideLocked(tenantID, id, actor string) (events.Envelope, bool
 }
 
 // Override lets staff approve or reject a manual-review session, resolving
-// the linked KYC_REVIEW case when one exists.
+// the linked KYC_REVIEW case when one exists. A staff approval emits
+// kyc.verified (the same backbone topic as an auto-approve decision) so
+// downstream consumers — e.g. the onboarding auto-advance — treat both
+// verification paths uniformly. Rejections stay silent (no canonical
+// topic), matching Decide. The envelope is published after the lock
+// releases.
 func (e *Engine) Override(tenantID, id string, approve bool, actor, note string) (sess Session, err error) {
 	defer func() { e.persistAfter(&sess, &err) }()
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	s, err := e.get(tenantID, id)
 	if err != nil {
+		e.mu.Unlock()
 		return Session{}, err
 	}
 	if s.State != StateDecided || s.Decision != DecisionManualReview {
+		e.mu.Unlock()
 		return Session{}, ErrBadTransition
 	}
 	if approve {
@@ -933,5 +939,11 @@ func (e *Engine) Override(tenantID, id string, approve bool, actor, note string)
 		_, _ = e.cases.Resolve(tenantID, s.CaseID, note, code, actor)
 	}
 	e.logLocked(s, actor, "OVERRIDE", fmt.Sprintf("approve=%v note=%s", approve, note))
-	return *s, nil
+	env, hasEnv := decisionEvent(s)
+	sess = *s
+	e.mu.Unlock()
+	if hasEnv {
+		e.publish(env)
+	}
+	return sess, nil
 }

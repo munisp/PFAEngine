@@ -10,6 +10,7 @@ import (
 
 	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/persist"
 )
 
 type Retiree struct {
@@ -51,6 +52,7 @@ type Register struct {
 	runs     []PayrollRun
 	seq      int
 	bus      events.Publisher // nil = no-op (SetBus)
+	sink     persist.Sink     // nil = in-memory only (AttachSink)
 }
 
 func NewRegister() *Register { return &Register{retirees: map[string]*Retiree{}} }
@@ -75,6 +77,7 @@ func (r *Register) Enroll(tenantID, rsaID string, monthly money.Kobo, bankRef st
 		NextLivenessDue: verifiedAt.AddDate(1, 0, 0), // 12-month cycle (FR-108)
 	}
 	r.retirees[rsaID] = rt
+	persist.Save(r.sink, kindRetiree, tenantID, rsaID, *rt)
 	return rt
 }
 
@@ -90,6 +93,7 @@ func (r *Register) RecordLiveness(rsaID string, at time.Time) bool {
 	rt.NextLivenessDue = at.AddDate(1, 0, 0)
 	rt.Status = "ACTIVE"
 	tenantID := rt.TenantID
+	persist.Save(r.sink, kindRetiree, tenantID, rsaID, *rt)
 	bus := r.bus
 	r.mu.Unlock()
 	if bus != nil {
@@ -109,6 +113,7 @@ func (r *Register) SetNextOfKin(rsaID, nokID string) bool {
 		return false
 	}
 	rt.NextOfKinID = nokID
+	persist.Save(r.sink, kindRetiree, rt.TenantID, rsaID, *rt)
 	return true
 }
 
@@ -122,6 +127,7 @@ func (r *Register) RecordLivenessEvidence(rsaID string, at time.Time) bool {
 	defer r.mu.Unlock()
 	rt := r.retirees[rsaID]
 	rt.EvidenceRetainedUntil = at.AddDate(EvidenceRetentionYears, 0, 0)
+	persist.Save(r.sink, kindRetiree, rt.TenantID, rsaID, *rt)
 	return true
 }
 
@@ -144,6 +150,7 @@ func (r *Register) NOKNotifications(tenantID string, now time.Time) []string {
 func (r *Register) Campaign(tenantID string, now time.Time) (dueSoon, suspended []string) {
 	r.mu.Lock()
 	var envs []events.Envelope
+	var changed []Retiree
 	for _, rt := range r.retirees {
 		if rt.TenantID != tenantID {
 			continue
@@ -157,17 +164,22 @@ func (r *Register) Campaign(tenantID string, now time.Time) (dueSoon, suspended 
 				envs = append(envs, events.New(events.TopicRetireeSuspended, tenantID, rt.RSAID, "retiree", map[string]any{
 					"rsa_id": rt.RSAID, "status": "SUSPENDED",
 				}))
+				changed = append(changed, *rt)
 			}
 		case now.After(rt.NextLivenessDue):
 			if rt.Status != "GRACE" {
+				rt.Status = "GRACE"
 				envs = append(envs, events.New(events.TopicLivenessDue, tenantID, rt.RSAID, "retiree", map[string]any{
 					"rsa_id": rt.RSAID, "status": "GRACE",
 					"next_liveness_due": rt.NextLivenessDue,
 				}))
+				changed = append(changed, *rt)
 			}
-			rt.Status = "GRACE"
 			dueSoon = append(dueSoon, rt.RSAID)
 		}
+	}
+	for _, c := range changed {
+		persist.Save(r.sink, kindRetiree, tenantID, c.RSAID, c)
 	}
 	bus := r.bus
 	r.mu.Unlock()
@@ -196,6 +208,7 @@ func (r *Register) RunPayroll(tenantID, period string, now time.Time) PayrollRun
 		}
 	}
 	r.runs = append(r.runs, run)
+	persist.Save(r.sink, kindPayrollRun, tenantID, run.ID, run)
 	return run
 }
 

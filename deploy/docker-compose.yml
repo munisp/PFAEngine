@@ -534,7 +534,9 @@ services:
     build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: analytics-svc } }
     environment:
       PORT: "8097"
-      DATABASE_URL: postgres://postgres:pfaengine@postgres:5432/pfaengine
+      # SELECT-only over the analytics schema: least-privilege reader
+      # role (db/migrations/0016_analytics_read_role.sql).
+      DATABASE_URL: postgres://pfaengine_read:${POSTGRES_READ_PASSWORD:-pfaengine-read}@postgres:5432/pfaengine?sslmode=disable
       # CDC watermark for GET /v1/analytics/cdc-status (200 {cdc_enabled:false}
       # when absent — full refresh is a supported mode, not an error).
       CDC_WATERMARK_PATH: /lake/bronze/cdc_watermark.json
@@ -555,10 +557,12 @@ services:
     build: { context: .., dockerfile: deploy/analytics.Dockerfile }
     profiles: ["analytics"]
     environment:
-      # Superuser kept deliberately: analytics/run.py does CREATE SCHEMA /
-      # DROP+CREATE TABLE in the `analytics` schema, which the
-      # least-privilege pfaengine_app role (0013) must not hold.
-      DATABASE_URL: postgres://postgres:pfaengine@postgres:5432/pfaengine
+      # Least-privilege split (db/migrations/0016_analytics_read_role.sql)
+      # — no superuser: the extract runs as pfaengine_read (SELECT-only
+      # over public), the gold export as pfaengine_analytics (owns the
+      # analytics schema). Passwords via ALTER ROLE (docs/RUNBOOK-DB.md).
+      ANALYTICS_READ_DATABASE_URL: postgres://pfaengine_read:${POSTGRES_READ_PASSWORD:-pfaengine-read}@postgres:5432/pfaengine?sslmode=disable
+      ANALYTICS_DATABASE_URL: postgres://pfaengine_analytics:${POSTGRES_ANALYTICS_PASSWORD:-pfaengine-analytics}@postgres:5432/pfaengine?sslmode=disable
       LAKE_DIR: /lake
     volumes: ["lakedata:/lake"]
     depends_on:
@@ -579,8 +583,10 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: pfaengine
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: pfaengine
+      # Dashboards read the analytics schema only — least-privilege
+      # reader role (db/migrations/0016_analytics_read_role.sql).
+      POSTGRES_USER: pfaengine_read
+      POSTGRES_PASSWORD: ${POSTGRES_READ_PASSWORD:-pfaengine-read}
     ports: ["3001:3000"]
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro

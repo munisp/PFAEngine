@@ -17,6 +17,7 @@ import (
 
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/authn"
+	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/kyc"
 	"github.com/munisp/pfaengine/internal/micropension"
@@ -312,6 +313,60 @@ func (d *deps) payload(caseID string) onboardPayload {
 	d.onbMu.Lock()
 	defer d.onbMu.Unlock()
 	return d.onbPayloads[caseID]
+}
+
+// subscribeEvents wires the Wave-3 in-process event backbone into the
+// onboarding framework: a kyc.verified decision (eKYC auto-approve, a staff
+// override of a manual-review session, or a docupload approval) backfills
+// the identity-evidence steps of every open person-facing onboarding case
+// belonging to the verified subject and runs the activation hook when the
+// case completes. Maker-checker pipelines (EMPLOYER/STAFF/TENANT) are
+// untouched — they carry no identity-evidence steps and still require the
+// human approval gate. No-op for non-Bus publishers (e.g. the Kafka
+// adapter, whose consumers replay through the worker).
+func (d *deps) subscribeEvents(bus events.Publisher) {
+	sb, ok := bus.(*events.Bus)
+	if !ok {
+		return
+	}
+	sb.Subscribe(events.TopicKYCVerified, d.onKYCVerified)
+}
+
+// onKYCVerified handles one kyc.verified envelope. The verified subject is
+// matched against open person-facing cases by case ID (self-service
+// onboarding, where the eKYC session runs against the case) or by RefID
+// (KYC refresh on an already-linked member). NDPA consent and the RSA
+// opening stay manual; the case auto-activates only when identity evidence
+// was its last gap.
+func (d *deps) onKYCVerified(env events.Envelope) {
+	var p struct {
+		MemberID string `json:"member_id"`
+	}
+	if err := json.Unmarshal(env.Payload, &p); err != nil || p.MemberID == "" {
+		return
+	}
+	ctx := context.Background()
+	actor := env.Actor
+	if actor == "" {
+		actor = "ekyc"
+	}
+	for _, c := range d.onb.List(ctx, env.TenantID, "", "") {
+		if !personFacing[c.Stakeholder] || (c.ID != p.MemberID && c.RefID != p.MemberID) {
+			continue
+		}
+		if err := d.onb.AdvanceKYCVerified(ctx, env.TenantID, c.ID, actor); err != nil {
+			if !errors.Is(err, onboarding.ErrCaseClosed) {
+				log.Printf("member-svc: kyc.verified advance %s: %v", c.ID, err)
+			}
+			continue
+		}
+		d.audit.Append(audit.Record{TenantID: env.TenantID, Actor: actor,
+			Action: "onboarding.kyc.verified", EntityType: "onboarding_case", EntityID: c.ID,
+			After: map[string]any{"member_id": p.MemberID, "event_id": env.ID}})
+		if got, ok := d.onb.Get(ctx, env.TenantID, c.ID); ok {
+			d.maybeActivate(ctx, env.TenantID, got)
+		}
+	}
 }
 
 // writeOnboardingError maps onboarding domain errors onto HTTP statuses.

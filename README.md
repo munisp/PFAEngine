@@ -158,11 +158,19 @@ Any rules-engine change that alters these numbers fails CI.
   envelope, request-ID propagation (`X-Request-ID`), tenant middleware
   (`X-Tenant-ID`, 400 when missing), and an authn-backed bearer-token
   middleware hook (tokens are only issued after password + TOTP).
-- `cmd/api-gateway`: path-prefix reverse-proxy routing (`/api/v1/members`
-  → member service, `/api/v1/contributions`, `/api/v1/recon`, …) with
-  env-driven service discovery (`MEMBER_SERVICE_URL`, …) and aggregated
-  readiness across all configured backends; upstream failures surface as
-  502 in the canonical envelope.
+- `cmd/api-gateway`: full-coverage reverse proxy — every public API route
+  transits the gateway. The route table (`backendSpecs` in
+  cmd/api-gateway/main.go) maps each `/api/v1` noun to its owning service
+  with env-driven discovery (`MEMBER_SERVICE_URL`, `KYC_SERVICE_URL`,
+  `IDENTITY_SERVICE_URL`, …; one `*_SERVICE_URL` per service with k8s
+  ClusterIP defaults). member-svc mounts `/api/v1/...` natively; the
+  other services mount `/v1/...`, so the gateway rewrites `/api` away
+  before forwarding (`stripAPI`). Contested nouns (e.g.
+  `/api/v1/members/{id}`, `/api/v1/statements/verify`) resolve via Go
+  ServeMux longest-match. Aggregated readiness across all configured
+  backends; upstream failures surface as 502 in the canonical envelope.
+  `TestRouteCoverage` (cmd/api-gateway/openapi_test.go) fails the build
+  if any documented OpenAPI path bypasses the gateway.
 - `cmd/member-svc`: hardened member service wiring the domain packages
   over HTTP — KYC-gated onboarding (`kyc.VerifyNIN`/`ValidateBVN`),
   `GET /api/v1/members/{id}/balance` from the ledger, CSV contribution

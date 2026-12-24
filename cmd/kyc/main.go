@@ -3,13 +3,16 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/kyc"
+	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/vendors"
 )
 
@@ -66,8 +69,24 @@ func main() {
 	svc := kyc.NewService(appx.Env("KYC_HASH_SALT", "dev-kyc-salt"), providers...)
 	aud := audit.NewStore()
 
+	// DATABASE_URL wiring (remediation wave): open+ping the pool at boot so
+	// deploy healthchecks are honest. The kyc engine has no store repo
+	// adapter yet, so the pool feeds the /readyz probe only.
+	var db *store.DB
+	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
+		pool, err := store.Open(context.Background(), dsn)
+		if err != nil {
+			log.Fatalf("kyc: DATABASE_URL set but store.Open failed: %v", err)
+		}
+		defer pool.Close()
+		db = pool
+		log.Printf("kyc: db: connected (DATABASE_URL set)")
+	} else {
+		log.Printf("kyc: DATABASE_URL unset — provider facade is in-memory only")
+	}
+
 	mux := http.NewServeMux()
-	appx.Health(mux, "kyc")
+	httpsrv.HealthProbes(mux, "kyc", httpsrv.DBReady(db))
 
 	mux.HandleFunc("POST /v1/kyc/nin/verify", func(w http.ResponseWriter, r *http.Request) {
 		var in struct{ PersonID, NIN, Name, DOB string }

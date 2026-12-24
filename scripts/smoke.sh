@@ -52,10 +52,18 @@ echo "== start =="
 # (X-Tenant-ID / X-Actor*); strict verified-token mode is covered in e2e.sh.
 PORT=$SVC_PORT AUTH_DEV_MODE=true "$BIN/member-svc" >"$BIN/member-svc.log" 2>&1 &
 SVC_PID=$!
+# The gateway now proxies the FULL route table (route-coverage wave); every
+# backend URL is pinned at the single member-svc so the aggregated /readyz
+# check stays honest in this one-service harness.
 PORT=$GW_PORT AUTH_DEV_MODE=true \
     MEMBER_SERVICE_URL=$SVC CONTRIBUTION_SERVICE_URL=$SVC RECON_SERVICE_URL=$SVC \
     STATEMENT_SERVICE_URL=$SVC AUDIT_SERVICE_URL=$SVC \
     KYC_SERVICE_URL=$SVC BENEFIT_SERVICE_URL=$SVC TRANSFER_SERVICE_URL=$SVC \
+    MEMBER_CORE_SERVICE_URL=$SVC RECONCILIATION_SERVICE_URL=$SVC \
+    LEDGER_SERVICE_URL=$SVC REPORTING_SERVICE_URL=$SVC \
+    NOTIFICATION_SERVICE_URL=$SVC EMPLOYER_PORTAL_SERVICE_URL=$SVC \
+    FUND_PRICING_SERVICE_URL=$SVC IDENTITY_SERVICE_URL=$SVC \
+    SCHEDULER_SERVICE_URL=$SVC \
     "$BIN/api-gateway" >"$BIN/api-gateway.log" 2>&1 &
 GW_PID=$!
 

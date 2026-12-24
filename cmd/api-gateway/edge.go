@@ -26,11 +26,15 @@ var identityHeaders = []string{
 }
 
 // gatewayPublicPaths are the method+path pairs forwarded without any
-// identity derivation: inbound vendor webhooks and public callbacks. They
-// still get their identity headers stripped — a public route must never
-// receive client-supplied identity.
+// identity derivation: inbound vendor webhooks and public callbacks (see
+// deploy/k8s/ingress.yaml — the same paths are the only ones vendors can
+// reach from outside). They still get their identity headers stripped — a
+// public route must never receive client-supplied identity.
 var gatewayPublicPaths = map[string]bool{
-	"POST /v1/webhooks": true, // inbound vendor webhook registration/delivery path
+	"POST /v1/webhooks":          true, // inbound vendor webhook registration/delivery path
+	"POST /api/v1/ussd/callback": true, // Africa's Talking USSD session callback (INT-08)
+	"GET /webhooks/whatsapp":     true, // Meta Cloud API subscription challenge
+	"POST /webhooks/whatsapp":    true, // Meta Cloud API inbound deliveries
 }
 
 func isGatewayPublic(r *http.Request) bool {

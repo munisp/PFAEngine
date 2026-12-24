@@ -12,13 +12,16 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/benefit"
+	"github.com/munisp/pfaengine/internal/death"
 	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/persist"
 	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/stream"
 )
@@ -38,10 +41,36 @@ func main() {
 		lg.AttachRepo(store.NewLedgerRepo(db))
 		ledger.OnError = func(err error) { log.Printf("benefit: ledger write-through: %v", err) }
 		log.Printf("benefit: ledger write-through to Postgres (single ledger authority)")
+		// Wave 4: claim store persistence — claims write through to the
+		// snapshot store and rehydrate on boot so SUBMITTED/INSTRUCTED/PAID
+		// status and ledger references (PAYOUT:/SETTLE:{claimID}) survive
+		// restarts. Restore runs before the server accepts traffic.
+		snapRepo := store.NewSnapshotRepo(db)
+		svc.AttachSink(snapRepo)
+		persist.OnError = func(err error) { log.Printf("benefit: snapshot persist: %v", err) }
+		tenantList := appx.Env("CASEMGMT_TENANTS", appx.Env("DEFAULT_TENANT", "demo"))
+		for _, t := range strings.Split(tenantList, ",") {
+			if t = strings.TrimSpace(t); t == "" {
+				continue
+			}
+			snaps, err := snapRepo.LoadSnapshots(context.Background(), t)
+			if err != nil {
+				log.Printf("benefit: snapshot load %s: %v", t, err)
+				continue
+			}
+			if err := svc.Restore(snaps); err != nil {
+				log.Printf("benefit: claim restore %s: %v", t, err)
+			}
+		}
 	} else {
-		log.Printf("benefit: DATABASE_URL unset — ledger is in-memory only")
+		log.Printf("benefit: DATABASE_URL unset — ledger and claim store are in-memory only")
 	}
 	svc.AttachLedger(lg)
+
+	// FR-512/BR-20: death-benefit claims engine. Approval wires the standard
+	// payout path (benefit claim -> custodian instruction -> ledger debit of
+	// the deceased member's RSA against PAYOUT-CLEARING).
+	dth := death.NewEngine()
 
 	// Wave 3 event backbone: Kafka-backed bus when KAFKA_BROKERS is set,
 	// in-process bus otherwise. Engines publish after their locks release.
@@ -51,11 +80,12 @@ func main() {
 		log.Printf("benefit: event backbone: Kafka publisher (%s)", brokers)
 	}
 	svc.SetBus(bus)
+	dth.SetBus(bus)
 
-	appx.Serve("benefit", appx.Env("PORT", "8092"), appx.TenantMiddleware(newMux(svc, aud, lg)))
+	appx.Serve("benefit", appx.Env("PORT", "8092"), appx.TenantMiddleware(newMux(svc, aud, lg, dth)))
 }
 
-func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger) *http.ServeMux {
+func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *death.Engine) *http.ServeMux {
 	mux := http.NewServeMux()
 	appx.Health(mux, "benefit")
 
@@ -174,7 +204,185 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger) *http.Ser
 		appx.JSON(w, 200, c)
 	})
 
+	// ---- Death-benefit claims (FR-512 / BR-20) -----------------------------
+	// Staff-gated (verified identity header, rewritten by the edge): submit
+	// -> verify docs + NOK KYC -> approve (maker-checker) -> payout through
+	// the standard benefit clearing path, debiting the deceased member's RSA.
+
+	mux.HandleFunc("POST /v1/death-claims", func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := staffActor(w, r)
+		if !ok {
+			return
+		}
+		var in struct {
+			RSAID        string `json:"rsa_id"`
+			DeceasedName string `json:"deceased_name"`
+			DocType      string `json:"doc_type"` // WILL_PROBATE | LETTER_OF_ADMIN
+			NOKID        string `json:"nok_id"`
+			AmountKobo   int64  `json:"amount_kobo"` // 0 = full RSA balance at payout
+		}
+		if err := appx.Decode(r, &in); err != nil {
+			appx.Err(w, 400, "BAD_REQUEST", err)
+			return
+		}
+		dt, err := parseDocType(in.DocType)
+		if err != nil {
+			appx.Err(w, 400, "BAD_DOC_TYPE", err)
+			return
+		}
+		if in.RSAID == "" || in.DeceasedName == "" {
+			appx.Err(w, 400, "BAD_REQUEST", errS("rsa_id and deceased_name are required"))
+			return
+		}
+		c, err := dth.Submit(appx.TenantOf(r), in.RSAID, in.DeceasedName, dt, in.NOKID, money.Kobo(in.AmountKobo), actor)
+		if err != nil {
+			appx.Err(w, 422, "CLAIM_REJECTED", err)
+			return
+		}
+		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: actor, Action: "death_claim.submitted", EntityType: "death_claim", EntityID: c.ID, After: c})
+		appx.JSON(w, 201, c)
+	})
+
+	mux.HandleFunc("GET /v1/death-claims", func(w http.ResponseWriter, r *http.Request) {
+		appx.JSON(w, 200, map[string]any{"claims": dth.List(appx.TenantOf(r), death.ClaimStatus(r.URL.Query().Get("status")))})
+	})
+
+	mux.HandleFunc("GET /v1/death-claims/{id}", func(w http.ResponseWriter, r *http.Request) {
+		c, ok := dth.Get(appx.TenantOf(r), appx.Path(r, "id"))
+		if !ok {
+			appx.Err(w, 404, "NOT_FOUND", errS("death claim not found"))
+			return
+		}
+		appx.JSON(w, 200, c)
+	})
+
+	mux.HandleFunc("POST /v1/death-claims/{id}/verify-docs", func(w http.ResponseWriter, r *http.Request) {
+		actor, ok := staffActor(w, r)
+		if !ok {
+			return
+		}
+		var in struct {
+			NOKKYCPassed bool `json:"nok_kyc_passed"`
+		}
+		if err := appx.Decode(r, &in); err != nil {
+			appx.Err(w, 400, "BAD_REQUEST", err)
+			return
+		}
+		c, err := dth.VerifyDocs(appx.TenantOf(r), appx.Path(r, "id"), actor, in.NOKKYCPassed)
+		switch {
+		case errors.Is(err, death.ErrNotFound):
+			appx.Err(w, 404, "NOT_FOUND", err)
+			return
+		case errors.Is(err, death.ErrAlreadyVerified):
+			appx.Err(w, 409, "ALREADY_VERIFIED", err)
+			return
+		case err != nil:
+			appx.Err(w, 422, "VERIFY_FAILED", err)
+			return
+		}
+		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: actor, Action: "death_claim.docs_verified", EntityType: "death_claim", EntityID: c.ID, After: c})
+		appx.JSON(w, 200, c)
+	})
+
+	mux.HandleFunc("POST /v1/death-claims/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
+		approver, ok := staffActor(w, r)
+		if !ok {
+			return
+		}
+		var in struct {
+			CustodianRef string `json:"custodian_ref"`
+		}
+		_ = appx.Decode(r, &in) // empty body is fine
+		tenant := appx.TenantOf(r)
+		id := appx.Path(r, "id")
+		c, err := dth.Approve(tenant, id, approver)
+		if errors.Is(err, death.ErrAlreadyApproved) {
+			// Retry path: a previous approval succeeded but the payout
+			// failed; only an un-paid-out claim may retry.
+			c, _ = dth.Get(tenant, id)
+			if c != nil && c.BenefitClaimID != "" {
+				appx.Err(w, 409, "ALREADY_PAID_OUT", errS("death claim already paid out"))
+				return
+			}
+		} else if err != nil {
+			switch {
+			case errors.Is(err, death.ErrNotFound):
+				appx.Err(w, 404, "NOT_FOUND", err)
+			case errors.Is(err, death.ErrMakerChecker):
+				appx.Err(w, 403, "MAKER_CHECKER", err)
+			case errors.Is(err, death.ErrDocsNotVerified):
+				appx.Err(w, 422, "DOCS_NOT_VERIFIED", err)
+			default:
+				appx.Err(w, 422, "APPROVE_FAILED", err)
+			}
+			return
+		}
+		// Payout: debit the deceased member's RSA via the shared ledger
+		// (INT-05) through the standard benefit clearing path.
+		if n, rerr := lg.Restore(r.Context(), tenant); rerr != nil {
+			log.Printf("benefit: ledger restore: %v", rerr)
+		} else if n > 0 {
+			log.Printf("benefit: ledger restore: merged %d durable entries", n)
+		}
+		amount := c.AmountKobo
+		if amount <= 0 {
+			amount = lg.Balance(benefit.RSAAccount(c.RSA)) // full RSA balance
+		}
+		bc, err := svc.Submit(tenant, c.RSA, benefit.Death, amount, amount, 0, 0, "death-claim/v1", c.SubmittedBy)
+		if err != nil {
+			appx.Err(w, 422, "PAYOUT_FAILED", err)
+			return
+		}
+		if _, err := svc.Decide(bc.ID, c.ApprovedBy, true, "death claim "+c.ID+" approved"); err != nil {
+			appx.Err(w, 422, "PAYOUT_FAILED", err)
+			return
+		}
+		if err := svc.InstructPayment(bc.ID, in.CustodianRef); err != nil {
+			switch {
+			case errors.Is(err, benefit.ErrInsufficientBalance):
+				appx.Err(w, 422, "INSUFFICIENT_BALANCE", err)
+			case errors.Is(err, benefit.ErrBadState):
+				appx.Err(w, 409, "BAD_STATE", err)
+			default:
+				appx.Err(w, 422, "PAYOUT_FAILED", err)
+			}
+			return
+		}
+		c, _ = dth.RecordPayout(tenant, id, bc.ID, bc.LedgerEntryID)
+		aud.Append(audit.Record{TenantID: tenant, Actor: approver, Action: "death_claim.approved", EntityType: "death_claim", EntityID: id, After: c})
+		appx.JSON(w, 200, map[string]any{
+			"claim": c,
+			"payout": map[string]string{
+				"benefit_claim_id": bc.ID, "ledger_entry_id": bc.LedgerEntryID,
+				"status": "PAYMENT_INSTRUCTED",
+			},
+		})
+	})
+
 	return mux
+}
+
+// staffActor gates mutating death-claim routes to staff: the verified
+// identity header (rewritten by the api-gateway edge from the caller's
+// token; X-Actor in dev) must be present.
+func staffActor(w http.ResponseWriter, r *http.Request) (string, bool) {
+	actor := strings.TrimSpace(r.Header.Get("X-Actor"))
+	if actor == "" {
+		appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+		return "", false
+	}
+	return actor, true
+}
+
+// parseDocType maps the wire name onto the death.DocType domain value.
+func parseDocType(s string) (death.DocType, error) {
+	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case "WILL_PROBATE":
+		return death.WillProbate, nil
+	case "LETTER_OF_ADMIN", "LETTER_OF_ADMINISTRATION":
+		return death.LetterOfAdmin, nil
+	}
+	return death.WillProbate, errS("doc_type must be WILL_PROBATE or LETTER_OF_ADMIN")
 }
 
 type errS string

@@ -101,6 +101,15 @@ var kycSteps = map[string]bool{
 	"liveness_enroll": true, "identity_verify": true, "id_capture": true,
 }
 
+// kycEvidenceSteps are the identity-evidence steps an externally verified
+// eKYC session (kyc.verified) backfills via AdvanceKYCVerified. Consent is
+// deliberately NOT in this set: NDPA (FR-106) requires the data subject's
+// explicit consent, so consent_record always stays a manual step.
+var kycEvidenceSteps = map[string]bool{
+	"nin_verify": true, "bvn_validate": true,
+	"liveness_enroll": true, "identity_verify": true, "id_capture": true,
+}
+
 // Pipeline returns the ordered step template for a stakeholder (nil for an
 // unknown stakeholder).
 func Pipeline(s Stakeholder) []Step {
@@ -347,6 +356,72 @@ func (s *Store) advanceLocked(caseID, step string) ([]events.Envelope, error) {
 			Action: "onboarding.auto_approved", EntityType: "onboarding_case", EntityID: c.ID,
 			After: map[string]any{"stakeholder": string(c.Stakeholder)}})
 		if ev, ok := activationEvent(c, actorOr(c.SubmittedBy)); ok {
+			envs = append(envs, ev)
+		}
+	}
+	return envs, nil
+}
+
+// AdvanceKYCVerified backfills the identity-evidence steps covered by an
+// externally verified eKYC session (kyc.verified): every outstanding
+// required step in kycEvidenceSteps is stamped complete in one pass,
+// regardless of pipeline position (the evidence was produced out-of-band,
+// so the strict ordering rule does not apply). consent_record is never
+// backfilled — NDPA consent stays explicit — and non-KYC steps (rsa_open,
+// pin_request, ...) are untouched, so a case advances to completion only
+// when identity evidence was its last gap. Maker-checker stakeholders are
+// unaffected: nextStatus still routes them to APPROVAL_PENDING, never
+// ACTIVE. Idempotent: a replay on a case with nothing left to backfill is
+// a no-op; terminal cases return ErrCaseClosed.
+func (s *Store) AdvanceKYCVerified(caseID, actor string) error {
+	s.mu.Lock()
+	envs, err := s.advanceKYCVerifiedLocked(caseID, actor)
+	s.mu.Unlock()
+	if err == nil {
+		s.fire(envs)
+	}
+	return err
+}
+
+func (s *Store) advanceKYCVerifiedLocked(caseID, actor string) ([]events.Envelope, error) {
+	c, ok := s.cases[caseID]
+	if !ok {
+		return nil, ErrCaseNotFound
+	}
+	if terminal(c.Status) {
+		return nil, ErrCaseClosed
+	}
+	now := time.Now().UTC()
+	advanced := []string{}
+	for i := range c.Steps {
+		st := &c.Steps[i]
+		if st.Required && !st.Done && kycEvidenceSteps[st.Name] {
+			st.Done = true
+			st.At = now
+			advanced = append(advanced, st.Name)
+		}
+	}
+	if len(advanced) == 0 {
+		return nil, nil // idempotent no-op: nothing left to backfill
+	}
+	c.UpdatedAt = now
+	prev := c.Status
+	c.Status = nextStatus(c)
+	s.appendLocked(audit.Record{TenantID: c.TenantID, Actor: actorOr(actor),
+		Action: "onboarding.kyc.verified", EntityType: "onboarding_case", EntityID: c.ID,
+		Before: map[string]any{"status": string(prev)},
+		After:  map[string]any{"steps": advanced, "status": string(c.Status)}})
+	var envs []events.Envelope
+	for _, step := range advanced {
+		if ev, ok := stepEvent(c, step, actorOr(actor)); ok {
+			envs = append(envs, ev)
+		}
+	}
+	if c.Status == StatusActive && prev != StatusActive {
+		s.appendLocked(audit.Record{TenantID: c.TenantID, Actor: actorOr(actor),
+			Action: "onboarding.auto_approved", EntityType: "onboarding_case", EntityID: c.ID,
+			After: map[string]any{"stakeholder": string(c.Stakeholder), "via": "kyc.verified"}})
+		if ev, ok := activationEvent(c, actorOr(actor)); ok {
 			envs = append(envs, ev)
 		}
 	}

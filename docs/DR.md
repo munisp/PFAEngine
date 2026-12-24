@@ -44,7 +44,7 @@ survive WAL replay — see RUNBOOK-DB.md.
 
 | Asset | Backup path | Notes |
 |---|---|---|
-| Postgres (system of record) | `scripts/backup.sh` → `/backups` PVC + storage-svc (OpenDAL → MinIO/S3) | The ONLY non-derivable store: ledger, members, contributions, WORM audit |
+| Postgres (system of record) | `scripts/backup.sh` → `/backups` PVC + storage-svc (OpenDAL → MinIO/S3) | The ONLY non-derivable store: ledger, members, contributions, WORM audit, `state_snapshot` engine durability (incl. retiree register/payroll, benefit claims, all snapshot engines — restored by boot rehydration), Tranche-17 innovation rows (fraud cases, API keys, webhooks, agents, nominations, mortgage applications, escalation rules — rehydrated into the in-memory engines on boot, see "Persistence & rehydration" below) |
 | Object blobs (KYC docs, statements) | MinIO bucket versioning + lifecycle (below) | storage-svc is a stateless gateway; persistence is the bucket |
 | Analytics lakehouse (parquet bronze/silver/gold) | **Not backed up — rebuildable** from Postgres (see below) | Delete and re-run the extract |
 | Kafka topics | Rebuildable via Debezium re-snapshot | Source of truth is Postgres |
@@ -176,6 +176,49 @@ Kafka topics are derived state. On a fresh cluster:
 - If Vault itself is lost: re-issue from the offline break-glass procedure
   (docs/SECURITY.md) — DB passwords via `ALTER ROLE`, vendor keys from the
   vendor consoles. Rotation procedure is in RUNBOOK-DB.md.
+- **`SNAPSHOT_ENC_KEY` is DR-critical.** When it is set, every
+  `state_snapshot` payload is AES-256-GCM sealed (member PII at rest;
+  see "Persistence & rehydration" below). A restored database WITHOUT the
+  key cannot read those rows (`persist.ErrKeyRequired` — engines boot
+  empty, e.g. retiree suspension state and benefit claims would be lost).
+  The key is 32 bytes (hex/base64) held in Vault like every other secret;
+  losing it while it is set is equivalent to losing the snapshot table.
+  Rotate with a dual-read window: deploy the new key to a NEW repo
+  instance only after all rows are re-sealed (delete-and-rewrite via the
+  engines' write-through is the supported path — reads auto-detect the
+  envelope, so plaintext rows from before key introduction keep working).
+
+## Persistence & rehydration (engine durability)
+
+In-memory engines persist through two complementary paths, both restored
+on boot and both covered by the Postgres backup above:
+
+1. **Generic snapshots** (`state_snapshot`, migration 0009 +
+   `internal/persist`): ~20 engines write through JSON documents keyed by
+   (kind, tenant, entity) and rehydrate via `Restore` at boot. Coverage
+   includes the retiree register (`retiree.retiree` — liveness/suspension
+   state that gates pension payroll, plus `retiree.payroll_run`) and
+   benefit claims (`benefit.claim` — full claim lifecycle SUBMITTED →
+   DOCS_VERIFIED → APPROVED → PAYMENT_INSTRUCTED → PAID, including the
+   ledger references `PAYOUT:{claimID}` / `SETTLE:{claimID}` which stay
+   resolvable because the ledger journal is itself durable).
+   **At-rest PII encryption:** when `SNAPSHOT_ENC_KEY` is set (32 bytes,
+   hex or base64 — `internal/persist.CipherFromEnv`), the SnapshotRepo
+   seals every payload with AES-256-GCM (random nonce prepended to the
+   ciphertext; AAD = `tenant_id|entity_id` binds rows to their
+   coordinates) and opens it on read. Legacy plaintext rows pass through
+   and are sealed on their next write; with the variable unset the repo
+   stays plaintext (dev/test only).
+2. **Dedicated rows + boot rehydrate** (migration 0007 +
+   `store.InnovateRepo`): fraud cases, embedded API keys + webhook
+   subscriptions, agent network + WORM commission ledger, succession
+   nominations (WORM versions), mortgage equity applications and
+   escalation rules write through to their tables and are loaded back
+   into the in-memory engines at boot (`LoadCase`/`LoadKey`/`LoadWebhook`/
+   `LoadAgent`/`LoadEnrolment`/`LoadCommission`/`Load`/`LoadRule`),
+   idempotently with ID sequences advanced past restored IDs.
+   The WORM tables (`agent_commission`, `nomination`) are append-only —
+   restore drills are INSERT-only and unaffected by the WORM triggers.
 
 ## Runbook index
 

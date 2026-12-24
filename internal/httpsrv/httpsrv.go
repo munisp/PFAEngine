@@ -195,6 +195,10 @@ func New(name, addr string, handler http.Handler, opts ...Option) *Server {
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	// Wave 4: every httpsrv service exposes /metrics and per-route
+	// request/latency instrumentation automatically (METRICS_ENABLED=off
+	// disables; METRICS_PATH overrides the default /metrics).
+	s.instrumentMetricsDefault()
 	return s
 }
 

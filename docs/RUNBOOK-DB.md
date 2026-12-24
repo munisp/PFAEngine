@@ -13,6 +13,8 @@ platform (SC-02 / NFR-05 / FR-302 / FR-306).
 | `postgres` | SUPERUSER | `cmd/migrate` (DDL), analytics-run (`CREATE SCHEMA analytics`), DBA break-glass | Full. Retained for DDL only — never used by request-serving services. |
 | `pfaengine_app` | LOGIN | All Go service DSNs in `deploy/docker-compose.yml` | `USAGE` on schema `public`; `SELECT, INSERT, UPDATE, DELETE` on all existing tables **except** the five WORM tables (`SELECT, INSERT` only); `USAGE, SELECT` on sequences; matching `ALTER DEFAULT PRIVILEGES` for future tables. |
 | `pfaengine_replication` | LOGIN REPLICATION | Debezium Postgres source connector (pgoutput, publication `pfaengine_pub` from 0011) | `SELECT` on the twelve published tables only. |
+| `pfaengine_read` | LOGIN | analytics/run.py bronze extract (`ANALYTICS_READ_DATABASE_URL`), analytics-svc, Grafana datasource (0016) | `SELECT` on all tables in schema `public` (extract enumerates every migration table) and on the gold tables in schema `analytics`; no writes, no DDL; matching `ALTER DEFAULT PRIVILEGES` for future tables. |
+| `pfaengine_analytics` | LOGIN | analytics/run.py gold export (`ANALYTICS_DATABASE_URL`) (0016) | `CREATE` on the database (`CREATE SCHEMA IF NOT EXISTS`) + `USAGE, CREATE` on schema `analytics`; owns the gold tables it exports. **No access to the `public` schema.** |
 
 Design notes:
 
@@ -57,6 +59,9 @@ Design notes:
    ```sql
    ALTER ROLE pfaengine_app         PASSWORD 'pfaengine-app';  -- dev only; strong secret in prod
    ALTER ROLE pfaengine_replication PASSWORD '<strong-secret>';
+   -- Analytics roles (0016) — dev defaults match the compose DSN defaults:
+   ALTER ROLE pfaengine_read       PASSWORD 'pfaengine-read';
+   ALTER ROLE pfaengine_analytics  PASSWORD 'pfaengine-analytics';
    ```
 
    ```sh
@@ -65,8 +70,22 @@ Design notes:
    ```
 
 3. Bring up the stack. The Go services connect as `pfaengine_app` via
-   `POSTGRES_APP_PASSWORD`; `migrate`, `analytics-run`, and the Debezium
-   connector keep the superuser/`POSTGRES_PASSWORD` credential.
+   `POSTGRES_APP_PASSWORD`; `migrate` and the Debezium connector keep the
+   superuser/`POSTGRES_PASSWORD` credential. `analytics-run` no longer
+   uses the superuser: its extract runs as `pfaengine_read`
+   (`ANALYTICS_READ_DATABASE_URL`) and its gold export as
+   `pfaengine_analytics` (`ANALYTICS_DATABASE_URL`) — see migration 0016
+   and docs/ANALYTICS.md. analytics-svc and the Grafana datasource read
+   the analytics schema as `pfaengine_read`.
+
+   If the cluster previously exported gold tables as the `postgres`
+   superuser, those tables are owned by `postgres` and
+   `pfaengine_analytics` cannot drop them. One-time fix (gold tables are
+   derived artifacts — the next export rebuilds them):
+
+   ```sql
+   DROP SCHEMA analytics CASCADE;   -- next analytics-run export recreates it
+   ```
 
 ## Rotation procedure
 

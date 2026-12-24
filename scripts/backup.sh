@@ -201,6 +201,11 @@ for s, q in seqs:
     if called:
         out.write("SELECT pg_catalog.setval('\"%s\".\"%s\"', %d, true);\n" % (s, q, last))
 
+# Non-public schemas (e.g. `analytics`, migration 0016) must exist before
+# their tables — CREATE TABLE "schema"."table" does not auto-create them.
+for schema in sorted({s for s, _ in tables} - {"public"}):
+    out.write('CREATE SCHEMA IF NOT EXISTS "%s";\n' % schema)
+
 for schema, table in tables:
     defs = []
     for name, typ, notnull, default in cols(schema, table):

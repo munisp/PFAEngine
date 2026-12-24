@@ -142,6 +142,18 @@ paths:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses: { '200': { description: Balance }, '404': { description: Unknown member } }
+  /v1/members/{id}/pin/ack:
+    post:
+      summary: Staff-gated PenCom RSA PIN acknowledgement (INT-01); idempotent ISSUED or FAILED-with-reason; {id} accepts RSA or person ID
+      tags: [Onboarding & KYC]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: RSA with updated pin_status }
+        '400': { description: Missing pin/reason or bad status }
+        '403': { description: Staff role required }
+        '404': { description: Unknown RSA/member }
+        '409': { description: Duplicate PIN or PIN already issued }
   /v1/members/{id}/statement:
     get:
       summary: On-demand statement payload with HMAC verification code (<5s)
@@ -249,6 +261,41 @@ paths:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses: { '200': { description: PAID }, '404': { description: Unknown claim }, '409': { description: Not in PAYMENT_INSTRUCTED state } }
+  /v1/death-claims:
+    post:
+      summary: Submit death-benefit claim (FR-512/BR-20; doc_type WILL_PROBATE or LETTER_OF_ADMIN); staff-gated
+      tags: [Benefits & Transfers]
+      responses: { '201': { description: Submitted }, '403': { description: Staff identity required } }
+    get:
+      summary: List death-benefit claims (optional status filter)
+      tags: [Benefits & Transfers]
+      responses: { '200': { description: Claims } }
+  /v1/death-claims/{id}:
+    get:
+      summary: Death-benefit claim detail
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Claim }, '404': { description: Unknown claim } }
+  /v1/death-claims/{id}/verify-docs:
+    post:
+      summary: Verify death certificate/burial warrant/Will-or-LoA docs plus NOK KYC (BR-20); staff-gated
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: DOCS_VERIFIED }, '404': { description: Unknown claim }, '409': { description: Already verified } }
+  /v1/death-claims/{id}/approve:
+    post:
+      summary: Maker-checker approval (approver != submitter); pays out via the standard benefit clearing path, debiting the deceased member's RSA
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: APPROVED + payout instructed (ledger_entry_id) }
+        '403': { description: Maker-checker violation }
+        '404': { description: Unknown claim }
+        '409': { description: Already paid out }
+        '422': { description: Docs not verified or insufficient RSA balance }
   /v1/transfers:
     post:
       summary: Initiate RSA transfer (one per 365 days; PenCom RTS sync)

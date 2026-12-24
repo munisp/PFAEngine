@@ -135,6 +135,19 @@ func (p *PersistentStore) Advance(ctx context.Context, tenantID, caseID, step st
 	return p.save(ctx, caseID, prev)
 }
 
+// AdvanceKYCVerified backfills identity-evidence steps from a verified eKYC
+// session (see Store.AdvanceKYCVerified) and persists the resulting case.
+func (p *PersistentStore) AdvanceKYCVerified(ctx context.Context, tenantID, caseID, actor string) error {
+	if err := p.hydrate(ctx, tenantID, caseID); err != nil {
+		return err
+	}
+	prev, _ := p.mem.Get(caseID)
+	if err := p.mem.AdvanceKYCVerified(caseID, actor); err != nil {
+		return err
+	}
+	return p.save(ctx, caseID, prev)
+}
+
 // Approve moves an APPROVAL_PENDING case to ACTIVE (see Store.Approve) and
 // persists the resulting case.
 func (p *PersistentStore) Approve(ctx context.Context, tenantID, caseID, approver string) error {
