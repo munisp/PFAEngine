@@ -2063,6 +2063,46 @@ paths:
       tags: [Jobs]
       responses: { '200': { description: "{job, started_at, summary} with mode/status/accounts_compared/matched/divergences (+compliance_case_id on divergence)" }, '403': { description: Staff role required }, '500': { description: Journal fetch failed (PARITY_FETCH_FAILED) or compliance-case open failed (COMPLIANCE_CASE_FAILED) } }
   # --- end Wave 16 Track C: TigerBeetle replay parity ---
+  # --- Wave 18: Mojaloop DFSP connector (docs/MOJALOOP.md) ---
+  /v1/mojaloop/parties/{idType}/{id}:
+    get:
+      summary: "Hub-facing FSPIOP party lookup (public mount, JWS-seam-verified via FSPIOP-Signature; fail-closed in hub mode, bypass logged in simulator mode): maps idType MSISDN|BUSINESS|PERSONAL + identifier onto an ACTIVE RSA via the member registry seam — 404 FSPIOP errorInformation 3204 on any miss (inactive RSA never resolves). Response content type application/vnd.interoperability.parties+json;version=1.0 with party.partyIdInfo + personalInfo + extensionList {rsaPin, memberId}"
+      tags: [Mojaloop]
+      parameters:
+        - { name: idType, in: path, required: true, schema: { type: string, enum: [MSISDN, BUSINESS, PERSONAL] } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{party}" }, '400': { description: JWS verification failed (errorInformation 3100) }, '404': { description: Party not found (errorInformation 3204) }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  /v1/mojaloop/quotes:
+    post:
+      summary: "Hub-facing FSPIOP quote (public, JWS-verified): body {quoteId, transactionId, amount {amount decimal-naira string, currency}, payer, payee} — NGN only (400 errorInformation 3100 otherwise), positive integer kobo, payee must resolve to an ACTIVE RSA; returns {quotation} with transferAmount, zero payeeFspFee/payeeFspCommission and 10-minute expiration (application/vnd.interoperability.quotes+json;version=1.0)"
+      tags: [Mojaloop]
+      responses: { '200': { description: "{quotation}" }, '400': { description: validation error (errorInformation 3100) }, '404': { description: payee party unknown (3204) }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  /v1/mojaloop/transfers:
+    post:
+      summary: "Hub-facing FSPIOP inbound transfer (public, JWS-verified; payee side): body {transferId, amount, condition, fulfilment, payer, payee} — IDEMPOTENT by transferId: applied -> 202, replay -> 200 DUPLICATE with NO double posting. Posts Dr mojaloop-hub-clearing:{dfsp} / Cr member-rsa:{member} under ref mojaloop:in:{transferId} via the Wave 16 ledgerswitch backend (TigerBeetle-primary in dual mode), state RECEIVED->COMMITTED, WORM audit + mojaloop.transfer.committed bus event + async fraud-feature hook"
+      tags: [Mojaloop]
+      responses: { '202': { description: "{status: APPLIED, transfer}" }, '200': { description: "{status: DUPLICATE, transfer} (idempotent replay)" }, '400': { description: validation error (3100) }, '404': { description: payee RSA unknown (3204) }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  /v1/mojaloop/transfers/{id}:
+    put:
+      summary: "Hub-facing FSPIOP transfer callback (public, JWS-verified; payer side): body {transferState COMMITTED|ABORTED, fulfilment} — COMMITTED settles the reserve Dr mojaloop-hub-payable:{dfsp} / Cr mojaloop-hub-clearing:{dfsp} (ref mojaloop:out:{id}:settle, ->SETTLED); ABORTED reverses Dr mojaloop-hub-payable:{dfsp} / Cr member-rsa:{member} (ref mojaloop:out:{id}:reversal, ->REVERSED); fulfilment validated against the recorded condition via the fulfil seam (permissive in simulator mode); terminal replays are 200 DUPLICATE"
+      tags: [Mojaloop]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses: { '200': { description: "{status: APPLIED|DUPLICATE, transfer}" }, '400': { description: bad state / fulfil (3100) }, '404': { description: unknown transfer (3208) }, '503': { description: MOJALOOP_UNCONFIGURED } }
+    get:
+      summary: "Staff: Mojaloop transfer status read (state machine RECEIVED|RESERVED|COMMITTED|ABORTED|SETTLED|REVERSED; rehydrates from Postgres on first touch)"
+      tags: [Mojaloop]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses: { '200': { description: "{transfer}" }, '403': { description: Staff role required }, '404': { description: unknown transfer (3208) }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  /v1/benefits/{id}/mojaloop-payout:
+    post:
+      summary: "Staff: pay a benefit claim out via the Mojaloop hub {rsa_pin, amount_kobo, counterparty_msisdn, approved_by} — DUAL CONTROL: approved_by must be a distinct staff identity from the requester (409 DUAL_CONTROL, mirroring the ISPO waiver rule). Reserves Dr member-rsa:{member} / Cr mojaloop-hub-payable:{dfsp} (ref mojaloop:out:{transferId}, state RESERVED) then POST /transfers to the hub; FAIL-CLOSED when the hub is unreachable (502 MOJALOOP_PAYOUT_FAILED — the reserve is reversed before the error surfaces, nothing strands)"
+      tags: [Mojaloop]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: "{transfer} RESERVED; hub callback settles/reverses" }, '400': { description: bad body / amount }, '403': { description: Staff role required }, '404': { description: RSA unknown (3204) }, '409': { description: dual control (approved_by missing or equals requester) }, '502': { description: hub unreachable — reserve reversed }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  # --- end Wave 18: Mojaloop DFSP connector ---
 
 components:
   securitySchemes:

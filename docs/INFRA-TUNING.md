@@ -130,14 +130,24 @@ enforced) with fail-closed approval/settle/move-money classes and
 fail-open reads; in-code dual control remains primary for
 maker-checker. In-process RBAC remains the fallback plane.
 
-### Mojaloop — NOT part of this platform
-**Evidence:** this platform's instant-payments integration is
-**NIBSS / Nigerian instant rails** (docs/PENCOM-RAILS.md, docs/RAILS.md).
-**Verdict:** not present and out of scope. Answering the recurring
-database question factually: Mojaloop's central ledger has run on
-**MySQL** since the project's early days, and the Mojaloop Foundation
-is officially migrating it to **TigerBeetle** — implementation phase
-2026, preview release coming. **Postgres is NOT the migration target.**
+### Mojaloop — score 6/10
+**Evidence:** Wave 18 ships the DFSP connector (`internal/mojaloop`,
+docs/MOJALOOP.md): FSPIOP parties/quotes/transfers, idempotent
+receive/payout state machine, JWS (fail-closed) and fulfil/condition
+seams, a local hub simulator (`cmd/mojaloop-sim`), and durable
+`mojaloop_transfer` anchors (0037, terminal-state WORM). All settlement
+postings route through the Wave 16 ledgerswitch backend, so hub
+settlement is **TigerBeetle-primary in `LEDGER_BACKEND=dual`** — the
+strategic fit below. Hub onboarding (URL, DFSP id, JWS keys, mTLS
+certs) remains external and fails closed when absent.
+**Verdict:** adopted as the interoperability rail alongside NIBSS /
+Nigerian instant rails (docs/PENCOM-RAILS.md, docs/RAILS.md) — 6/10:
+connector + TB settlement integrated, production onboarding external.
+Answering the recurring database question factually: Mojaloop's
+central ledger has run on **MySQL** since the project's early days,
+and the Mojaloop Foundation is officially migrating it to
+**TigerBeetle** — implementation phase 2026, preview release coming.
+**Postgres is NOT the migration target.**
 If an operator is stuck on MySQL in the meantime, the short InnoDB
 tuning list:
 - `innodb_buffer_pool_size` = 70–80% of RAM (the single biggest lever);

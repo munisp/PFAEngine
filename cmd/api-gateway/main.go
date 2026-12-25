@@ -150,6 +150,10 @@ var backendSpecs = []backendSpec{
 	// wins over the cmd/reporting /api/v1/reports subtree below.
 	{"member-svc", "/api/v1/migration", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "GET /api/v1/reports/benefits-sla", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Wave 18: Mojaloop DFSP connector (docs/MOJALOOP.md) — hub-facing
+	// FSPIOP endpoints + staff payout/status on member-svc.
+	{"member-svc", "/api/v1/mojaloop", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/benefits", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	// Wave 15 (Track A): RBBRFA bond redemption fund accounts on
 	// member-svc (funds, allocations, redemptions, funded-ratio report).
 	{"member-svc", "/api/v1/bond-funds", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},

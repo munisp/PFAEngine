@@ -45,6 +45,13 @@ const (
 	// its primary (Wave 14 RSA merge, PenCom multiple-PIN resolution);
 	// complements rsa.opened. Payload carries IDs and counts only.
 	TopicRSAMerged = "rsa.merged"
+	// TopicMojaloopTransferCommitted fires when an inbound Mojaloop
+	// transfer commits (the member-RSA credit posts); settled/reversed
+	// cover the outbound payout lifecycle. Payloads carry IDs and kobo
+	// amounts only (Wave 18, docs/MOJALOOP.md).
+	TopicMojaloopTransferCommitted = "mojaloop.transfer.committed"
+	TopicMojaloopTransferSettled   = "mojaloop.transfer.settled"
+	TopicMojaloopTransferReversed  = "mojaloop.transfer.reversed"
 )
 
 // Publisher is the minimal publish surface engines take via their SetBus

@@ -75,6 +75,9 @@ import (
 	// --- Wave 13 Track E: migration + benefits SLA ---
 	"github.com/munisp/pfaengine/internal/migration"
 	// --- end Wave 13 Track E ---
+	// --- Wave 18: Mojaloop DFSP connector ---
+	"github.com/munisp/pfaengine/internal/mojaloop"
+	// --- end Wave 18 ---
 	"github.com/munisp/pfaengine/internal/mlscore"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/mortgage"
@@ -306,6 +309,18 @@ type deps struct {
 	migMu       sync.Mutex
 	migFallback *migration.Engine
 	// --- end Wave 13 Track E ---
+	// --- Wave 18: Mojaloop DFSP connector ---
+	// mojaloop is the DFSP connector engine (internal/mojaloop,
+	// docs/MOJALOOP.md): FSPIOP parties/quotes/transfers with
+	// TigerBeetle-primary settlement via d.moneyLedger(). Constructed
+	// AFTER d.ledgerBackend exists (the engine takes the backend, never
+	// the concrete ledger). mojaloopRepo is its Postgres write-through
+	// (nil unless DATABASE_URL is set). Tests that build deps without
+	// the wiring leave mojaloop nil — the routes fail closed with 503
+	// MOJALOOP_UNCONFIGURED.
+	mojaloop     *mojaloop.Engine
+	mojaloopRepo *store.MojaloopRepo
+	// --- end Wave 18 ---
 }
 
 func mlClientFromEnv() *mlscore.Client {
@@ -742,6 +757,50 @@ func main() {
 		SetPGJournalSource(ledgerparity.RepoSource(ledgerRepo))
 	}
 	// --- end Wave 16 Track B ---
+	// --- Wave 18: Mojaloop DFSP connector (docs/MOJALOOP.md) ---
+	// Constructed AFTER the money backend exists: the engine takes the
+	// ledgerswitch.Backend (never the concrete ledger) so every hub-
+	// settlement posting is TigerBeetle-primary in dual mode. FAIL-
+	// CLOSED: MOJALOOP_HUB_URL set without MOJALOOP_JWS_PUBLIC_KEY is a
+	// boot abort (a hub can never be served unsigned). Hub mode without
+	// MOJALOOP_DFSP_ID is likewise fatal.
+	{
+		var mojRepo mojaloop.Repo
+		if geoDB != nil {
+			d.mojaloopRepo = store.NewMojaloopRepo(geoDB)
+			mojRepo = d.mojaloopRepo
+		}
+		mojEng, err := mojaloop.New(mojaloop.ConfigFromEnv(), d.moneyLedger(),
+			mojaloop.WithResolver(memberPartyResolver{reg: d.members}))
+		if err != nil {
+			log.Fatalf("member-svc: mojaloop: %v", err)
+		}
+		mojEng.AttachRepo(mojRepo)
+		mojEng.SetAuditHook(func(ev mojaloop.AuditEvent) {
+			aud.Append(audit.Record{
+				TenantID: ev.TenantID, Actor: ev.Actor, Action: ev.Action,
+				EntityType: ev.EntityType, EntityID: ev.EntityID, After: ev.After,
+			})
+		})
+		mojEng.SetFraudHook(d.mojaloopFraudHook)
+		// Pre-open the hub-clearing / hub-payable accounts per tenant
+		// (idempotent — dual mode opens on BOTH engines) and rehydrate
+		// the tenant's transfers (DB-wins per transfer).
+		for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+			if t = strings.TrimSpace(t); t == "" {
+				continue
+			}
+			if err := mojEng.OpenHubAccounts(t); err != nil {
+				log.Printf("member-svc: mojaloop hub accounts %s: %v", t, err)
+			}
+			if err := mojEng.Restore(context.Background(), t); err != nil {
+				log.Printf("member-svc: mojaloop restore %s: %v", t, err)
+			}
+		}
+		d.mojaloop = mojEng
+		log.Printf("member-svc: mojaloop DFSP connector mode=%s dfsp=%q", mojEng.Mode(), mojEng.DFSPID())
+	}
+	// --- end Wave 18 ---
 	// Wave 6 (NFR-10): member registry (persons, RSAs, PIN lifecycle,
 	// nominees) writes through to Postgres and rehydrates on boot. DB is
 	// authoritative: restored state replaces the tenant's in-memory maps.
@@ -870,6 +929,8 @@ func main() {
 		d.docupload.SetBus(bus)
 		d.ekyc.SetBus(bus)
 		d.members.SetBus(bus)
+		// Wave 18: mojaloop.transfer.committed/settled/reversed.
+		d.mojaloop.SetBus(bus)
 		// eKYC kyc.verified -> onboarding identity-evidence backfill +
 		// activation (FR-520 bridge; see onboarding.go). In-process when
 		// the bus is *events.Bus; under Kafka the consumers above deliver
@@ -1506,6 +1567,18 @@ var apiRoutes = []routeEntry{
 	{"GET", "/api/v1/ispo/compliance", func(d *deps) http.HandlerFunc { return d.ispoComplianceReport }},
 	{"POST", "/api/v1/jobs/ispo-generate", func(d *deps) http.HandlerFunc { return d.jobISPOGenerate }},
 	// --- end Wave 15 Track C: ISPO ---
+	// --- Wave 18: Mojaloop DFSP connector (routes_mojaloop.go) ---
+	// Hub-facing FSPIOP endpoints (public mount, JWS-seam-verified in
+	// the handler): party lookup, fee quote, inbound transfer, and the
+	// hub's transfer callback.
+	{"GET", "/api/v1/mojaloop/parties/{idType}/{id}", func(d *deps) http.HandlerFunc { return d.mojaloopLookupParty }},
+	{"POST", "/api/v1/mojaloop/quotes", func(d *deps) http.HandlerFunc { return d.mojaloopQuote }},
+	{"POST", "/api/v1/mojaloop/transfers", func(d *deps) http.HandlerFunc { return d.mojaloopReceiveTransfer }},
+	{"PUT", "/api/v1/mojaloop/transfers/{id}", func(d *deps) http.HandlerFunc { return d.mojaloopTransferCallback }},
+	// Staff: transfer status read + the dual-controlled benefit payout.
+	{"GET", "/api/v1/mojaloop/transfers/{id}", func(d *deps) http.HandlerFunc { return d.mojaloopTransferStatus }},
+	{"POST", "/api/v1/benefits/{id}/mojaloop-payout", func(d *deps) http.HandlerFunc { return d.mojaloopBenefitPayout }},
+	// --- end Wave 18 ---
 }
 
 // Routes returns the registered route table as "METHOD /path" strings for
@@ -1531,6 +1604,26 @@ func memberPublicPath(r *http.Request) bool {
 		// handler (unsigned/mis-signed → 401).
 		"POST /api/v1/webhooks/instant-rails":
 		return true
+	}
+	// Wave 18: Mojaloop hub-facing FSPIOP endpoints — public mount (the
+	// hub cannot hold a bearer token), but every request is
+	// JWS-signature-verified inside the handler via the engine seam
+	// (fail-closed in hub mode; simulator-mode bypass logged at boot).
+	// The staff GET /api/v1/mojaloop/transfers/{id} status read stays
+	// authenticated (only PUT callbacks are hub-initiated).
+	switch r.Method {
+	case http.MethodGet:
+		if strings.HasPrefix(r.URL.Path, "/api/v1/mojaloop/parties/") {
+			return true
+		}
+	case http.MethodPost:
+		if r.URL.Path == "/api/v1/mojaloop/quotes" || r.URL.Path == "/api/v1/mojaloop/transfers" {
+			return true
+		}
+	case http.MethodPut:
+		if strings.HasPrefix(r.URL.Path, "/api/v1/mojaloop/transfers/") {
+			return true
+		}
 	}
 	// Public geospatial reads (branch finder for unauthenticated channels).
 	return r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/geo/")

@@ -72,6 +72,40 @@ routes:
         body: '{"error":"upstream_unavailable","route":"webhook-instant-rails","status":$status}'
         headers:
           Content-Type: application/json
+  # ---- Mojaloop hub-facing FSPIOP callbacks (Wave 18, docs/MOJALOOP.md) --
+  # The hub cannot hold a bearer token, so these go DIRECT to member-svc
+  # like the vendor webhooks above — every request is JWS-verified
+  # app-side via the engine seam (fail-closed in hub mode). GET
+  # /api/v1/mojaloop/transfers/{id} is the STAFF status read and keeps
+  # going through the gateway (methods-scoped routing).
+  - id: mojaloop-hub-fspiop
+    uris:
+      - /api/v1/mojaloop/parties/*
+      - /api/v1/mojaloop/quotes
+      - /api/v1/mojaloop/transfers
+      - /api/v1/mojaloop/transfers/*
+    methods: [GET, POST, PUT]
+    upstream_id: member-svc
+    plugins:
+      limit-req:
+        # Hub retries are bursty like telco callbacks; keep a small bucket.
+        rate: 5
+        burst: 10
+        rejected_code: 429
+        rejected_msg: '{"error":"rate_limited","route":"mojaloop-hub-fspiop"}'
+      request-id:
+        header_name: X-Request-Id
+        include_in_response: true
+      real-ip:
+        source: http_x_forwarded_for
+        trusted_addresses: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+      proxy-rewrite:
+        host: member-svc
+      response-rewrite:
+        vars: [["status", ">=", "500"]]
+        body: '{"error":"upstream_unavailable","route":"mojaloop-hub-fspiop","status":$status}'
+        headers:
+          Content-Type: application/json
   - id: ussd-callback
     uris:
       - /api/v1/ussd/callback

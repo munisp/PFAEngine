@@ -854,6 +854,26 @@ services:
       postgres:
         condition: service_healthy
 
+  # Wave 18: Mojaloop hub simulator (cmd/mojaloop-sim, docs/MOJALOOP.md)
+  # — local/dev hub for the DFSP connector: FSPIOP parties/quotes/
+  # transfers with deterministic COMMITTED+fulfil callbacks to the DFSP.
+  # Internal-only (no host port); point member-svc at it with
+  # MOJALOOP_HUB_URL=http://mojaloop-sim:8099 for dev e2e (production
+  # onboarding uses the real hub + MOJALOOP_JWS_PUBLIC_KEY — fail-closed
+  # without it).
+  mojaloop-sim:
+    build: { context: .., dockerfile: deploy/Dockerfile, args: { SERVICE: mojaloop-sim } }
+    environment:
+      PORT: "8099"
+      MOJALOOP_DFSP_URL: http://member-svc:8096
+      MOJALOOP_SIM_TENANT: ${DEFAULT_TENANT:-demo}
+    expose: ["8099"]
+    healthcheck:
+      <<: *app-healthcheck
+    depends_on:
+      member-svc:
+        condition: service_started
+
 volumes:
   pgdata:
   miniodata:
