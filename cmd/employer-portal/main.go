@@ -22,6 +22,7 @@ import (
 	"github.com/munisp/pfaengine/internal/employer"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/onboarding"
+	"github.com/munisp/pfaengine/internal/pcc"
 	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/vendors"
 )
@@ -241,6 +242,43 @@ func main() {
 		}
 		appx.JSON(w, 201, out)
 	})
+
+	// --- Wave 12 Track B: group life (PRA 2014 s.4(5)) ---
+	// Group-life policy register routes + Postgres wiring; the engine and
+	// handlers live in grouplife.go (self-contained block for the merge).
+	registerGroupLife(mux)
+	// --- end Wave 12 Track B ---
+
+	// --- Wave 12 Track A: PCC evidence-pack lifecycle (self-contained block) ---
+	// PenCom Pension Clearance Certificate applications: engine +
+	// staff routes live in pcc.go (internal/pcc + store.PCCRepo,
+	// db/migrations/0024_pcc.sql). The ArrearsSource and GroupLifeChecker
+	// seams stay unwired here (Track B / lead wires them) — RefreshEvidence
+	// fails closed ("unverified (checker not wired)") until then.
+	{
+		var pccRepo pcc.Repo
+		var pccDB *store.DB
+		if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
+			pdb, err := store.Open(context.Background(), dsn)
+			if err != nil {
+				log.Fatalf("employer-portal: DATABASE_URL set but PCC store.Open failed: %v", err)
+			}
+			defer pdb.Close()
+			pccDB = pdb
+			pccRepo = store.NewPCCRepo(pdb)
+			log.Printf("employer-portal: DATABASE_URL set — PCC applications persist to Postgres")
+		}
+		pccEngine = pcc.NewEngine(aud, pccRepo)
+		pccEngine.SetEmployerLookup(pcc.EmployerLookupFunc(pccEmployerExists))
+		// Lead wiring (Wave 12): group-life evidence via the Track-B
+		// register; contributions-current via the penalty ledger journal.
+		pccEngine.SetGroupLifeChecker(groupLifeCheckerAdapter{engine: glEngine})
+		if pccDB != nil {
+			pccEngine.SetArrearsSource(ledgerArrearsSource{db: pccDB})
+		}
+		registerPCCRoutes(mux)
+	}
+	// --- end Wave 12 Track A ---
 
 	appx.Serve("employer-portal", appx.Env("PORT", "8091"), appx.TenantMiddleware(mux))
 }

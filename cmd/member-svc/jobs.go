@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,14 +22,17 @@ import (
 	"github.com/munisp/pfaengine/internal/blobstore"
 	"github.com/munisp/pfaengine/internal/casemgmt"
 	"github.com/munisp/pfaengine/internal/fcy"
+	"github.com/munisp/pfaengine/internal/grouplife"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/investment"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/notify"
 	"github.com/munisp/pfaengine/internal/penalty"
 	"github.com/munisp/pfaengine/internal/regfile"
 	"github.com/munisp/pfaengine/internal/reporting"
 	"github.com/munisp/pfaengine/internal/statement"
+	"github.com/munisp/pfaengine/internal/store"
 	wf "github.com/munisp/pfaengine/internal/workflow"
 )
 
@@ -924,5 +928,205 @@ func (d *deps) jobCSSABreaches(w http.ResponseWriter, r *http.Request) {
 		"breach_count":  len(breaches),
 		"breaches":      entries,
 		"audit_mirrors": len(breaches),
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Wave 12 (Track B): PRA 2014 s.4(5) group-life expiry sweep. The register
+// lives in internal/grouplife (engine) + internal/store.GroupLifeRepo
+// (db/migrations/0025_group_life.sql); the employer-portal routes serve the
+// register UX. This job is the daily cron trigger (SCHED_GROUP_LIFE_SWEEP,
+// 05:29). No money moves — expiries are compliance transitions mirrored
+// into the WORM audit chain (NFR-05).
+// ---------------------------------------------------------------------------
+
+// groupLifeEngine lazily builds the process-singleton group-life register
+// (mirroring the seclendMonitor pattern, which keeps the Wave-3 deps struct
+// untouched). Postgres write-through attaches when DATABASE_URL is set; the
+// engine is in-memory otherwise (dev/test). The employer-portal attaches
+// the same table in its process, so the DB is the shared state between the
+// sweep (here) and the register routes (portal) — both Restore DB-wins.
+var (
+	groupLifeOnce sync.Once
+	groupLifeVal  *grouplife.Engine
+	// groupLifeRestored tracks lazy per-tenant rehydration of the sweep
+	// engine (policies registered via the portal land here DB-wins).
+	groupLifeRestoreMu sync.Mutex
+	groupLifeRestored  = map[string]bool{}
+)
+
+func groupLifeEngine() *grouplife.Engine {
+	groupLifeOnce.Do(func() {
+		groupLifeVal = grouplife.NewEngine()
+		if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
+			db, err := store.Open(context.Background(), dsn)
+			if err != nil {
+				log.Printf("member-svc: group-life store open failed (in-memory register): %v", err)
+				return
+			}
+			groupLifeVal.AttachRepo(store.NewGroupLifeRepo(db))
+			log.Printf("member-svc: group-life register persists to Postgres (0025_group_life)")
+		}
+	})
+	return groupLifeVal
+}
+
+// groupLifeEnsureRestored lazily rehydrates a tenant's register into the
+// sweep engine (idempotent per tenant; a restore failure retries on the
+// next tick — fail-loud in the logs, never silently skipped).
+func groupLifeEnsureRestored(ctx context.Context, eng *grouplife.Engine, tenant string) {
+	groupLifeRestoreMu.Lock()
+	done := groupLifeRestored[tenant]
+	groupLifeRestoreMu.Unlock()
+	if done {
+		return
+	}
+	if err := eng.Restore(ctx, tenant); err != nil {
+		log.Printf("member-svc: group-life restore %s: %v", tenant, err)
+		return
+	}
+	groupLifeRestoreMu.Lock()
+	groupLifeRestored[tenant] = true
+	groupLifeRestoreMu.Unlock()
+}
+
+// groupLifeTemplates are registered on the notify service at sweep time
+// (same pattern as retiree.GenerateAwarenessCampaign). These are INTERNAL
+// OPS alarms (like sla-alarm), not member-facing notices: member-svc holds
+// no employer contact, so the recipient is the compliance-ops mailbox and
+// the employer reference is a template variable. Ops should mirror these
+// templates into cmd/notification's registry when the templated-
+// notification service owns dispatch — required vars:
+//
+//	employer_id, policy_number, expires_on, tenant
+var groupLifeTemplates = []notify.Template{
+	{ID: "group-life-expired", Channel: notify.Email, Name: "group_life_expired", Version: 1,
+		Body: "[GROUP LIFE EXPIRED] Employer {{employer_id}} (tenant {{tenant}}): group life policy {{policy_number}} " +
+			"lapsed on {{expires_on}}. PRA 2014 s.4(5) cover is no longer evidenced — employer degrades COMPLIANT→WATCH " +
+			"pending renewal; PCC eligibility check now fails closed for this employer."},
+	{ID: "group-life-renewal-due", Channel: notify.Email, Name: "group_life_renewal_due", Version: 1,
+		Body: "[GROUP LIFE RENEWAL DUE] Employer {{employer_id}} (tenant {{tenant}}): group life policy {{policy_number}} " +
+			"expires on {{expires_on}}. Chase renewal before lapse — PRA 2014 s.4(5) requires continuous cover."},
+}
+
+// groupLifeOpsRecipient is the internal compliance-ops mailbox the sweep
+// alarms go to (member-svc holds no employer contact; the employer
+// reference rides in the template vars). Configurable for deployments that
+// route ops mail elsewhere.
+func groupLifeOpsRecipient() string {
+	if v := strings.TrimSpace(httpsrv.Getenv("GROUP_LIFE_OPS_EMAIL", "")); v != "" {
+		return v
+	}
+	return "compliance-ops"
+}
+
+// jobGroupLifeSweep handles POST /api/v1/jobs/group-life-sweep — the daily
+// PRA 2014 s.4(5) group-life expiry sweep. grouplife.Engine.ExpireSweep
+// flips ACTIVE policies past expires_on to EXPIRED and RETURNS the newly
+// expired set (the engine itself never touches employer state — no
+// cross-service writes from the domain package). For every expired policy
+// this job then:
+//
+//  1. mirrors grouplife.policy_expired into the WORM audit chain
+//     (actor "system", entity_type "group_life_policy" — the same
+//     domain-contract mirror style as the cssa-breaches job);
+//  2. emits the compliance effect: employer.compliance_degraded
+//     COMPLIANT→WATCH with reason group_life_expired. DEFAULTING stays a
+//     manual staff decision — a lapsed group-life premium is not a missed
+//     remittance. The employer-portal realises the in-memory state flip on
+//     its read paths off the shared DB state (DB-wins Restore); there is
+//     deliberately no cross-service API for the portal's compliance map;
+//  3. notifies compliance-ops via the templated notify service (best-
+//     effort: a notify failure is counted, never fatal, never silent).
+//
+// Idempotent: ExpireSweep is a one-way transition, so a re-run transitions
+// nothing twice and re-derives the same renewal-due window. Renewal-due
+// policies (expiring within GROUP_LIFE_RENEWAL_DAYS, default 30) are
+// reported and notified but never transitioned.
+func (d *deps) jobGroupLifeSweep(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	eng := groupLifeEngine()
+	groupLifeEnsureRestored(r.Context(), eng, tenant)
+
+	expired := eng.ExpireSweep(tenant, started)
+	renewalDays := 30
+	if v := strings.TrimSpace(httpsrv.Getenv("GROUP_LIFE_RENEWAL_DAYS", "")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			renewalDays = n
+		}
+	}
+	renewals := eng.RenewalDue(tenant, renewalDays, started)
+
+	expiredEntries := []map[string]any{}
+	notified, notifyFailed := 0, 0
+	sendAlarm := func(templateID string, p grouplife.Policy) {
+		if d.notify == nil {
+			return
+		}
+		for _, t := range groupLifeTemplates {
+			d.notify.RegisterTemplate(t)
+		}
+		_, err := d.notify.Send(tenant, templateID, groupLifeOpsRecipient(), map[string]string{
+			"employer_id":   p.EmployerID,
+			"policy_number": p.PolicyNumber,
+			"expires_on":    p.ExpiresOn.Format("2006-01-02"),
+			"tenant":        tenant,
+		})
+		if err != nil {
+			notifyFailed++
+			log.Printf("member-svc: group-life notify %s for policy %s: %v", templateID, p.ID, err)
+			return
+		}
+		notified++
+	}
+	for _, p := range expired {
+		d.audit.Append(audit.Record{
+			TenantID: tenant, Actor: "system", Action: "grouplife.policy_expired",
+			EntityType: "group_life_policy", EntityID: p.ID, After: p,
+		})
+		// Compliance effect (deliverable: the engine RETURNS the affected
+		// employers; the job emits the audit/event). The portal applies the
+		// in-memory COMPLIANT→WATCH flip off the shared DB state.
+		d.audit.Append(audit.Record{
+			TenantID: tenant, Actor: "system", Action: "employer.compliance_degraded",
+			EntityType: "employer", EntityID: p.EmployerID,
+			After: map[string]any{
+				"from": "COMPLIANT", "to": "WATCH",
+				"reason": "group_life_expired", "policy_id": p.ID,
+				"note": "PRA 2014 s.4(5) group-life policy lapsed; DEFAULTING stays manual",
+			},
+		})
+		sendAlarm("group-life-expired", p)
+		expiredEntries = append(expiredEntries, map[string]any{
+			"policy_id":     p.ID,
+			"employer_id":   p.EmployerID,
+			"policy_number": p.PolicyNumber,
+			"expired_on":    p.ExpiresOn.Format("2006-01-02"),
+		})
+	}
+	renewalEntries := []map[string]any{}
+	for _, p := range renewals {
+		sendAlarm("group-life-renewal-due", p)
+		renewalEntries = append(renewalEntries, map[string]any{
+			"policy_id":     p.ID,
+			"employer_id":   p.EmployerID,
+			"policy_number": p.PolicyNumber,
+			"expires_on":    p.ExpiresOn.Format("2006-01-02"),
+		})
+	}
+	d.writeJob(w, tenant, "group-life-sweep", started, map[string]any{
+		"as_of":               started,
+		"expired_count":       len(expired),
+		"expired":             expiredEntries,
+		"renewal_window_days": renewalDays,
+		"renewals_due_count":  len(renewals),
+		"renewals_due":        renewalEntries,
+		"audit_mirrors":       len(expired) * 2,
+		"notified":            notified,
+		"notify_failed":       notifyFailed,
 	})
 }

@@ -1414,6 +1414,80 @@ paths:
       tags: [Ops]
       responses: { '200': { description: "{tenant, applied, duplicates}" }, '400': { description: Malformed batch }, '403': { description: Staff role required }, '422': { description: Batch rejected (per-row errors; nothing applied) } }
 
+  # --- Wave 12 Track B: group life ---
+  /v1/employers/{id}/group-life:
+    post:
+      summary: "Staff (cmd/employer-portal): register the employer's PRA 2014 s.4(5) group life policy — premium paid at commencement (premium_kobo>0), expires_on after starts_on; auto-supersedes the prior ACTIVE policy (history retained)"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: "{policy, superseded}" }, '400': { description: Malformed body/dates }, '403': { description: Staff identity required }, '404': { description: Employer not found }, '422': { description: Validation failed (insurer/policy number missing, bad dates, unpaid premium) } }
+    get:
+      summary: "Staff (cmd/employer-portal): current ACTIVE group life policy plus full history (the supersession/expiry chain is the PenCom evidence trail)"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{employer_id, current, history}" }, '403': { description: Staff identity required }, '404': { description: Employer not found } }
+  /v1/employers/{id}/group-life/{policyId}/verify:
+    post:
+      summary: "Staff (cmd/employer-portal): verify the group life certificate document against the register (records verifier + timestamp; only the ACTIVE policy can be verified)"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: policyId, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{policy}" }, '403': { description: Staff identity required }, '404': { description: Employer or policy not found }, '409': { description: Policy not ACTIVE } }
+  /v1/employers/{id}/group-life/coverage:
+    get:
+      summary: "Staff (cmd/employer-portal): statutory 3x coverage check — ACTIVE cover >= 3x annual total emolument (PRA s.4(5)); emoluments derive from the durable payroll contribution lines; fails closed with covered=false, required_kobo=0 and data_gap=true when no payroll data exists"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{employer_id, annual_emolument_kobo, required_kobo, covered, shortfall_kobo, data_gap, policy, compliance_state}" }, '403': { description: Staff identity required }, '404': { description: Employer not found } }
+  /v1/jobs/group-life-sweep:
+    post:
+      summary: "Scheduler job: daily PRA 2014 s.4(5) group-life expiry sweep (cron SCHED_GROUP_LIFE_SWEEP, 05:29) — ACTIVE policies past expires_on flip to EXPIRED, each expiry mirrors grouplife.policy_expired + employer.compliance_degraded (COMPLIANT→WATCH, reason group_life_expired; DEFAULTING stays manual) into the WORM audit chain and notifies compliance-ops; also reports the renewal-due window (GROUP_LIFE_RENEWAL_DAYS, default 30)"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with expired/renewals_due lists and notify counts" }, '403': { description: Staff role required } }
+
+  # --- Wave 12 Track A: PCC ---
+  /v1/employers/{id}/pcc/applications:
+    post:
+      summary: "Staff: open a DRAFT PenCom Pension Clearance Certificate (PCC) application for {period_year} — one active application per employer/year (409 ACTIVE_EXISTS); the PCC attests full remittance + PRA s.4(5) group life cover and is required for federal contracts"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Application (DRAFT) }, '403': { description: Staff role required }, '404': { description: Unknown employer }, '409': { description: Active application already exists } }
+    get:
+      summary: "List an employer's PCC applications — each carries its generated evidence pack JSON (the pack IS the deliverable this wave; no PDF)"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Applications with evidence packs }, '404': { description: Unknown employer } }
+  /v1/employers/{id}/pcc/applications/{appId}/refresh:
+    post:
+      summary: "Staff: (re)generate the evidence pack — recomputes contributions_clear from outstanding ledger penalty arrears and group_life_valid via the GroupLifeChecker seam (fail-closed 'unverified' when unwired); frozen once SUBMITTED"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: appId, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Application (EVIDENCE_READY) with pack }, '403': { description: Staff role required }, '404': { description: Unknown application }, '409': { description: Evidence frozen (submitted/issued) } }
+  /v1/employers/{id}/pcc/applications/{appId}/submit:
+    post:
+      summary: "Staff (maker): submit the frozen evidence pack for review — requires a current pack (409 EVIDENCE_REQUIRED)"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: appId, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Application (SUBMITTED) }, '403': { description: Staff role required }, '409': { description: Evidence not refreshed / wrong state } }
+  /v1/employers/{id}/pcc/applications/{appId}/review:
+    post:
+      summary: "Staff (checker): dual-control review {decision: APPROVE|REJECT, reason?, cert_ref?} — reviewer must differ from the submitter (403 MAKER_CHECKER); APPROVE issues cert_ref PCC-{tenant}-{year}-{seq} with expires_at = issued_at + 1 year (PenCom PCC validity); REJECT requires a reason; ISSUED rows are immutable"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: appId, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Application (ISSUED | REJECTED) }, '400': { description: Bad decision / missing reason }, '403': { description: Staff role required / same-approver dual-control breach }, '404': { description: Unknown application }, '409': { description: Not awaiting review } }
+
 components:
   securitySchemes:
     tenantHeader:

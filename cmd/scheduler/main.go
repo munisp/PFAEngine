@@ -51,6 +51,7 @@
 //	SCHED_SECLEND_MTM       default "41 2 * * *"     (daily 02:41 seclend MTM)
 //	SCHED_PPP_CPS_CONVERSION default "43 3 * * *"    (daily 03:43 PPP→CPS)
 //	SCHED_CSSA_BREACHES     default "17 4 * * *"     (daily 04:17 CSSA review breaches)
+//	SCHED_GROUP_LIFE_SWEEP  default "29 5 * * *"     (daily 05:29 PRA s.4(5) group-life expiry sweep)
 //	SCHED_ANALYTICS_REFRESH default "*/30 * * * *"  (every 30m)
 //	ANALYTICS_REFRESH_CMD   optional shell command executed on the
 //	                        analytics schedule (the refresh is the Python
@@ -96,6 +97,9 @@ var httpJobs = []httpJob{
 	// Wave 10 (Track B): daily CSSA annual-review breach alarm (Sep-2025
 	// shared-services circular) — 04:17 sits clear of the other dailies.
 	{name: "cssa-breaches", env: "SCHED_CSSA_BREACHES", spec: "17 4 * * *", path: "/api/v1/jobs/cssa-breaches"},
+	// Wave 12 (Track B): daily PRA s.4(5) group-life expiry sweep — 05:29
+	// sits clear of the other dailies (01:37/02:41/02:47/03:43/04:17).
+	{name: "group-life-sweep", env: "SCHED_GROUP_LIFE_SWEEP", spec: "29 5 * * *", path: "/api/v1/jobs/group-life-sweep"},
 }
 
 // analyticsJobName is the job_run name for the analytics shell refresh.

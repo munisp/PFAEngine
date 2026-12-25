@@ -951,6 +951,10 @@ var apiRoutes = []routeEntry{
 	// Wave 10 (Track B): daily CSSA annual-review breach alarm (Sep-2025
 	// shared-services circular); breaches mirror into the WORM audit chain.
 	{"POST", "/api/v1/jobs/cssa-breaches", func(d *deps) http.HandlerFunc { return d.jobCSSABreaches }},
+	// Wave 12 (Track B): daily PRA 2014 s.4(5) group-life expiry sweep;
+	// expiries mirror into the WORM audit chain and degrade the employer
+	// COMPLIANT→WATCH (DEFAULTING stays manual).
+	{"POST", "/api/v1/jobs/group-life-sweep", func(d *deps) http.HandlerFunc { return d.jobGroupLifeSweep }},
 	// Gap 10: pricing product surface + distribution partner network.
 	{"GET", "/api/v1/pricing/catalog", func(d *deps) http.HandlerFunc { return d.pricingCatalog }},
 	{"POST", "/api/v1/pricing/quote", func(d *deps) http.HandlerFunc { return d.pricingQuote }},
