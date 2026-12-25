@@ -132,6 +132,10 @@ func (m rsaMergeLedgerMover) MoveBalance(tenant, primary, duplicate, ref string)
 	if l == nil {
 		return "", errors.New("member-svc: ledger unavailable for RSA merge move")
 	}
+	// Wave 16 Track B: ref-scan idempotency and balance reads stay on the
+	// concrete engine (the shadow in dual mode); the money move itself
+	// routes through the active backend (fail-closed primary-first).
+	backend := m.d.moneyLedger()
 	if ledgerReferences(l, "RSAMERGE:")[ref] {
 		return ref, nil // idempotent replay — never double-post
 	}
@@ -140,7 +144,7 @@ func (m rsaMergeLedgerMover) MoveBalance(tenant, primary, duplicate, ref string)
 		{ID: from, TenantID: tenant, Name: "RSA " + duplicate + " (merge duplicate)", Type: ledger.Liability, Currency: "NGN"},
 		{ID: to, TenantID: tenant, Name: "RSA " + primary, Type: ledger.Liability, Currency: "NGN"},
 	} {
-		if err := l.OpenAccount(a); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+		if err := backend.OpenAccount(a); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
 			return "", fmt.Errorf("open %s: %w", a.ID, err)
 		}
 	}
@@ -148,7 +152,7 @@ func (m rsaMergeLedgerMover) MoveBalance(tenant, primary, duplicate, ref string)
 	if bal <= 0 {
 		return ref, nil // zero-balance duplicate: nothing to move
 	}
-	if _, err := l.Post(tenant,
+	if _, err := backend.Post(tenant,
 		"RSA merge: move duplicate "+duplicate+" balance to primary "+primary,
 		ref, []ledger.Posting{
 			{AccountID: from, Debit: bal},

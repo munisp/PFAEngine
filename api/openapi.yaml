@@ -2056,6 +2056,13 @@ paths:
       tags: [Jobs]
       responses: { '200': { description: "{job, started_at, summary} with instruments/generated/skipped_existing/data_gaps" }, '403': { description: Staff role required } }
   # --- end Wave 15 Track C: ISPO ---
+  # --- Wave 16 Track C: TigerBeetle replay parity ---
+  /v1/jobs/tb-parity:
+    post:
+      summary: "Scheduler job: AC-05 ledger-replay-parity as a continuous check (cron SCHED_TB_PARITY, 08:13) — replays the tenant's Postgres journal and the TigerBeetle journal per account via tbgate.LedgerParity (ordered replay equality); status 'match' | 'diverged' | 'not configured' (postgres-only skip while TB is unwired, never an error); a divergence opens a dedup-merged P1 compliance case (audit-verify style) and returns divergences[] {account, pg_balance, tb_balance, first_diff_ref}"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with mode/status/accounts_compared/matched/divergences (+compliance_case_id on divergence)" }, '403': { description: Staff role required }, '500': { description: Journal fetch failed (PARITY_FETCH_FAILED) or compliance-case open failed (COMPLIANCE_CASE_FAILED) } }
+  # --- end Wave 16 Track C: TigerBeetle replay parity ---
 
 components:
   securitySchemes:

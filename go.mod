@@ -6,6 +6,7 @@ require (
 	github.com/lib/pq v1.10.9
 	github.com/robfig/cron v1.2.0
 	github.com/segmentio/kafka-go v0.4.47
+	github.com/tigerbeetle/tigerbeetle-go v0.17.0
 	go.temporal.io/api v1.38.0
 	go.temporal.io/sdk v1.29.1
 	gopkg.in/yaml.v3 v3.0.1

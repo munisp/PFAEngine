@@ -50,9 +50,9 @@ trap cleanup EXIT INT TERM
 
 echo "== build =="
 mkdir -p "$BIN"
-(cd "$ROOT" && CGO_ENABLED=0 go build -o "$BIN/member-svc" ./cmd/member-svc) \
+(cd "$ROOT" && CGO_ENABLED=1 go build -o "$BIN/member-svc" ./cmd/member-svc) \
     && ok "member-svc built" || { bad "member-svc build"; exit 1; }
-(cd "$ROOT" && CGO_ENABLED=0 go build -o "$BIN/api-gateway" ./cmd/api-gateway) \
+(cd "$ROOT" && CGO_ENABLED=1 go build -o "$BIN/api-gateway" ./cmd/api-gateway) \
     && ok "api-gateway built" || { bad "api-gateway build"; exit 1; }
 
 echo "== start =="

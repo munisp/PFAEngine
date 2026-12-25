@@ -12,6 +12,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -62,6 +63,11 @@ import (
 	"github.com/munisp/pfaengine/internal/kyb"
 	"github.com/munisp/pfaengine/internal/kyc"
 	"github.com/munisp/pfaengine/internal/ledger"
+	// --- Wave 16 Track B: ledger backend switch + TB gate (AC-05) ---
+	"github.com/munisp/pfaengine/internal/ledgerparity"
+	"github.com/munisp/pfaengine/internal/ledgerswitch"
+	"github.com/munisp/pfaengine/internal/tbledger"
+	// --- end Wave 16 Track B ---
 	"github.com/munisp/pfaengine/internal/literacy"
 	"github.com/munisp/pfaengine/internal/liveness"
 	"github.com/munisp/pfaengine/internal/member"
@@ -101,9 +107,22 @@ type deps struct {
 	kyc     *kyc.Service
 	members *member.Registry
 	ledger  *ledger.Ledger
-	recon   *recon.Engine
-	audit   *audit.Store
-	authn   *authn.Service
+	// ledgerBackend is the Wave 16 Track B money-path backend
+	// (LEDGER_BACKEND; see internal/ledgerswitch). DESIGN CHOICE: d.ledger
+	// stays the concrete *ledger.Ledger because engine-specific wiring
+	// (AttachRepo / AttachAccountRecorder / SetBus / Restore) and
+	// concrete-type consumers (recon.AttachLedger, ispo.SetLedger,
+	// ledgerReferences) depend on it, and in dual/tigerbeetle mode
+	// d.ledger IS the shadow the backend mirrors into — so reads
+	// (Balance/Entries/TrialBalance/ref-scans) keep hitting the shadow
+	// exactly as the switch prescribes, and only the money paths
+	// (Post/OpenAccount) route through d.moneyLedger(). Minimal call-site
+	// churn; tests that build deps with only the engine keep working via
+	// the PostgresBackend fallback.
+	ledgerBackend ledgerswitch.Backend
+	recon         *recon.Engine
+	audit         *audit.Store
+	authn         *authn.Service
 	// devMode is the AUTH_DEV_MODE bridge: when true, requests without a
 	// bearer token get claims reified from the legacy identity headers
 	// (local dev/tests/e2e only; strict mode is the default).
@@ -687,6 +706,33 @@ func main() {
 	} else {
 		log.Printf("member-svc: DATABASE_URL unset — ledger is in-memory only (state evaporates on restart)")
 	}
+	// --- Wave 16 Track B: ledger backend switch + TB gate (AC-05) ---
+	// LEDGER_BACKEND (default postgres) selects the money-path backend.
+	// dual/tigerbeetle boots FAIL-CLOSED: the AC-05 gate evidence
+	// (TB_GATE_EVIDENCE, default deploy/tb-gate-evidence.json) must show
+	// all six tbgate capabilities passed, and a TigerBeetle primary engine
+	// must be constructible — otherwise boot aborts before serving.
+	var tbRegistry tbledger.MappingStore
+	if geoDB != nil {
+		tbRegistry = store.NewTBAccountMapRepo(geoDB)
+	}
+	backend, err := resolveLedgerBackendFromEnv(d.ledger, func() (ledgerswitch.TBEngine, error) {
+		return newTBEngine(tbRegistry)
+	})
+	if err != nil {
+		log.Fatalf("member-svc: ledger backend: %v", err)
+	}
+	d.ledgerBackend = backend
+	ledgerswitch.OnError = func(err error) { log.Printf("member-svc: ledger shadow write-through: %v", err) }
+	log.Printf("member-svc: ledger backend mode=%s primary_ok=%t shadow_lag=%d",
+		backend.Status().Mode, backend.Status().PrimaryOK, backend.Status().ShadowLag)
+	// Lead wiring (Wave 16): durable PG journal feed for the parity job
+	// (Track C); the TB feed is wired inside newTBEngine when a cluster
+	// is configured.
+	if ledgerRepo != nil {
+		SetPGJournalSource(ledgerparity.RepoSource(ledgerRepo))
+	}
+	// --- end Wave 16 Track B ---
 	// Wave 6 (NFR-10): member registry (persons, RSAs, PIN lifecycle,
 	// nominees) writes through to Postgres and rehydrates on boot. DB is
 	// authoritative: restored state replaces the tenant's in-memory maps.
@@ -1389,6 +1435,7 @@ var apiRoutes = []routeEntry{
 	// Wave 14 Track B block in jobs.go and SCHED_ESIGN_EXPIRE in
 	// cmd/scheduler — daily 07:17).
 	{"POST", "/api/v1/jobs/esign-expire", func(d *deps) http.HandlerFunc { return d.jobESignExpire }},
+	{"POST", "/api/v1/jobs/tb-parity", func(d *deps) http.HandlerFunc { return d.jobTBParity }},
 	// --- end Wave 14 Track B: e-sign expiry job ---
 	// --- Wave 15 Track A: RBBRFA ---
 	// Retirement Benefits Bond Redemption Fund Account (routes_rbbrfa.go):
@@ -1867,7 +1914,7 @@ func (d *deps) uploadContributions(w http.ResponseWriter, r *http.Request) {
 			duplicates++
 			continue
 		}
-		if _, err := d.ledger.Post(tenant, "contribution "+period, ref, []ledger.Posting{
+		if _, err := d.moneyLedger().Post(tenant, "contribution "+period, ref, []ledger.Posting{
 			{AccountID: "custody-cash", Debit: line.Total()},
 			{AccountID: rsaAccount(line.RSAPIN), Credit: line.Total()},
 		}); err != nil {
@@ -2126,13 +2173,76 @@ func parseAmount(s string) (money.Kobo, error) {
 
 func rsaAccount(memberID string) string { return "member-rsa:" + memberID }
 
+// --- Wave 16 Track B: ledger backend switch + TB gate (AC-05) ---
+
+// moneyLedger returns the active ledger backend for money paths
+// (Post/OpenAccount). Reads intentionally stay on d.ledger: in
+// dual/tigerbeetle mode d.ledger IS the shadow the backend mirrors into,
+// so Balance/Entries/TrialBalance and the ledgerReferences ref-scan
+// idempotency keep working unchanged. The nil fallback keeps tests and
+// dev flows that build deps with only the concrete engine behavior-
+// identical (PostgresBackend).
+func (d *deps) moneyLedger() ledgerswitch.Backend {
+	if d.ledgerBackend != nil {
+		return d.ledgerBackend
+	}
+	return ledgerswitch.PostgresBackend{Engine: d.ledger}
+}
+
+// newTBEngine constructs the TigerBeetle primary engine from the
+// environment (TB_ADDRESSES / TB_CLUSTER_ID, internal/tbledger — Wave 16
+// Track A). registry is the durable tb_account_map write-through
+// (internal/store.TBAccountMapRepo), nil-safe. FAIL-CLOSED: an unset or
+// unreachable cluster is an error, and ResolveBackend additionally
+// rejects a nil engine — a TigerBeetle mode can never boot half-wired.
+// The ctx-native *tbledger.Engine is bridged onto the switch's ctx-free
+// TBEngine via ledgerswitch.AdaptTB.
+var newTBEngine = func(registry tbledger.MappingStore) (ledgerswitch.TBEngine, error) {
+	client, ok, err := tbledger.NewFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("member-svc: LEDGER_BACKEND=dual|tigerbeetle requires TB_ADDRESSES (TigerBeetle cluster not configured)")
+	}
+	eng := tbledger.New(client)
+	eng.AttachRegistry(registry)
+	// Lead wiring (Wave 16): the live TB journal feeds the parity job
+	// (Track C); *tbledger.Engine already satisfies TBJournalSource.
+	SetTBJournalSource(eng)
+	return ledgerswitch.AdaptTB(eng), nil
+}
+
+// resolveLedgerBackendFromEnv is the boot seam for the backend switch:
+// it reads LEDGER_BACKEND (default postgres) and TB_GATE_EVIDENCE
+// (default deploy/tb-gate-evidence.json), constructs the TigerBeetle
+// primary only when a TB-backed mode is requested, and resolves the
+// backend fail-closed via ledgerswitch.ResolveBackend. Factored out of
+// main for the env-matrix boot test.
+func resolveLedgerBackendFromEnv(pg *ledger.Ledger, newTB func() (ledgerswitch.TBEngine, error)) (ledgerswitch.Backend, error) {
+	mode := httpsrv.Getenv("LEDGER_BACKEND", ledgerswitch.ModePostgres)
+	var tb ledgerswitch.TBEngine
+	switch ledgerswitch.NormalizeMode(mode) {
+	case ledgerswitch.ModeTigerBeetle, ledgerswitch.ModeDual:
+		tbEngine, err := newTB()
+		if err != nil {
+			return nil, fmt.Errorf("member-svc: LEDGER_BACKEND=%s: %w", mode, err)
+		}
+		tb = tbEngine
+	}
+	evidencePath := httpsrv.Getenv("TB_GATE_EVIDENCE", "deploy/tb-gate-evidence.json")
+	return ledgerswitch.ResolveBackend(mode, pg, tb, evidencePath)
+}
+
+// --- end Wave 16 Track B ---
+
 // openMemberAccounts opens the tenant custody-cash asset account and the
 // member's RSA liability account (idempotent; ErrAccountExist ignored).
 // Shared by the direct create-member handler and the onboarding activation
 // hook (FR-520).
 func (d *deps) openMemberAccounts(tenant, memberID string) {
-	_ = d.ledger.OpenAccount(ledger.Account{ID: "custody-cash", TenantID: tenant, Name: "Custody Cash", Type: ledger.Asset, Currency: "NGN"})
-	_ = d.ledger.OpenAccount(ledger.Account{ID: rsaAccount(memberID), TenantID: tenant, Name: "RSA " + memberID, Type: ledger.Liability, Currency: "NGN"})
+	_ = d.moneyLedger().OpenAccount(ledger.Account{ID: "custody-cash", TenantID: tenant, Name: "Custody Cash", Type: ledger.Asset, Currency: "NGN"})
+	_ = d.moneyLedger().OpenAccount(ledger.Account{ID: rsaAccount(memberID), TenantID: tenant, Name: "RSA " + memberID, Type: ledger.Liability, Currency: "NGN"})
 }
 
 func rcptID(i int) string { return "rcpt-" + strconv.Itoa(i) }

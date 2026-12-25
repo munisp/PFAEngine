@@ -37,6 +37,9 @@ import (
 	"github.com/munisp/pfaengine/internal/ispo"
 	// --- end Wave 15 Track C: ISPO ---
 	"github.com/munisp/pfaengine/internal/ledger"
+	// --- Wave 16 Track C: TigerBeetle replay parity ---
+	"github.com/munisp/pfaengine/internal/ledgerparity"
+	// --- end Wave 16 Track C: TigerBeetle replay parity ---
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/notify"
 	"github.com/munisp/pfaengine/internal/penalty"
@@ -44,6 +47,9 @@ import (
 	"github.com/munisp/pfaengine/internal/reporting"
 	"github.com/munisp/pfaengine/internal/statement"
 	"github.com/munisp/pfaengine/internal/store"
+	// --- Wave 16 Track C: TigerBeetle replay parity ---
+	"github.com/munisp/pfaengine/internal/tbgate"
+	// --- end Wave 16 Track C: TigerBeetle replay parity ---
 	"github.com/munisp/pfaengine/internal/vendors"
 	wf "github.com/munisp/pfaengine/internal/workflow"
 )
@@ -725,14 +731,14 @@ func (d *deps) jobSecLendMTM(w http.ResponseWriter, r *http.Request) {
 			// the PFA funds) / Cr member RSA (the refund the member is
 			// owed). Zero-amount (pure rate breach) or fund-level (no RSA)
 			// instructions are audit-only so the breach is never silent.
-			if err := d.ledger.OpenAccount(ledger.Account{
+			if err := d.moneyLedger().OpenAccount(ledger.Account{
 				ID: pfaCompensationPayableID(tenant), TenantID: tenant,
 				Name: "PFA seclend compensation payable " + tenant, Type: ledger.Liability, Currency: "NGN",
 			}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
 				httpsrv.WriteError(w, http.StatusInternalServerError, "REFUND_ACCOUNT_FAILED", err)
 				return
 			}
-			e, err := d.ledger.Post(tenant, "seclend MTM refund "+ri.ID, ref, []ledger.Posting{
+			e, err := d.moneyLedger().Post(tenant, "seclend MTM refund "+ri.ID, ref, []ledger.Posting{
 				{AccountID: pfaCompensationPayableID(tenant), Debit: ri.Amount},
 				{AccountID: rsaAccount(ri.RSAID), Credit: ri.Amount},
 			})
@@ -851,7 +857,7 @@ func (d *deps) jobPPPCPSConversion(w http.ResponseWriter, r *http.Request) {
 				if !refs[ref] {
 					if total > 0 {
 						d.openMemberAccounts(tenant, p.ID) // idempotent
-						if err := d.ledger.OpenAccount(ledger.Account{
+						if err := d.moneyLedger().OpenAccount(ledger.Account{
 							ID: pppConversionSourceID(tenant), TenantID: tenant,
 							Name: "PPP to CPS conversion source " + tenant, Type: ledger.Liability, Currency: "NGN",
 						}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
@@ -859,7 +865,7 @@ func (d *deps) jobPPPCPSConversion(w http.ResponseWriter, r *http.Request) {
 							httpsrv.WriteError(w, http.StatusInternalServerError, "PPP_CONVERSION_POST_FAILED", err)
 							return
 						}
-						if _, err := d.ledger.Post(tenant, "PPP auto-conversion to CPS "+p.ID, ref, []ledger.Posting{
+						if _, err := d.moneyLedger().Post(tenant, "PPP auto-conversion to CPS "+p.ID, ref, []ledger.Posting{
 							{AccountID: pppConversionSourceID(tenant), Debit: total},
 							{AccountID: rsa, Credit: total},
 						}); err != nil {
@@ -1869,7 +1875,7 @@ func (d *deps) jobAutopayCalendarRun(w http.ResponseWriter, r *http.Request) {
 			runs = append(runs, entry)
 			continue
 		}
-		_, perr := d.ledger.Post(tenant, "autopay calendar payout "+s.ID+" "+run.Period, run.LedgerRef,
+		_, perr := d.moneyLedger().Post(tenant, "autopay calendar payout "+s.ID+" "+run.Period, run.LedgerRef,
 			[]ledger.Posting{
 				{AccountID: rsaAccount(s.MemberID), Debit: amount},
 				{AccountID: "custody-cash", Credit: amount},
@@ -2055,3 +2061,139 @@ func ispoEnsureRestored(ctx context.Context, eng *ispo.Engine, tenant string) {
 }
 
 // --- end Wave 15 Track C: ISPO deduction generation ---
+
+// ---------------------------------------------------------------------------
+// # --- Wave 16 Track C: TigerBeetle replay parity (AC-05 continuous) ---
+// TigerBeetle is being adopted as the main ledger (Wave 16 Tracks A/B)
+// with the Postgres journal as shadow/backup; AC-05's
+// "ledger-replay-parity" capability becomes a CONTINUOUS guarantee: this
+// job replays the tenant's Postgres journal and the live TigerBeetle
+// journal account-by-account through tbgate.LedgerParity (ordered replay
+// equality) and escalates any divergence to a P1 case exactly like the
+// audit-verify job escalates a chain break. While TigerBeetle is not
+// wired the job reports mode=postgres-only, status="not configured" and
+// exits 200 — parity is only meaningful when TB is live; the skip is
+// reported, never silent. Cron SCHED_TB_PARITY (daily 08:13).
+// ---------------------------------------------------------------------------
+
+// tbParityMu guards the journal-source seams below. They are
+// package-level (mirroring the seclendMonitor/groupLifeEngine singleton
+// pattern) so the Wave-3 deps struct stays untouched; main.go wires them
+// once Track A's tbledger.Journal exists.
+var (
+	tbParityMu sync.RWMutex
+	// tbParityPG overrides the job's Postgres journal source (durable
+	// read via store.LedgerRepo, ledgerparity.RepoSource). Nil = the
+	// live write-through projection (d.ledger), which is byte-identical
+	// to the durable journal (AttachRepo + boot Restore over LoadAll).
+	tbParityPG ledgerparity.PGJournalSource
+	// tbParityTB is the live TigerBeetle journal (Track A's
+	// tbledger.Journal satisfies ledgerparity.TBJournalSource). Nil =
+	// TigerBeetle not configured → the job reports the skip.
+	tbParityTB ledgerparity.TBJournalSource
+)
+
+// SetPGJournalSource wires the durable Postgres journal read (main.go
+// integration point; pass ledgerparity.RepoSource(store.NewLedgerRepo(db))).
+// Passing nil restores the default live-projection source.
+func SetPGJournalSource(src ledgerparity.PGJournalSource) {
+	tbParityMu.Lock()
+	defer tbParityMu.Unlock()
+	tbParityPG = src
+}
+
+// SetTBJournalSource wires the live TigerBeetle journal into the parity
+// job — THE integration point for main.go once Track A's
+// tbledger.Journal is constructed (it satisfies
+// ledgerparity.TBJournalSource). Passing nil returns the job to
+// postgres-only skip mode.
+func SetTBJournalSource(src ledgerparity.TBJournalSource) {
+	tbParityMu.Lock()
+	defer tbParityMu.Unlock()
+	tbParityTB = src
+}
+
+// tbParitySources snapshots the wired sources (read-locked, so a wiring
+// flip never tears a run).
+func tbParitySources() (pg ledgerparity.PGJournalSource, tb ledgerparity.TBJournalSource) {
+	tbParityMu.RLock()
+	defer tbParityMu.RUnlock()
+	return tbParityPG, tbParityTB
+}
+
+// jobTBParity handles POST /api/v1/jobs/tb-parity — the continuous AC-05
+// ledger-replay-parity job. It compares the tenant's Postgres journal
+// with the TigerBeetle journal via tbgate.LedgerParity per account and
+// returns {mode, status, accounts_compared, matched, divergences[]}
+// (divergence: account, pg_balance, tb_balance, first_diff_ref — integer
+// kobo, debit-normal). Tenant semantics follow every other job route:
+// the X-Tenant-ID tenant of the request (the scheduler's SCHED_TENANT_ID
+// drives the daily run; multi-tenant deployments run the job per tenant
+// in CASEMGMT_TENANTS via the scheduler, matching boot-restore scoping).
+// Failure modes:
+//   - divergence → 200 with status "diverged" AND a dedup-merged P1
+//     compliance case (mirroring audit-verify's escalation — a ledger
+//     discrepancy can never go unnoticed);
+//   - case-open failure → 500 (fail-loud, like audit-verify);
+//   - journal fetch failure → 500 PARITY_FETCH_FAILED (an infra problem,
+//     not a money discrepancy — no case);
+//   - TigerBeetle unwired → 200 postgres-only "not configured" skip.
+//
+// The run is a read-only comparison (idempotent by construction); the
+// audit-chain record comes from writeJob like every job route.
+func (d *deps) jobTBParity(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	pg, tb := tbParitySources()
+	if pg == nil {
+		pg = ledgerparity.EngineSource(d.ledger)
+	}
+	rep, err := ledgerparity.Compare(r.Context(), tenant, pg, tb)
+	if err != nil && !errors.Is(err, tbgate.ErrParity) {
+		// Journal fetch failure: an infrastructure problem, not a money
+		// discrepancy — fail the run, never escalate a P1 money case.
+		httpsrv.WriteError(w, http.StatusInternalServerError, "PARITY_FETCH_FAILED", err)
+		return
+	}
+	summary := map[string]any{
+		"as_of":             started,
+		"mode":              rep.Mode,
+		"status":            rep.Status,
+		"accounts_compared": rep.AccountsCompared,
+		"matched":           rep.Matched,
+		"divergences":       rep.Divergences,
+	}
+	if err != nil {
+		summary["error"] = err.Error()
+		// Escalation, mirroring audit-verify: open (or merge into) the P1
+		// compliance case so the divergence is tracked to resolution.
+		// MemberID is the synthetic tenant-level dedup bucket — casemgmt's
+		// duplicate-merge keys on (tenant, member, type), so repeat runs
+		// merge into the open case instead of flooding the queue.
+		c, merged, cerr := d.cases.Open(casemgmt.OpenInput{
+			TenantID:    tenant,
+			Type:        casemgmt.TypeKYCReview, // compliance queue
+			MemberID:    "ledger-parity",
+			Subject:     "TigerBeetle/Postgres ledger replay parity divergence (AC-05)",
+			Description: fmt.Sprintf("ledgerparity.Compare failed: %v; divergences: %+v", err, rep.Divergences),
+			Source:      casemgmt.SourceAPI,
+			Priority:    casemgmt.P1,
+			Tags:        []string{"tb-parity", "ledger", "ac-05", "scheduler"},
+			Actor:       "scheduler",
+		})
+		if cerr != nil {
+			// Never swallow the error: the job itself fails loud.
+			httpsrv.WriteError(w, http.StatusInternalServerError,
+				"COMPLIANCE_CASE_FAILED", fmt.Errorf("ledger parity diverged (%v) and compliance case open failed: %w", err, cerr))
+			return
+		}
+		summary["compliance_case_id"] = c.ID
+		summary["compliance_case_merged"] = merged
+	}
+	d.writeJob(w, tenant, "tb-parity", started, summary)
+}
+
+// --- end Wave 16 Track C: TigerBeetle replay parity ---

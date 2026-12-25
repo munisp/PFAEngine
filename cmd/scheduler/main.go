@@ -58,6 +58,7 @@
 //	SCHED_AUTOPAY_CALENDAR  default "53 6 * * *"     (daily 06:53 programmed-withdrawal payout calendar, Wave 13 Track F)
 //	SCHED_ESIGN_EXPIRE      default "17 7 * * *"     (daily 07:17 e-sign OTP-session expiry sweep, Wave 14 Track B)
 //	SCHED_ISPO_DEDUCTIONS   default "31 7 * * *"     (daily 07:31 ISPO deduction generation, Wave 15 Track C)
+//	SCHED_TB_PARITY         default "13 8 * * *"     (daily 08:13 TigerBeetle/Postgres ledger replay parity, Wave 16 Track C)
 //	SCHED_ANALYTICS_REFRESH default "*/30 * * * *"  (every 30m)
 //	ANALYTICS_REFRESH_CMD   optional shell command executed on the
 //	                        analytics schedule (the refresh is the Python
@@ -142,6 +143,15 @@ var httpJobs = []httpJob{
 	// normalizeSpec adds the seconds-first leading "0".
 	{name: "ispo-generate", env: "SCHED_ISPO_DEDUCTIONS", spec: "31 7 * * *", path: "/api/v1/jobs/ispo-generate"},
 	// --- end Wave 15 Track C: ISPO ---
+	// --- Wave 16 Track C: TigerBeetle replay parity ---
+	// Daily TigerBeetle/Postgres ledger replay-parity check (AC-05
+	// "ledger-replay-parity" as a continuous capability; divergences
+	// escalate to a P1 case on the member-svc side). 08:13 sits clear of
+	// the other dailies 01:37/02:41/02:47/03:43/04:17/05:29/06:11/06:41/
+	// 06:53/07:17/07:31 and the Mar-1 07:03 annual. 5-field spec;
+	// normalizeSpec adds the seconds-first leading "0".
+	{name: "tb-parity", env: "SCHED_TB_PARITY", spec: "13 8 * * *", path: "/api/v1/jobs/tb-parity"},
+	// --- end Wave 16 Track C: TigerBeetle replay parity ---
 }
 
 // analyticsJobName is the job_run name for the analytics shell refresh.

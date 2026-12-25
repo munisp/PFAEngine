@@ -1,0 +1,32 @@
+[
+  {
+    "name": "replication-3node",
+    "passed": false,
+    "evidence": ""
+  },
+  {
+    "name": "failover-drill",
+    "passed": false,
+    "evidence": ""
+  },
+  {
+    "name": "backup-restore-drill",
+    "passed": false,
+    "evidence": ""
+  },
+  {
+    "name": "soak-test-72h",
+    "passed": false,
+    "evidence": ""
+  },
+  {
+    "name": "dual-control-export",
+    "passed": false,
+    "evidence": ""
+  },
+  {
+    "name": "ledger-replay-parity",
+    "passed": false,
+    "evidence": ""
+  }
+]

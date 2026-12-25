@@ -108,7 +108,7 @@ func (d *deps) instantRailWebhook(w http.ResponseWriter, r *http.Request) {
 		ref := "instant:" + topup.Reference
 		if !ledgerReferences(d.ledger, "instant:")[ref] {
 			d.openMemberAccounts(tenant, topup.MemberID)
-			if _, err := d.ledger.Post(tenant, "instant top-up settlement "+topup.Reference, ref, []ledger.Posting{
+			if _, err := d.moneyLedger().Post(tenant, "instant top-up settlement "+topup.Reference, ref, []ledger.Posting{
 				{AccountID: "custody-cash", Debit: topup.Amount},
 				{AccountID: rsaAccount(topup.MemberID), Credit: topup.Amount},
 			}); err != nil {

@@ -11,12 +11,16 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY internal ./internal
 COPY cmd ./cmd
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+# Wave 16: internal/tbledger binds the TigerBeetle native client (cgo),
+# and internal/store imports it transitively — the whole module graph
+# now requires cgo, so binaries are dynamically linked against glibc.
+RUN CGO_ENABLED=1 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags="-s -w" -o /bin/service ./cmd/$SERVICE
 
-FROM alpine:3.20
-RUN apk add --no-cache ca-certificates wget \
-    && adduser -D -u 10001 pfa
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates wget && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 10001 pfa
 COPY --from=build /bin/service /service
 # cmd/migrate reads SQL files from MIGRATIONS_DIR at runtime; shipping
 # db/migrations in the image lets SERVICE=migrate run as a self-contained

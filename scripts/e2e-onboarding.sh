@@ -54,7 +54,7 @@ json_field() { # json_field <json> <field>
 echo "== build =="
 mkdir -p "$BIN"
 for svc in member-svc employer-portal identity; do
-    (cd "$ROOT" && CGO_ENABLED=0 go build -o "$BIN/$svc" ./cmd/"$svc") \
+    (cd "$ROOT" && CGO_ENABLED=1 go build -o "$BIN/$svc" ./cmd/"$svc") \
         && ok "$svc built" || { bad "$svc build"; exit 1; }
 done
 

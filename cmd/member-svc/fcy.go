@@ -85,7 +85,7 @@ func fcyWithholdPostings(memberAcct, custodyAcct, taxAcct string, gross, tax mon
 // ensureFCYTaxPayable opens the per-tenant withheld-tax liability account
 // (idempotent), USD-denominated like every Fund VII ledger account.
 func (d *deps) ensureFCYTaxPayable(tenant string) error {
-	err := d.ledger.OpenAccount(ledger.Account{
+	err := d.moneyLedger().OpenAccount(ledger.Account{
 		ID: fcyTaxPayableID(tenant), TenantID: tenant,
 		Name: "FCY early-withdrawal tax payable (USD) " + tenant, Type: ledger.Liability, Currency: "USD",
 	})
@@ -168,7 +168,7 @@ func fcyTaxView(tr fcy.TaxRemittance) map[string]any {
 
 // ensureFCYCustody opens the tenant USD custody asset account (idempotent).
 func (d *deps) ensureFCYCustody(tenant string) error {
-	err := d.ledger.OpenAccount(ledger.Account{
+	err := d.moneyLedger().OpenAccount(ledger.Account{
 		ID: fcyCustodyID(tenant), TenantID: tenant,
 		Name: "FCY custody cash (USD) " + tenant, Type: ledger.Asset, Currency: "USD",
 	})
@@ -250,7 +250,7 @@ func (d *deps) fcyOpenAccount(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusInternalServerError, "LEDGER_ACCOUNT_FAILED", err)
 		return
 	}
-	err = d.ledger.OpenAccount(ledger.Account{
+	err = d.moneyLedger().OpenAccount(ledger.Account{
 		ID: fcyMemberID(id), TenantID: tenant,
 		Name: "Fund VII FCY RSA (USD) " + id, Type: ledger.Liability, Currency: "USD",
 	})
@@ -330,7 +330,7 @@ func (d *deps) fcyContribute(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		amt := money.Kobo(in.AmountCents)
-		_, err := d.ledger.Post(tenant, "FCY contribution "+txID, ref, []ledger.Posting{
+		_, err := d.moneyLedger().Post(tenant, "FCY contribution "+txID, ref, []ledger.Posting{
 			{AccountID: fcyCustodyID(tenant), Debit: amt},
 			{AccountID: fcyMemberID(id), Credit: amt},
 		})
@@ -439,7 +439,7 @@ func (d *deps) fcyWithdraw(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		_, err := d.ledger.Post(tenant, "FCY withdrawal "+txID, ref,
+		_, err := d.moneyLedger().Post(tenant, "FCY withdrawal "+txID, ref,
 			fcyWithholdPostings(fcyMemberID(id), fcyCustodyID(tenant), fcyTaxPayableID(tenant),
 				money.Kobo(in.AmountCents), money.Kobo(previewTax)))
 		return err
@@ -561,7 +561,7 @@ func (d *deps) fcyRetirementWithdraw(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		_, err := d.ledger.Post(tenant, "FCY retirement withdrawal "+txID, ref,
+		_, err := d.moneyLedger().Post(tenant, "FCY retirement withdrawal "+txID, ref,
 			fcyWithholdPostings(fcyMemberID(id), fcyCustodyID(tenant), fcyTaxPayableID(tenant),
 				money.Kobo(in.AmountCents), money.Kobo(previewTax)))
 		return err
@@ -713,7 +713,7 @@ func (d *deps) fcyInitiateReturn(w http.ResponseWriter, r *http.Request) {
 		if err := d.ensureFCYCustody(tenant); err != nil {
 			return err
 		}
-		if err := d.ledger.OpenAccount(ledger.Account{
+		if err := d.moneyLedger().OpenAccount(ledger.Account{
 			ID: fcyUnappliedID(tenant), TenantID: tenant,
 			Name: "FCY unapplied funds (USD) " + tenant, Type: ledger.Liability, Currency: "USD",
 		}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
@@ -723,7 +723,7 @@ func (d *deps) fcyInitiateReturn(w http.ResponseWriter, r *http.Request) {
 		// Return leg: clear the held obligation (liability debit) against
 		// the custodial cash leaving (asset credit). The receipt side of an
 		// uncreditable remittance credits the same liability account when booked.
-		_, err := d.ledger.Post(tenant, "FCY return "+in.Ref, ledgerRef, []ledger.Posting{
+		_, err := d.moneyLedger().Post(tenant, "FCY return "+in.Ref, ledgerRef, []ledger.Posting{
 			{AccountID: fcyUnappliedID(tenant), Debit: amt},
 			{AccountID: fcyCustodyID(tenant), Credit: amt},
 		})

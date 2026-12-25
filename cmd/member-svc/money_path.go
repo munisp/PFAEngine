@@ -156,7 +156,7 @@ func (d *deps) fundSuspenseForExceptions(tenant string, res recon.MatchResult) e
 		return nil
 	}
 	suspenseID := recon.SuspenseAccountID(tenant)
-	if err := d.ledger.OpenAccount(ledger.Account{
+	if err := d.moneyLedger().OpenAccount(ledger.Account{
 		ID: suspenseID, TenantID: tenant,
 		Name: "Recon Suspense " + tenant, Type: ledger.Suspense, Currency: "NGN",
 	}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
@@ -172,7 +172,7 @@ func (d *deps) fundSuspenseForExceptions(tenant string, res recon.MatchResult) e
 		if refs[ref] {
 			continue // already funded (idempotent re-upload)
 		}
-		if _, err := d.ledger.Post(tenant, "recon suspense "+ex.ID, ref, []ledger.Posting{
+		if _, err := d.moneyLedger().Post(tenant, "recon suspense "+ex.ID, ref, []ledger.Posting{
 			{AccountID: "custody-cash", Debit: ex.Received},
 			{AccountID: suspenseID, Credit: ex.Received},
 		}); err != nil {
@@ -213,14 +213,14 @@ func (d *deps) ensurePenaltyCharges(tenant, employer, period string, principal m
 		return nil
 	}
 	arID := penaltyReceivableID(tenant, employer)
-	if err := d.ledger.OpenAccount(ledger.Account{
+	if err := d.moneyLedger().OpenAccount(ledger.Account{
 		ID: arID, TenantID: tenant,
 		Name: "Penalty receivable " + employer, Type: ledger.Asset, Currency: "NGN",
 	}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
 		return err
 	}
 	incID := penaltyIncomeID(tenant)
-	if err := d.ledger.OpenAccount(ledger.Account{
+	if err := d.moneyLedger().OpenAccount(ledger.Account{
 		ID: incID, TenantID: tenant,
 		Name: "Late-remittance penalty income", Type: ledger.Income, Currency: "NGN",
 	}); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
@@ -232,7 +232,7 @@ func (d *deps) ensurePenaltyCharges(tenant, employer, period string, principal m
 		if refs[ref] {
 			continue
 		}
-		if _, err := d.ledger.Post(tenant,
+		if _, err := d.moneyLedger().Post(tenant,
 			fmt.Sprintf("PRA s.11 late-remittance penalty %s %s month %d", employer, period, m), ref,
 			[]ledger.Posting{
 				{AccountID: arID, Debit: monthly},
