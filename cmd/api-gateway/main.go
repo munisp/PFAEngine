@@ -150,6 +150,17 @@ var backendSpecs = []backendSpec{
 	// wins over the cmd/reporting /api/v1/reports subtree below.
 	{"member-svc", "/api/v1/migration", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "GET /api/v1/reports/benefits-sla", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Wave 15 (Track A): RBBRFA bond redemption fund accounts on
+	// member-svc (funds, allocations, redemptions, funded-ratio report).
+	{"member-svc", "/api/v1/bond-funds", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Wave 15 (Track B): accrued-rights actuarial valuation on member-svc
+	// (valuation runs, dual-control review/submit, redemption hook,
+	// Outstanding liability seam, bond-documentation CSV export).
+	{"member-svc", "/api/v1/accrued", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Wave 15 (Track C): ISPO (Irrevocable Standing Payment Order)
+	// register + deduction schedule on member-svc (instruments,
+	// executions, dual-controlled waivers, compliance report).
+	{"member-svc", "/api/v1/ispo", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	// Wave 13 (lead): remaining new member-svc nouns — e-sign (R1),
 	// NDPA/VAPT compliance (R4/R5), autopay plans (C1), PPP SLA (R2),
 	// annuity marketplace + withdrawal schedules (C3).

@@ -57,6 +57,7 @@
 //	SCHED_PPP_ACTIVATION    default "41 6 * * 1"     (Mondays 06:41 unfunded-PPP activation sweep, Wave 13 Track D)
 //	SCHED_AUTOPAY_CALENDAR  default "53 6 * * *"     (daily 06:53 programmed-withdrawal payout calendar, Wave 13 Track F)
 //	SCHED_ESIGN_EXPIRE      default "17 7 * * *"     (daily 07:17 e-sign OTP-session expiry sweep, Wave 14 Track B)
+//	SCHED_ISPO_DEDUCTIONS   default "31 7 * * *"     (daily 07:31 ISPO deduction generation, Wave 15 Track C)
 //	SCHED_ANALYTICS_REFRESH default "*/30 * * * *"  (every 30m)
 //	ANALYTICS_REFRESH_CMD   optional shell command executed on the
 //	                        analytics schedule (the refresh is the Python
@@ -133,6 +134,14 @@ var httpJobs = []httpJob{
 	// seconds-first leading "0".
 	{name: "esign-expire", env: "SCHED_ESIGN_EXPIRE", spec: "17 7 * * *", path: "/api/v1/jobs/esign-expire"},
 	// --- end Wave 14 Track B: e-sign expiry ---
+	// --- Wave 15 Track C: ISPO ---
+	// Daily ISPO (Irrevocable Standing Payment Order) deduction
+	// generation for the current YYYY-MM period (07:31 sits clear of the
+	// other dailies 01:37/02:41/02:47/03:43/04:17/05:29/06:11/06:41/
+	// 06:53/07:17 and the Mar-1 07:03 annual). 5-field spec;
+	// normalizeSpec adds the seconds-first leading "0".
+	{name: "ispo-generate", env: "SCHED_ISPO_DEDUCTIONS", spec: "31 7 * * *", path: "/api/v1/jobs/ispo-generate"},
+	// --- end Wave 15 Track C: ISPO ---
 }
 
 // analyticsJobName is the job_run name for the analytics shell refresh.

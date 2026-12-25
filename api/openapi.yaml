@@ -1905,6 +1905,158 @@ paths:
       responses: { '200': { description: SLA report }, '400': { description: BAD_PERIOD }, '403': { description: Staff role required } }
   # --- end Wave 13 Track E ---
 
+  # --- Wave 15 Track A: RBBRFA ---
+  /v1/bond-funds:
+    post:
+      summary: "Staff: open the employer's Retirement Benefits Bond Redemption Fund Account (RBBRFA, PRA 2014 s.15) {employer_id} — one fund per employer; the bond-fund:{employer} ledger account is pre-opened idempotently"
+      tags: [RBBRFA]
+      responses: { '201': { description: "{fund} (OPEN)" }, '400': { description: Malformed body }, '403': { description: Staff role required }, '409': { description: Fund already exists / closed }, '422': { description: employer_id required } }
+    get:
+      summary: "Staff: list the tenant's bond redemption funds"
+      tags: [RBBRFA]
+      responses: { '200': { description: "{funds[]}" }, '403': { description: Staff role required } }
+  /v1/bond-funds/{employerId}:
+    get:
+      summary: "Staff: funded-status projection of one employer's bond fund — {balance_kobo, total_allocated_kobo, total_redeemed_kobo, allocations, redemptions, liability_verified, outstanding_liability_kobo, funded_ratio_mille, underfunded, liability_note}; fail-closed: funded_ratio_mille is null + 'liability unverified (source not wired)' until the Track-B accrued-liability seam is wired"
+      tags: [RBBRFA]
+      parameters:
+        - { name: employerId, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{status}" }, '403': { description: Staff role required }, '404': { description: Unknown bond fund } }
+  /v1/bond-funds/{employerId}/allocations:
+    post:
+      summary: "Staff: record money INTO the bond fund {source: APPROPRIATION|FAAC_ISPO|BOND_ISSUANCE|OTHER, amount_kobo>0, ref} — posts Dr bond-fund:{employer} / Cr employer-appropriation:{employer} ref rbbrfa-alloc:{tenant}|{ref}; idempotent by ref (replay returns the existing allocation with duplicate=true, never a double-post); audits rbbrfa.allocation"
+      tags: [RBBRFA]
+      parameters:
+        - { name: employerId, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: "{allocation, duplicate:false}" }, '200': { description: "Idempotent replay {allocation, duplicate:true}" }, '400': { description: Malformed body }, '403': { description: Staff role required }, '404': { description: Unknown bond fund }, '409': { description: Fund CLOSED }, '422': { description: Bad source / non-positive amount / missing ref } }
+  /v1/bond-funds/{employerId}/redemptions:
+    post:
+      summary: "Staff: pay one accrued-rights grant OUT of the bond fund to a retiring member {member_id, accrued_right_ref (Track-B grant id seam), amount_kobo>0} — fail-closed INSUFFICIENT_FUND_BALANCE on overdraw (exact-boundary amount == balance drains to zero); posts Dr accrued-rights-payable:{member} / Cr bond-fund:{employer} ref rbbrfa-redeem:{tenant}|{id}; audits rbbrfa.redemption"
+      tags: [RBBRFA]
+      parameters:
+        - { name: employerId, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: "{redemption}" }, '400': { description: Malformed body }, '403': { description: Staff role required }, '404': { description: Unknown bond fund }, '409': { description: Fund CLOSED }, '422': { description: INSUFFICIENT_FUND_BALANCE / missing member_id / non-positive amount } }
+  /v1/bond-funds/{employerId}/report:
+    get:
+      summary: "Staff: PenCom-style quarterly funded-status report (?quarter=YYYYQn, default current) — allocations by source, redemptions, fund balance, outstanding accrued liability, funded ratio (per-mille) and the underfunded flag; ratio null + liability note until the Track-B LiabilitySource seam is wired"
+      tags: [RBBRFA]
+      parameters:
+        - { name: employerId, in: path, required: true, schema: { type: string } }
+        - { name: quarter, in: query, schema: { type: string, pattern: '^\\d{4}Q[1-4]$' } }
+      responses: { '200': { description: "{report}" }, '400': { description: BAD_QUARTER }, '403': { description: Staff role required }, '404': { description: Unknown bond fund } }
+  # --- end Wave 15 Track A: RBBRFA ---
+  # --- Wave 15 Track B: accrued rights ---
+  /v1/accrued/valuations:
+    post:
+      summary: "Staff: run one employer's accrued-rights actuarial valuation — {params: accrual_rate_mille (per-mille of terminal salary per service year, 1..1000), salary_escalation_bps (0..3000), discount_bps (1..3000, must exceed escalation — net rate (1+d)/(1+e)-1 > 0, fail-closed 422, never a silent floor), retirement_age (50..75), life_expectancy_years (retirement..120], rows: explicit member inputs (member_ref, dob, hire_date, transition_date YYYY-MM-DD, terminal_annual_salary_kobo (0..1e10])} — staged from the Wave 10 legacy ingestion books (decoupled: never direct member-engine reads); all-or-nothing batch validation; deterministic ASSUMED-MODEL factor math (annuity-certain at the net rate, escalation (1+e)^T, discount (1+d)^-T, integer per-mille factors, kobo rounding half away from zero); response ALWAYS carries actuarial_review_required=true (actuary sign-off required before bond use)"
+      tags: [Accrued]
+      responses: { '201': { description: "{run (COMPUTED, avr-<n>), rights[], actuarial_review_required:true}" }, '400': { description: Malformed body / bad date format }, '403': { description: Staff role required }, '422': { description: "Fail-closed validation (params envelope, net rate <= 0, missing employer, empty batch, duplicate member_ref, bad dates/salary)" } }
+    get:
+      summary: "Staff: list the tenant's accrued-rights valuation runs (all statuses, oldest first)"
+      tags: [Accrued]
+      responses: { '200': { description: "{runs[], actuarial_review_required:true}" }, '403': { description: Staff role required } }
+  /v1/accrued/valuations/{id}:
+    get:
+      summary: "Staff: one valuation run with its per-member rows (inputs, derived service_years_mille, annual_pension_kobo, accrued_kobo, redeemed_kobo, integer per-mille factors)"
+      tags: [Accrued]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{run, rights[], actuarial_review_required:true}" }, '403': { description: Staff role required }, '404': { description: Run not found } }
+  /v1/accrued/valuations/{id}/review:
+    post:
+      summary: "Staff: dual-control sign-off COMPUTED -> REVIEWED — the reviewer (verified claims actor) MUST differ from the computer (maker-checker, 422 otherwise); idempotent on an already-REVIEWED run; SUBMITTED is terminal (409)"
+      tags: [Accrued]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{run (REVIEWED, reviewed_by/at), actuarial_review_required:true}" }, '403': { description: Staff role required }, '404': { description: Run not found }, '409': { description: Run SUBMITTED (terminal) }, '422': { description: Reviewer is the computer (dual control) } }
+  /v1/accrued/valuations/{id}/submit:
+    post:
+      summary: "Staff: REVIEWED -> SUBMITTED (terminal) — the version sent for bond documentation and the only status the Outstanding liability seam counts; idempotent on an already-SUBMITTED run; a merely-COMPUTED run cannot skip the review gate (409)"
+      tags: [Accrued]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{run (SUBMITTED, submitted_at), actuarial_review_required:true}" }, '403': { description: Staff role required }, '404': { description: Run not found }, '409': { description: Run not REVIEWED } }
+  /v1/accrued/valuations/{id}/redeem:
+    post:
+      summary: "Staff: redemption hook {member_ref, amount_kobo>0} — when a redemption happens against a grant, the member's accrued right is marked redeemed so the RBBRFA Outstanding seam nets down; only SUBMITTED runs accept redemptions (409); cumulative redeemed can never exceed the member's accrued right (fail-closed 422 over-redeem)"
+      tags: [Accrued]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{right (redeemed_kobo advanced), actuarial_review_required:true}" }, '400': { description: Malformed body }, '403': { description: Staff role required }, '404': { description: Run / member not found }, '409': { description: Run not SUBMITTED }, '422': { description: Over-redeem / non-positive amount } }
+  /v1/accrued/valuations/{id}/export:
+    get:
+      summary: "Staff: bond-documentation CSV — header member_ref,dob,hire_date,transition_date,service_years_mille,terminal_annual_salary_kobo,annual_pension_kobo,accrued_kobo,redeemed_kobo,annuity_factor_mille,escalation_factor_mille,discount_factor_mille; one row per member ordered by member_ref; Content-Disposition attachment accrued-<id>.csv"
+      tags: [Accrued]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "text/csv" }, '403': { description: Staff role required }, '404': { description: Run not found } }
+  /v1/accrued/outstanding:
+    get:
+      summary: "Staff: the RBBRFA funded-ratio liability seam (?employer_id=) — SUM over the employer's SUBMITTED runs of un-redeemed accrued balances (accrued_kobo - redeemed_kobo); fails closed honestly: 404 NO_SUBMITTED_RUN when the employer has no submitted valuation (never a silent zero liability)"
+      tags: [Accrued]
+      parameters:
+        - { name: employer_id, in: query, required: true, schema: { type: string } }
+      responses: { '200': { description: "{employer_id, outstanding_kobo, actuarial_review_required:true}" }, '400': { description: employer_id required }, '403': { description: Staff role required }, '404': { description: NO_SUBMITTED_RUN } }
+  # --- end Wave 15 Track B: accrued rights ---
+
+  # --- Wave 15 Track C: ISPO ---
+  /v1/ispo/instruments:
+    post:
+      summary: "Staff (X-Actor = registrar): register an ISPO (Irrevocable Standing Payment Order) — an employer-signed irrevocable standing order deducting pension contributions AT SOURCE from its allocations (e.g. FAAC). kind FIXED_AMOUNT carries amount_kobo (>0, no payroll_schedule_ref); SCHEDULE_LINKED carries payroll_schedule_ref (no amount_kobo — the monthly deduction derives from the payroll schedule gross, fail-closed data_gap when no payroll data); signed_on <= effective_from. One ACTIVE instrument per employer: the prior ACTIVE instrument is atomically REVOKED (superseded, returned in the response)"
+      tags: [ISPO]
+      responses: { '201': { description: "{instrument, superseded}" }, '400': { description: bad kind fields / dates }, '403': { description: Staff role required } }
+    get:
+      summary: "Staff: the ISPO instrument register (?employer_id= optional), newest-first including the REVOKED supersession chain"
+      tags: [ISPO]
+      parameters:
+        - { name: employer_id, in: query, required: false, schema: { type: string } }
+      responses: { '200': { description: "{instruments}" }, '403': { description: Staff role required } }
+  /v1/ispo/instruments/{id}/suspend:
+    post:
+      summary: "Staff: suspend the ACTIVE standing order (stops generating deductions while SUSPENDED; re-registering a replacement supersedes)"
+      tags: [ISPO]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{instrument}" }, '403': { description: Staff role required }, '404': { description: Unknown instrument }, '409': { description: not ACTIVE } }
+  /v1/ispo/instruments/{id}/revoke:
+    post:
+      summary: "Staff: revoke the ACTIVE or SUSPENDED standing order (terminal REVOKED, revoked_on recorded; history retained)"
+      tags: [ISPO]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{instrument}" }, '403': { description: Staff role required }, '404': { description: Unknown instrument }, '409': { description: already REVOKED } }
+  /v1/ispo/deductions/{instrumentId}/{period}/execute:
+    post:
+      summary: "Staff: record the cash deducted at source for one EXPECTED deduction {amount_kobo} — posts Dr faac-clearing:{employer} / Cr contribution-suspense:{employer} with idempotent ref ispo:{employer}|{period}|{instrument} (replay-safe). amount >= expected -> EXECUTED; 0 < amount < expected -> PARTIAL; zero or late (after the period month) -> SHORTFALL with reason — the ISPO-provenance arrears flag consumed by the PRA s.11 penalty accrual path (jobPenaltiesAccrue over recon defaults)"
+      tags: [ISPO]
+      parameters:
+        - { name: instrumentId, in: path, required: true, schema: { type: string } }
+        - { name: period, in: path, required: true, schema: { type: string, pattern: '^\d{4}-(0[1-9]|1[0-2])$' } }
+      responses: { '200': { description: "{deduction} with status/ledger_ref/shortfall_reason" }, '400': { description: bad period / negative amount }, '403': { description: Staff role required }, '404': { description: Unknown instrument or deduction }, '409': { description: terminal deduction } }
+  /v1/ispo/deductions/{instrumentId}/{period}/waive:
+    post:
+      summary: "Staff (X-Actor = waver): waive a SHORTFALL/PARTIAL deduction {reason} under dual control — the waver must differ from the instrument's registrar (PCC maker-checker rule, 409 DUAL_CONTROL); reason required and recorded"
+      tags: [ISPO]
+      parameters:
+        - { name: instrumentId, in: path, required: true, schema: { type: string } }
+        - { name: period, in: path, required: true, schema: { type: string, pattern: '^\d{4}-(0[1-9]|1[0-2])$' } }
+      responses: { '200': { description: "{deduction} WAIVED with waived_by" }, '403': { description: Staff role required }, '404': { description: Unknown instrument or deduction }, '409': { description: dual control / terminal } }
+  /v1/ispo/compliance:
+    get:
+      summary: "Staff: employer ISPO compliance report over the inclusive [from, to] YYYY-MM range — {periods, executed, partial, shortfall, waived, compliance_mille}; WAIVED periods are excused and EXPECTED periods not yet due, so compliance_mille = 1000*(2*executed+partial)/(2*(executed+partial+shortfall)) (vacuous 1000 when nothing is due and unexcused)"
+      tags: [ISPO]
+      parameters:
+        - { name: employer_id, in: query, required: true, schema: { type: string } }
+        - { name: from, in: query, required: false, schema: { type: string, pattern: '^\d{4}-(0[1-9]|1[0-2])$' } }
+        - { name: to, in: query, required: false, schema: { type: string, pattern: '^\d{4}-(0[1-9]|1[0-2])$' } }
+      responses: { '200': { description: "{report}" }, '400': { description: employer_id required / bad range }, '403': { description: Staff role required } }
+  /v1/jobs/ispo-generate:
+    post:
+      summary: "Scheduler job: daily ISPO deduction generation (cron SCHED_ISPO_DEDUCTIONS, 07:31) — creates EXPECTED deductions for the period (?period=YYYY-MM, default current) for every ACTIVE instrument; FIXED_AMOUNT rows carry the standing-order amount, SCHEDULE_LINKED rows derive from the payroll schedule gross via the PayrollSource seam (fail-closed data_gap rows with expected_kobo=0 when unwired or missing); idempotent re-runs count skipped_existing"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with instruments/generated/skipped_existing/data_gaps" }, '403': { description: Staff role required } }
+  # --- end Wave 15 Track C: ISPO ---
+
 components:
   securitySchemes:
     tenantHeader:
