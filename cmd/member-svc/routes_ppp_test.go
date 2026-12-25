@@ -7,10 +7,13 @@ package main
 // validations fail closed, consent required, under-18 withdrawal block).
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -18,6 +21,9 @@ import (
 	"github.com/munisp/pfaengine/internal/member"
 	"github.com/munisp/pfaengine/internal/micropension"
 	"github.com/munisp/pfaengine/internal/money"
+	// --- Wave 14 Track B: micro-SLA boot restore ---
+	"github.com/munisp/pfaengine/internal/store"
+	// --- end Wave 14 Track B ---
 )
 
 func TestPPPContingentPctFromEnv(t *testing.T) {
@@ -278,3 +284,98 @@ func TestMicroWithdrawalSLARoutes(t *testing.T) {
 		t.Fatalf("open breach report: %+v", report)
 	}
 }
+
+// --- Wave 14 Track B: micro-SLA boot restore ---
+
+// TestMicroWithdrawalBootRestore covers NFR-10 durability of the 24h
+// payout SLA register: rows written through before a "restart" restore
+// DB-wins into a fresh process, so the SLA report survives — a settled
+// row restores settled and an open row past due_at surfaces as a live
+// breach. Live-DB: gated on TEST_DATABASE_URL.
+func TestMicroWithdrawalBootRestore(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := store.NewMicropensionRepo(db)
+	tenant := "micro-restore-" + time.Now().Format("20060102150405.000000000")
+	personID := tenant + "-person"
+	// person.id is a GLOBAL primary key and the withdrawal FK target:
+	// mint the person row scoped to this test tenant (never real data).
+	if err := db.WithTenant(ctx, tenant, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO person (id, tenant_id, full_name, dob) VALUES ($1,$2,'PPP Saver','1990-01-01')
+			ON CONFLICT (id) DO NOTHING`, personID, tenant)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-restart write-through: one settled-on-time row, one open row
+	// already past its 24h deadline.
+	req := time.Now().UTC().Add(-26 * time.Hour).Truncate(time.Microsecond)
+	paid := req.Add(2 * time.Hour)
+	for _, row := range []store.MicropensionWithdrawal{
+		{ID: personID + "-cw-1", TenantID: tenant, PersonID: personID,
+			Amount: money.NGN(1000), RequestedAt: req, DueAt: req.Add(24 * time.Hour), PaidAt: &paid},
+		{ID: personID + "-cw-2", TenantID: tenant, PersonID: personID,
+			Amount: money.NGN(500), RequestedAt: req, DueAt: req.Add(24 * time.Hour)},
+	} {
+		if err := repo.SaveWithdrawal(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// "Restart": a fresh deps with nothing in memory restores DB-wins.
+	d := newTestDeps()
+	d.microRepo = repo
+	if err := d.restoreMicroWithdrawals(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	acct, ok := d.micro[personID]
+	if !ok {
+		t.Fatal("restored withdrawal shell account missing")
+	}
+	if acct.OwnerID != personID || len(acct.Withdrawals) != 2 {
+		t.Fatalf("restored shell: %+v", acct)
+	}
+	settled, _ := acct.Withdrawal(personID + "-cw-1")
+	if settled.PaidAt == nil || settled.Breach {
+		t.Fatalf("settled row must restore settled: %+v", settled)
+	}
+
+	// The SLA report (HTTP) shows the restored register: one on-time
+	// settlement and the open breach.
+	h := d.handler()
+	rr := doRole(t, h, http.MethodGet, "/api/v1/micropension/sla-report", tenant, "STAFF", "")
+	var report struct {
+		OnTime       int `json:"on_time"`
+		Late         int `json:"late"`
+		OpenBreaches []struct {
+			ID string `json:"id"`
+		} `json:"open_breaches"`
+	}
+	if err := json.NewDecoder(rr.Body).Decode(&report); err != nil {
+		t.Fatal(err)
+	}
+	if report.OnTime != 1 || report.Late != 0 || len(report.OpenBreaches) != 1 ||
+		report.OpenBreaches[0].ID != personID+"-cw-2" {
+		t.Fatalf("restored SLA report: %+v", report)
+	}
+
+	// Nil-repo restore is a no-op (house nil-safe convention).
+	d2 := newTestDeps()
+	if err := d2.restoreMicroWithdrawals(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	if len(d2.micro) != 0 {
+		t.Fatal("nil-repo restore must be a no-op")
+	}
+}
+
+// --- end Wave 14 Track B: micro-SLA boot restore ---

@@ -34,12 +34,19 @@ package main
 //	        approve (approver != proposer → 403 otherwise).
 //	POST /api/v1/migration/merges/{id}/reject     — dual-controlled
 //	        reject.
-//	POST /api/v1/migration/merges/{id}/execute    — stamp EXECUTED and
-//	        emit the ledger posting instruction (deterministic ref
-//	        RSAMERGE:{tenant}:{id}); the ACTUAL balance move is the job
-//	        layer's — this suite operates at the mapping/decision level
-//	        (engine-level merge in internal/member is a documented
-//	        follow-up; see the internal/migration package comment).
+//	POST /api/v1/migration/merges/{id}/execute    — Wave 14 (Track A):
+//	        execute the merge FOR REAL through the wired seams, in
+//	        ledger-first order: (1) post the duplicate->primary balance
+//	        move under the deterministic idempotent ref
+//	        RSAMERGE:{tenant}:{id} (Dr member-rsa:{duplicate} /
+//	        Cr member-rsa:{primary} for the full duplicate balance),
+//	        (2) member.Registry.MergeRSA retires the duplicate
+//	        (same-person guard, association moves, terminal MERGED),
+//	        (3) stamp EXECUTED. Fail-closed: unwired seams → 503
+//	        MERGE_ENGINE_UNWIRED and the merge stays APPROVED; a seam
+//	        failure → 422 MERGE_EXECUTION_FAILED, merge stays APPROVED,
+//	        retry never double-posts (ref idempotency). Re-executing an
+//	        EXECUTED merge replays the recorded record (200).
 //
 // Benefits SLA (C4):
 //
@@ -55,6 +62,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -62,12 +70,17 @@ import (
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/benefit"
 	"github.com/munisp/pfaengine/internal/httpsrv"
+	"github.com/munisp/pfaengine/internal/ledger"
+	"github.com/munisp/pfaengine/internal/member"
 	"github.com/munisp/pfaengine/internal/migration"
 )
 
 // migEngine returns the migration engine, lazily creating an in-memory
 // fallback for tests that build deps without the Wave-13 wiring
-// (mirrors dpEngine).
+// (mirrors dpEngine). The fallback wires the Wave-14 execution seams
+// from the same deps (member registry + ledger) so route tests exercise
+// the real execute path; a nil member registry or ledger detaches that
+// seam and execute fails closed (503 MERGE_ENGINE_UNWIRED).
 func (d *deps) migEngine() *migration.Engine {
 	if d.mig != nil {
 		return d.mig
@@ -79,8 +92,71 @@ func (d *deps) migEngine() *migration.Engine {
 		if d.migRepo != nil {
 			d.migFallback.AttachRepo(d.migRepo)
 		}
+		d.migFallback.SetExecutionSeams(d.migMemberMerger(), d.migLedgerMover())
 	}
 	return d.migFallback
+}
+
+// migMemberMerger is the Wave-14 MemberMerger seam: the member registry
+// satisfies migration.MemberMerger directly (MergeRSA). Nil-safe: a nil
+// registry detaches the seam (execute fails closed).
+func (d *deps) migMemberMerger() migration.MemberMerger {
+	if d.members == nil {
+		return nil
+	}
+	return d.members
+}
+
+// migLedgerMover is the Wave-14 LedgerMover seam (nil-safe like
+// migMemberMerger).
+func (d *deps) migLedgerMover() migration.LedgerMover {
+	if d.ledger == nil {
+		return nil
+	}
+	return rsaMergeLedgerMover{d: d}
+}
+
+// rsaMergeLedgerMover posts the Wave-14 RSA-merge balance move to the
+// WORM ledger: Dr member-rsa:{duplicate} / Cr member-rsa:{primary} for
+// the full duplicate balance under the deterministic ref
+// RSAMERGE:{tenant}:{mergeID}. The ledger journal is the idempotency
+// store — a replayed ref returns without re-posting (never a double
+// move). Accounts are pre-opened idempotently (ErrAccountExist ignored)
+// so migrated books whose ledger accounts were never opened still move.
+// A zero/negative duplicate balance posts nothing (the ref still
+// becomes the merge's durable ledger_ref).
+type rsaMergeLedgerMover struct{ d *deps }
+
+func (m rsaMergeLedgerMover) MoveBalance(tenant, primary, duplicate, ref string) (string, error) {
+	l := m.d.ledger
+	if l == nil {
+		return "", errors.New("member-svc: ledger unavailable for RSA merge move")
+	}
+	if ledgerReferences(l, "RSAMERGE:")[ref] {
+		return ref, nil // idempotent replay — never double-post
+	}
+	from, to := rsaAccount(duplicate), rsaAccount(primary)
+	for _, a := range []ledger.Account{
+		{ID: from, TenantID: tenant, Name: "RSA " + duplicate + " (merge duplicate)", Type: ledger.Liability, Currency: "NGN"},
+		{ID: to, TenantID: tenant, Name: "RSA " + primary, Type: ledger.Liability, Currency: "NGN"},
+	} {
+		if err := l.OpenAccount(a); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+			return "", fmt.Errorf("open %s: %w", a.ID, err)
+		}
+	}
+	bal := l.Balance(from)
+	if bal <= 0 {
+		return ref, nil // zero-balance duplicate: nothing to move
+	}
+	if _, err := l.Post(tenant,
+		"RSA merge: move duplicate "+duplicate+" balance to primary "+primary,
+		ref, []ledger.Posting{
+			{AccountID: from, Debit: bal},
+			{AccountID: to, Credit: bal},
+		}); err != nil {
+		return "", fmt.Errorf("post %s: %w", ref, err)
+	}
+	return ref, nil
 }
 
 // migError maps migration-suite errors onto the canonical envelope.
@@ -303,9 +379,13 @@ func (d *deps) migrationDecideMerge(w http.ResponseWriter, r *http.Request, appr
 }
 
 // migrationExecuteMerge handles POST /api/v1/migration/merges/{id}/execute
-// (staff): stamps the decision EXECUTED and returns the ledger posting
-// instruction the job layer can post later (mapping-level merge design —
-// see the file header).
+// (staff): Wave 14 — drives the REAL merge through the wired seams
+// (ledger balance move first, then the member-engine RSA merge; see the
+// file header) and stamps EXECUTED. Fail-closed: unwired seams → 503
+// MERGE_ENGINE_UNWIRED; a seam failure → 422 MERGE_EXECUTION_FAILED; in
+// both cases the merge stays APPROVED and retries safely (idempotent
+// ledger ref + idempotent member merge). Re-executing an EXECUTED merge
+// replays the recorded record (200, no double posting).
 func (d *deps) migrationExecuteMerge(w http.ResponseWriter, r *http.Request) {
 	if !requireStaff(w, r) {
 		return
@@ -313,15 +393,33 @@ func (d *deps) migrationExecuteMerge(w http.ResponseWriter, r *http.Request) {
 	tenant, id := httpsrv.TenantOf(r), r.PathValue("id")
 	m, ins, err := d.migEngine().ExecuteMerge(tenant, id)
 	if err != nil {
-		migError(w, err)
+		switch {
+		case errors.Is(err, migration.ErrMergeEngineUnwired):
+			httpsrv.WriteError(w, http.StatusServiceUnavailable, "MERGE_ENGINE_UNWIRED", err)
+		case errors.Is(err, migration.ErrNotFound), errors.Is(err, migration.ErrBadState):
+			migError(w, err)
+		default:
+			httpsrv.WriteError(w, http.StatusUnprocessableEntity, "MERGE_EXECUTION_FAILED", err)
+		}
 		return
 	}
 	if d.audit != nil {
 		d.audit.Append(audit.Record{TenantID: tenant, Actor: actorOf(r),
 			Action: "migration.merge.executed", EntityType: "rsa_merge", EntityID: id,
-			After: map[string]any{"ledger_ref": ins.Ref}})
+			After: map[string]any{"ledger_ref": ins.Ref,
+				"primary_rsa": ins.PrimaryRSA, "duplicate_rsa": ins.DuplicateRSA}})
 	}
-	httpsrv.WriteJSON(w, http.StatusOK, map[string]any{"merge": m, "instruction": ins})
+	// Wave 14 additive execution detail: the move is posted and the
+	// member-engine merge is done by the time EXECUTED is returned.
+	httpsrv.WriteJSON(w, http.StatusOK, map[string]any{
+		"merge": m, "instruction": ins,
+		"execution": map[string]any{
+			"ledger_ref":           ins.Ref,
+			"balance_move":         "POSTED_LEDGER_FIRST",
+			"member_engine":        string(member.StatusMerged),
+			"idempotent_replay_on": "RSAMERGE ref + MERGED duplicate",
+		},
+	})
 }
 
 // benefitsSLAReport handles GET /api/v1/reports/benefits-sla?period=

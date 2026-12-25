@@ -600,6 +600,25 @@ func main() {
 	}
 	// --- end Wave 13 Track A: e-sign ---
 
+	// --- Wave 14 Track B: PPP withdrawal SLA boot restore ---
+	// The PPP accounts are in-memory (balances re-materialise on member
+	// activity), but the 24-hour contingent-withdrawal payout SLA register
+	// is durable (micropension_withdrawal, Wave 13 Track B write-through).
+	// Restore it DB-wins per tenant on boot — mirroring the agents/instant
+	// repo-backed pattern below — so the SLA report
+	// (/api/v1/micropension/sla-report) survives restarts.
+	if microRepo != nil {
+		for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+			if t = strings.TrimSpace(t); t == "" {
+				continue
+			}
+			if err := d.restoreMicroWithdrawals(context.Background(), t); err != nil {
+				log.Printf("member-svc: micropension withdrawal restore %s: %v", t, err)
+			}
+		}
+	}
+	// --- end Wave 14 Track B: PPP withdrawal SLA boot restore ---
+
 	// Gap-5 persistence: attach the snapshot sink to every stateful engine
 	// and rehydrate from Postgres before any seeding runs (seeders are
 	// idempotent and skip codes/funds that restored state already has).
@@ -699,6 +718,19 @@ func main() {
 		log.Printf("member-svc: migration suite (batches, mapping, RSA merges) persists to Postgres (migration_batch, migration_map, rsa_merge)")
 	}
 	// --- end Wave 13 Track E ---
+
+	// --- Wave 14 Track A: RSA merge execution seams ---
+	// Close the Wave-13 mapping-level merge follow-up: executing an
+	// APPROVED merge now drives the real merge, ledger-first — (1) the
+	// duplicate->primary balance move posts under the idempotent ref
+	// RSAMERGE:{tenant}:{mergeID} (Dr member-rsa:{duplicate} /
+	// Cr member-rsa:{primary}), then (2) member.Registry.MergeRSA retires
+	// the duplicate (same-person guard, association moves, terminal
+	// MERGED status), and only then is the decision stamped EXECUTED.
+	// Both seams are the in-process engines; ExecuteMerge fails closed
+	// with 503 MERGE_ENGINE_UNWIRED (stays APPROVED) if ever unwired.
+	d.mig.SetExecutionSeams(d.migMemberMerger(), d.migLedgerMover())
+	// --- end Wave 14 Track A ---
 
 	// Wave 3 event backbone: one bus attached to every engine. Kafka-backed
 	// when KAFKA_BROKERS is set (failures logged, never fatal); in-process
@@ -1297,6 +1329,12 @@ var apiRoutes = []routeEntry{
 	{"POST", "/api/v1/withdrawal-schedules/{id}/cancel", func(d *deps) http.HandlerFunc { return d.withdrawalScheduleCancel }},
 	{"POST", "/api/v1/jobs/autopay-calendar-run", func(d *deps) http.HandlerFunc { return d.jobAutopayCalendarRun }},
 	// --- end Wave 13 Track F: annuity + autopay ---
+	// --- Wave 14 Track B: e-sign expiry job ---
+	// Daily e-sign OTP-session expiry sweep trigger (staff-gated; see the
+	// Wave 14 Track B block in jobs.go and SCHED_ESIGN_EXPIRE in
+	// cmd/scheduler — daily 07:17).
+	{"POST", "/api/v1/jobs/esign-expire", func(d *deps) http.HandlerFunc { return d.jobESignExpire }},
+	// --- end Wave 14 Track B: e-sign expiry job ---
 }
 
 // Routes returns the registered route table as "METHOD /path" strings for

@@ -4,6 +4,7 @@ package main
 // and staff gating.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	// --- Wave 14 Track B: e-sign expiry sweep ---
+	"github.com/munisp/pfaengine/internal/esign"
+	// --- end Wave 14 Track B ---
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/micropension"
@@ -503,3 +507,98 @@ func TestJobPPPCPSConversionRoute(t *testing.T) {
 		t.Fatalf("replay must not double-credit: member RSA = %s", got.Naira())
 	}
 }
+
+// ---------------------------------------------------------------------------
+// --- Wave 14 Track B: e-sign expiry sweep ---
+// ---------------------------------------------------------------------------
+
+// esignExpireFakeRepo seeds the sweep test through the engine's DB-wins
+// first-touch restore (exactly the projection a Postgres boot restore
+// produces): one stale PENDING session (OTP window closed) and one
+// fresh PENDING session (still inside the window).
+type esignExpireFakeRepo struct{ sessions []esign.Session }
+
+func (f *esignExpireFakeRepo) SaveSession(context.Context, esign.Session) error { return nil }
+func (f *esignExpireFakeRepo) LoadSessions(_ context.Context, tenantID string) ([]esign.Session, error) {
+	var out []esign.Session
+	for _, s := range f.sessions {
+		if s.TenantID == tenantID {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+func (f *esignExpireFakeRepo) Freeze(_ context.Context, fr esign.Freeze) (esign.Freeze, error) {
+	return fr, nil
+}
+func (f *esignExpireFakeRepo) LoadFreezes(context.Context, string) ([]esign.Freeze, error) {
+	return nil, nil
+}
+
+// TestJobESignExpireRoute covers POST /api/v1/jobs/esign-expire: the
+// stale PENDING session flips EXPIRED (terminal), the fresh PENDING
+// session is untouched, the flip mirrors esign.session_expired into the
+// WORM audit chain, and a re-run is a no-op (idempotent).
+func TestJobESignExpireRoute(t *testing.T) {
+	d := newTestDeps()
+	d.esign = esign.New()
+	d.esign.SetAudit(d.audit)
+	now := time.Now().UTC()
+	staleExp := now.Add(-time.Minute)
+	freshExp := now.Add(esign.OTPTTL)
+	d.esign.AttachRepo(&esignExpireFakeRepo{sessions: []esign.Session{
+		{TenantID: "t1", ID: "esn-000101", SubjectType: esign.SubjectMember, SubjectID: "rsa-1",
+			DocumentID: "doc-stale", Status: esign.StatusPending, OTPRef: "ref-stale",
+			OTPExpiresAt: &staleExp, CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour)},
+		{TenantID: "t1", ID: "esn-000102", SubjectType: esign.SubjectMember, SubjectID: "rsa-2",
+			DocumentID: "doc-fresh", Status: esign.StatusPending, OTPRef: "ref-fresh",
+			OTPExpiresAt: &freshExp, CreatedAt: now, UpdatedAt: now},
+	}})
+	h := d.handler()
+
+	// Staff-gated.
+	if rr := doJob(t, h, "/api/v1/jobs/esign-expire", ""); rr.Code != http.StatusForbidden {
+		t.Fatalf("unstaffed esign-expire = %d, want 403", rr.Code)
+	}
+
+	rr := doJob(t, h, "/api/v1/jobs/esign-expire", "STAFF")
+	env := decodeJob(t, rr)
+	var sum struct {
+		ExpiredCount int              `json:"expired_count"`
+		Expired      []map[string]any `json:"expired"`
+	}
+	if err := json.Unmarshal(env.Summary, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.ExpiredCount != 1 || len(sum.Expired) != 1 || sum.Expired[0]["session_id"] != "esn-000101" {
+		t.Fatalf("sweep summary: %+v", sum)
+	}
+	// Stale flipped terminal; fresh PENDING untouched.
+	if s, _ := d.esign.Get("t1", "esn-000101"); s.Status != esign.StatusExpired {
+		t.Fatalf("stale session = %s, want EXPIRED", s.Status)
+	}
+	if s, _ := d.esign.Get("t1", "esn-000102"); s.Status != esign.StatusPending {
+		t.Fatalf("fresh session = %s, want PENDING", s.Status)
+	}
+	// WORM audit mirror per flip.
+	found := false
+	for _, e := range d.audit.Events() {
+		if e.Action == "esign.session_expired" && e.EntityID == "esn-000101" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("esign.session_expired audit record missing")
+	}
+	// Idempotent re-run: EXPIRED is terminal — nothing flips twice.
+	rr = doJob(t, h, "/api/v1/jobs/esign-expire", "STAFF")
+	env = decodeJob(t, rr)
+	if err := json.Unmarshal(env.Summary, &sum); err != nil {
+		t.Fatal(err)
+	}
+	if sum.ExpiredCount != 0 || len(sum.Expired) != 0 {
+		t.Fatalf("replay summary: %+v, want zero flips", sum)
+	}
+}
+
+// --- end Wave 14 Track B: e-sign expiry sweep ---

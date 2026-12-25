@@ -1439,6 +1439,14 @@ func (d *deps) jobPPPActivationSweep(w http.ResponseWriter, r *http.Request) {
 		if len(acct.Ledger) != 0 {
 			continue // funded: at least one contribution on record
 		}
+		if len(acct.Withdrawals) != 0 {
+			// Wave 14 Track B boot-restore shell: the account carries the
+			// durable 24h payout SLA register but the in-memory balances/
+			// ledger have not re-materialised — a member with withdrawals
+			// demonstrably funded the account, so it is never an
+			// activation-nudge candidate.
+			continue
+		}
 		if !acct.OpenedAt.IsZero() && acct.OpenedAt.After(cutoff) {
 			continue // opened too recently to be inactive
 		}
@@ -1920,3 +1928,50 @@ func (d *deps) jobAutopayCalendarRun(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- end Wave 13 Track F: annuity + autopay ---
+
+// ---------------------------------------------------------------------------
+// # --- Wave 14 Track B: e-sign expiry sweep ---
+// R1 PenCom digitalisation circular (PenCom/INSP/CIR/Surv/2026/927):
+// OTP-gated signing sessions (internal/esign, Wave 13 Track A) that stay
+// PENDING past their one-time-code window must flip to EXPIRED (terminal)
+// instead of lingering signable-forever. Cron SCHED_ESIGN_EXPIRE (daily
+// 07:17). The engine's ExpireStale performs the flip AND mirrors every
+// expiry into the WORM audit chain (esign.session_expired, actor
+// "esign-sweep") — this job is the scheduler trigger and the run summary;
+// no money moves. Idempotent: EXPIRED is terminal, so a re-run
+// transitions nothing twice and reports expired_count 0.
+// ---------------------------------------------------------------------------
+
+// jobESignExpire handles POST /api/v1/jobs/esign-expire — the daily
+// expiry sweep of stale e-sign OTP sessions per tenant.
+func (d *deps) jobESignExpire(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	if d.esign == nil {
+		httpsrv.WriteError(w, http.StatusServiceUnavailable, "ESIGN_UNCONFIGURED",
+			errors.New("e-sign engine not configured"))
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	expired := d.esign.ExpireStale(tenant, started)
+	entries := []map[string]any{}
+	for _, s := range expired {
+		entries = append(entries, map[string]any{
+			"session_id":   s.ID,
+			"subject_type": string(s.SubjectType),
+			"subject_id":   s.SubjectID,
+			"document_id":  s.DocumentID,
+			"otp_ref":      s.OTPRef,
+		})
+	}
+	d.writeJob(w, tenant, "esign-expire", started, map[string]any{
+		"as_of":         started,
+		"expired_count": len(expired),
+		"expired":       entries,
+		"audit_mirrors": len(expired),
+	})
+}
+
+// --- end Wave 14 Track B: e-sign expiry sweep ---

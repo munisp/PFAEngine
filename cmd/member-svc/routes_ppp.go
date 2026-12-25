@@ -83,6 +83,52 @@ func (d *deps) persistMicroWithdrawal(ctx context.Context, tenant, personID stri
 	}
 }
 
+// --- Wave 14 Track B: micro-SLA boot restore ---
+
+// restoreMicroWithdrawals rehydrates one tenant's durable
+// contingent-withdrawal SLA register (micropension_withdrawal, Wave 13
+// Track B write-through) into the in-memory PPP accounts, DB-wins per
+// account (see micropension.Account.RestoreWithdrawals). The PPP
+// balances themselves are in-memory-only and re-materialise on member
+// activity; accounts with no in-memory presence get a shell carrying
+// the restored register (OwnerID keeps withdrawal-ID minting
+// owner-prefixed) so the 24-hour payout SLA report survives restarts.
+// Accounts with no durable rows are left untouched. Nil-safe: no repo,
+// no-op.
+func (d *deps) restoreMicroWithdrawals(ctx context.Context, tenant string) error {
+	if d.microRepo == nil {
+		return nil
+	}
+	rows, err := d.microRepo.LoadWithdrawals(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	byPerson := map[string][]micropension.Withdrawal{}
+	order := []string{}
+	for _, r := range rows {
+		if _, seen := byPerson[r.PersonID]; !seen {
+			order = append(order, r.PersonID)
+		}
+		byPerson[r.PersonID] = append(byPerson[r.PersonID], micropension.Withdrawal{
+			ID: r.ID, Amount: r.Amount, RequestedAt: r.RequestedAt,
+			DueAt: r.DueAt, PaidAt: r.PaidAt, Breach: r.Breach,
+		})
+	}
+	d.microMu.Lock()
+	defer d.microMu.Unlock()
+	for _, personID := range order {
+		acct, ok := d.micro[personID]
+		if !ok {
+			acct = &micropension.Account{OwnerID: personID}
+			d.micro[personID] = acct
+		}
+		acct.RestoreWithdrawals(byPerson[personID])
+	}
+	return nil
+}
+
+// --- end Wave 14 Track B: micro-SLA boot restore ---
+
 // microWithdraw handles POST /api/v1/members/{id}/micropension/withdrawals
 // — initiate a PPP contingent-balance withdrawal (staff). The engine
 // enforces the Sep-2025 rules (3-month seasoning from account opening,

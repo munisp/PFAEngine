@@ -13,6 +13,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+
+	"github.com/munisp/pfaengine/internal/ledger"
+	"github.com/munisp/pfaengine/internal/member"
+	"github.com/munisp/pfaengine/internal/migration"
+	"github.com/munisp/pfaengine/internal/money"
 )
 
 var (
@@ -112,8 +117,47 @@ func TestMigrationBatchRouteFlow(t *testing.T) {
 	}
 }
 
+// setupMergeRSAs registers one contributor holding two ACTIVE, PIN-issued
+// RSAs (PEN100 primary, PEN100-DUP duplicate) and funds the duplicate's
+// ledger account with 250,000 kobo. Returns the duplicate's RSA id.
+func setupMergeRSAs(t *testing.T, d *deps) (primaryID, dupID string) {
+	t.Helper()
+	p := d.members.CreatePerson("t1", "Adaeze Okafor", "1980-04-12", "+234801", "ada@example.com")
+	primary, err := d.members.OpenRSA("t1", p.ID, "FUND1", "SCHEME1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dup, err := d.members.OpenRSA("t1", p.ID, "FUND1", "SCHEME1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.members.AckPIN(primary.ID, "PEN100"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.members.AckPIN(dup.ID, "PEN100-DUP"); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []ledger.Account{
+		{ID: "custody-cash", TenantID: "t1", Name: "Custody Cash", Type: ledger.Asset, Currency: "NGN"},
+		{ID: rsaAccount("PEN100-DUP"), TenantID: "t1", Name: "RSA PEN100-DUP", Type: ledger.Liability, Currency: "NGN"},
+	} {
+		if err := d.ledger.OpenAccount(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.ledger.Post("t1", "fund duplicate", "fund-dup", []ledger.Posting{
+		{AccountID: "custody-cash", Debit: money.Kobo(250000)},
+		{AccountID: rsaAccount("PEN100-DUP"), Credit: money.Kobo(250000)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return primary.ID, dup.ID
+}
+
 func TestMigrationMergeRouteFlow(t *testing.T) {
-	h := newTestDeps().handler()
+	d := newTestDeps()
+	h := d.handler()
+	primaryID, dupID := setupMergeRSAs(t, d)
 
 	rr := doHdr(t, h, http.MethodPost, "/api/v1/migration/merges", "t1",
 		`{"primary_rsa":"PEN100","duplicate_rsa":"PEN100-DUP"}`, staffAliceHdr)
@@ -150,7 +194,8 @@ func TestMigrationMergeRouteFlow(t *testing.T) {
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("pre-approve execute code = %d, want 409", rr.Code)
 	}
-	// Approve then execute: the ledger instruction comes back.
+	// Approve then execute: Wave 14 — the REAL merge runs (ledger move +
+	// member-engine merge) before EXECUTED comes back.
 	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges/"+mergeID+"/approve", "t1", `{}`, staffBobHdr)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("approve code = %d (%s)", rr.Code, rr.Body.String())
@@ -169,6 +214,11 @@ func TestMigrationMergeRouteFlow(t *testing.T) {
 			PrimaryRSA   string `json:"primary_rsa"`
 			DuplicateRSA string `json:"duplicate_rsa"`
 		} `json:"instruction"`
+		Execution struct {
+			LedgerRef    string `json:"ledger_ref"`
+			BalanceMove  string `json:"balance_move"`
+			MemberEngine string `json:"member_engine"`
+		} `json:"execution"`
 	}
 	if err := json.Unmarshal(rr.Body.Bytes(), &execOut); err != nil {
 		t.Fatal(err)
@@ -177,13 +227,143 @@ func TestMigrationMergeRouteFlow(t *testing.T) {
 	if execOut.Merge.Status != "EXECUTED" || execOut.Merge.LedgerRef != wantRef ||
 		execOut.Instruction.Ref != wantRef ||
 		execOut.Instruction.PrimaryRSA != "PEN100" ||
-		execOut.Instruction.DuplicateRSA != "PEN100-DUP" {
+		execOut.Instruction.DuplicateRSA != "PEN100-DUP" ||
+		execOut.Execution.LedgerRef != wantRef || execOut.Execution.BalanceMove == "" ||
+		execOut.Execution.MemberEngine != "MERGED" {
 		t.Fatalf("execute = %+v", execOut)
+	}
+	// The money actually moved: duplicate drained, primary credited.
+	if bal := d.ledger.Balance(rsaAccount("PEN100-DUP")); bal != 0 {
+		t.Fatalf("duplicate balance = %d, want 0", bal)
+	}
+	if bal := d.ledger.Balance(rsaAccount("PEN100")); bal != money.Kobo(250000) {
+		t.Fatalf("primary balance = %d, want 250000", bal)
+	}
+	// The member engine merged: terminal duplicate, excluded from lookups.
+	dup, _ := d.members.GetRSA(dupID)
+	if dup.Status != member.StatusMerged || dup.PINStatus != member.PINMerged {
+		t.Fatalf("duplicate = %+v", dup)
+	}
+	if _, ok := d.members.RSAByPIN("PEN100-DUP"); ok {
+		t.Fatal("merged duplicate must not resolve by PIN")
+	}
+	if got, ok := d.members.RSAByPIN("PEN100"); !ok || got.ID != primaryID {
+		t.Fatal("primary must still resolve by PIN")
+	}
+	// Idempotent re-execute: 200 replay, no double posting.
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges/"+mergeID+"/execute", "t1", `{}`, staffBobHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("re-execute code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	var reOut struct {
+		Merge struct {
+			Status    string `json:"status"`
+			LedgerRef string `json:"ledger_ref"`
+		} `json:"merge"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &reOut); err != nil {
+		t.Fatal(err)
+	}
+	if reOut.Merge.Status != "EXECUTED" || reOut.Merge.LedgerRef != wantRef {
+		t.Fatalf("re-execute = %+v", reOut)
+	}
+	if bal := d.ledger.Balance(rsaAccount("PEN100")); bal != money.Kobo(250000) {
+		t.Fatalf("re-execute double-posted: primary balance = %d", bal)
+	}
+	if n := len(ledgerReferences(d.ledger, "RSAMERGE:")); n != 1 {
+		t.Fatalf("RSAMERGE ledger entries = %d, want 1", n)
 	}
 	// List reflects the decision.
 	rr = doHdr(t, h, http.MethodGet, "/api/v1/migration/merges", "t1", "", staffAliceHdr)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("list code = %d", rr.Code)
+	}
+}
+
+// TestMigrationMergeExecuteUnwired: a migration engine without the
+// Wave-14 seams fails closed — 503 MERGE_ENGINE_UNWIRED and the merge
+// stays APPROVED (no half-state).
+func TestMigrationMergeExecuteUnwired(t *testing.T) {
+	d := newTestDeps()
+	d.mig = migration.NewEngine() // no SetExecutionSeams: unwired
+	h := d.handler()
+
+	rr := doHdr(t, h, http.MethodPost, "/api/v1/migration/merges", "t1",
+		`{"primary_rsa":"PEN100","duplicate_rsa":"PEN100-DUP"}`, staffAliceHdr)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("propose code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	var propOut struct {
+		Merge struct {
+			ID string `json:"id"`
+		} `json:"merge"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &propOut); err != nil {
+		t.Fatal(err)
+	}
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges/"+propOut.Merge.ID+"/approve", "t1", `{}`, staffBobHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("approve code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges/"+propOut.Merge.ID+"/execute", "t1", `{}`, staffBobHdr)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unwired execute code = %d (%s), want 503", rr.Code, rr.Body.String())
+	}
+	var errOut struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if errOut.Code != "MERGE_ENGINE_UNWIRED" {
+		t.Fatalf("unwired error = %+v", errOut)
+	}
+	m, ok := d.mig.GetMerge("t1", propOut.Merge.ID)
+	if !ok || m.Status != migration.MergeApproved || m.LedgerRef != "" {
+		t.Fatalf("half-state after unwired execute: %+v", m)
+	}
+}
+
+// TestMigrationMergeExecuteUnknownRSA: with seams wired, executing a
+// merge whose RSAs do not exist in the member engine fails with 422
+// MERGE_EXECUTION_FAILED and the merge stays APPROVED (retryable).
+func TestMigrationMergeExecuteUnknownRSA(t *testing.T) {
+	d := newTestDeps()
+	h := d.handler()
+
+	rr := doHdr(t, h, http.MethodPost, "/api/v1/migration/merges", "t1",
+		`{"primary_rsa":"PEN100","duplicate_rsa":"PEN100-DUP"}`, staffAliceHdr)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("propose code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	var propOut struct {
+		Merge struct {
+			ID string `json:"id"`
+		} `json:"merge"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &propOut); err != nil {
+		t.Fatal(err)
+	}
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges/"+propOut.Merge.ID+"/approve", "t1", `{}`, staffBobHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("approve code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges/"+propOut.Merge.ID+"/execute", "t1", `{}`, staffBobHdr)
+	if rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("unknown-RSA execute code = %d (%s), want 422", rr.Code, rr.Body.String())
+	}
+	var errOut struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &errOut); err != nil {
+		t.Fatal(err)
+	}
+	if errOut.Code != "MERGE_EXECUTION_FAILED" {
+		t.Fatalf("error = %+v", errOut)
+	}
+	m, _ := d.migEngine().GetMerge("t1", propOut.Merge.ID)
+	if m.Status != migration.MergeApproved || m.LedgerRef != "" {
+		t.Fatalf("half-state after failed execute: %+v", m)
 	}
 }
 
