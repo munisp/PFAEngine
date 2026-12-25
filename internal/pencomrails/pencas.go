@@ -43,6 +43,12 @@ const (
 	// these are NOT covered by the PenCom delegated-approvals circular
 	// (1 Jun 2025) and still require an explicit PenCom decision.
 	PenCasOpDeathBenefitApproval PenCasOp = "DEATH_BENEFIT_APPROVAL"
+	// Wave 13 (Track C, R3): PenCas delegated functions. PenCom's PenCas
+	// platform delegates EMPLOYER CODE GENERATION to PFAs, and PFAs must
+	// support the MULTIPLE-PIN and MANUAL-NIN resolution workflows.
+	PenCasOpEmployerCodeGen    PenCasOp = "EMPLOYER_CODE_GEN"
+	PenCasOpResolveMultiplePIN PenCasOp = "RESOLVE_MULTIPLE_PIN"
+	PenCasOpResolveManualNIN   PenCasOp = "RESOLVE_MANUAL_NIN"
 )
 
 // PenCasReceipt is the rail's acknowledgement for a submitted envelope.
@@ -330,4 +336,98 @@ func (c *PenCasClient) SubmitDeathBenefitApproval(ctx context.Context, app Death
 		app.NOKID, fmt.Sprintf("%d", app.AmountKobo), depleted,
 	}, "|")
 	return c.submit(ctx, PenCasOpDeathBenefitApproval, "/v1/pencas/death-benefit-approvals", app.ClaimID, []string{line})
+}
+
+// ---------------------------------------------------------------------------
+// Wave 13 (Track C, R3): PenCas delegated functions — employer-code
+// generation, multiple-PIN resolution and manual-NIN resolution. Same
+// ASSUMED-SPEC caveat as the rest of this file: endpoint layouts mirror
+// the envelope discipline and MUST be validated against the official
+// PenCas bilateral specs before production use. Fail-closed behaviour
+// (validation before any HTTP call, unconfigured client hard-fails) is
+// NOT assumed — it is the house rule.
+// ---------------------------------------------------------------------------
+
+// EmployerCodeRequest is one delegated employer-code generation: PenCas
+// (live 1 Dec 2026) delegates EMPLOYER CODE GENERATION to PFAs, so the
+// PFA registers an employer (name + CAC RC number) and PenCas issues the
+// employer code used across RSA registrations and contribution
+// remittances. EmployerRef is the internal employer reference and the
+// idempotency key — re-submitting the same reference returns the same
+// code on the rail side.
+type EmployerCodeRequest struct {
+	EmployerRef string // internal employer reference (idempotency key)
+	Name        string // registered employer name
+	RCNumber    string // CAC registration number
+}
+
+// Validate enforces the mandatory fields of the (assumed) layout.
+func (r EmployerCodeRequest) Validate() error {
+	if strings.TrimSpace(r.EmployerRef) == "" {
+		return errors.New("pencomrails: employer reference is required")
+	}
+	if strings.TrimSpace(r.Name) == "" {
+		return errors.New("pencomrails: employer name is required")
+	}
+	if strings.TrimSpace(r.RCNumber) == "" {
+		return errors.New("pencomrails: employer RC number is required")
+	}
+	return nil
+}
+
+// GenerateEmployerCode requests an employer code via
+// POST {BaseURL}/v1/pencas/employer-codes (assumed endpoint), idempotent
+// by EmployerRef.
+func (c *PenCasClient) GenerateEmployerCode(ctx context.Context, ref string, req EmployerCodeRequest) (PenCasReceipt, error) {
+	if err := req.Validate(); err != nil {
+		return PenCasReceipt{}, err
+	}
+	line := strings.Join([]string{req.EmployerRef, req.Name, req.RCNumber}, "|")
+	return c.submit(ctx, PenCasOpEmployerCodeGen, "/v1/pencas/employer-codes", ref, []string{line})
+}
+
+// ResolveMultiplePIN submits a multiple-PIN resolution workflow request
+// via POST {BaseURL}/v1/pencas/multiple-pin-resolutions (assumed
+// endpoint): one person holds several RSA PINs (e.g. pre-harmonisation
+// duplicates) and PenCas resolves them to a single PIN. At least two
+// valid PINs are required — a single PIN is not a multiple-PIN case.
+func (c *PenCasClient) ResolveMultiplePIN(ctx context.Context, ref, personRef string, pins []string) (PenCasReceipt, error) {
+	if strings.TrimSpace(personRef) == "" {
+		return PenCasReceipt{}, errors.New("pencomrails: person reference is required")
+	}
+	if len(pins) < 2 {
+		return PenCasReceipt{}, errors.New("pencomrails: multiple-PIN resolution requires at least two PINs")
+	}
+	fields := make([]string, 0, len(pins)+1)
+	fields = append(fields, strings.TrimSpace(personRef))
+	for i, pin := range pins {
+		if !pinRe.MatchString(pin) {
+			return PenCasReceipt{}, fmt.Errorf("pencomrails: invalid RSA PIN %q at position %d", pin, i)
+		}
+		fields = append(fields, pin)
+	}
+	return c.submit(ctx, PenCasOpResolveMultiplePIN, "/v1/pencas/multiple-pin-resolutions", ref, []string{strings.Join(fields, "|")})
+}
+
+// ResolveManualNIN submits a manual-NIN resolution workflow request via
+// POST {BaseURL}/v1/pencas/manual-nin-resolutions (assumed endpoint) for
+// members whose NIN could not be verified through the automated channel
+// (NIMC outage, record mismatch). Fail-closed: at least one supporting
+// evidence reference is mandatory — a manual override without evidence
+// is never submitted.
+func (c *PenCasClient) ResolveManualNIN(ctx context.Context, ref, nin string, evidenceRefs []string) (PenCasReceipt, error) {
+	if !ninRe.MatchString(nin) {
+		return PenCasReceipt{}, fmt.Errorf("pencomrails: invalid NIN %q (want 11 digits)", nin)
+	}
+	var cleaned []string
+	for _, ev := range evidenceRefs {
+		if ev = strings.TrimSpace(ev); ev != "" {
+			cleaned = append(cleaned, ev)
+		}
+	}
+	if len(cleaned) == 0 {
+		return PenCasReceipt{}, errors.New("pencomrails: manual-NIN resolution requires at least one evidence reference")
+	}
+	fields := append([]string{nin}, cleaned...)
+	return c.submit(ctx, PenCasOpResolveManualNIN, "/v1/pencas/manual-nin-resolutions", ref, []string{strings.Join(fields, "|")})
 }

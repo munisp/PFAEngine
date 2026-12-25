@@ -58,14 +58,18 @@ func (r *MemberRepo) SavePerson(ctx context.Context, p member.Person) error {
 // SaveRSA upserts one RSA (member.Repo): PIN, PIN status, fund/scheme,
 // account status and contribution rate. The PIN is stored NULL until
 // PenCom issues it. Nominees are persisted separately (SaveNominee).
+// Wave 13 (Track B): the child-RSA linkage (is_child, guardian person,
+// relationship, consent reference — db/migrations/0027_child_rsa.sql)
+// persists alongside; the guardian linkage is immutable after opening,
+// so re-saves only refresh the consent reference and flag defensively.
 func (r *MemberRepo) SaveRSA(ctx context.Context, rsa member.RSA) error {
 	if r == nil || r.db == nil {
 		return nil
 	}
 	return r.db.WithTenant(ctx, rsa.TenantID, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO rsa_account (id, tenant_id, person_id, pin, pin_status, pin_fail_reason, fund_id, scheme_id, status, contrib_rate_pct, opened_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+			INSERT INTO rsa_account (id, tenant_id, person_id, pin, pin_status, pin_fail_reason, fund_id, scheme_id, status, contrib_rate_pct, opened_at, is_child, guardian_person_id, guardian_relationship, guardian_consent_ref)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 			ON CONFLICT (id) DO UPDATE SET
 				pin              = EXCLUDED.pin,
 				pin_status       = EXCLUDED.pin_status,
@@ -76,7 +80,9 @@ func (r *MemberRepo) SaveRSA(ctx context.Context, rsa member.RSA) error {
 				contrib_rate_pct = EXCLUDED.contrib_rate_pct`,
 			rsa.ID, rsa.TenantID, rsa.PersonID, nullString(rsa.PIN),
 			string(rsa.PINStatus), nullString(rsa.PINFailReason), rsa.FundID,
-			nullString(rsa.SchemeID), rsa.Status, rsa.ContribRatePct, rsa.OpenedAt)
+			nullString(rsa.SchemeID), rsa.Status, rsa.ContribRatePct, rsa.OpenedAt,
+			rsa.Child, nullString(rsa.GuardianPersonID),
+			nullString(rsa.GuardianRelationship), nullString(rsa.GuardianConsentRef))
 		return err
 	})
 }
@@ -165,7 +171,8 @@ func (r *MemberRepo) LoadRSAs(ctx context.Context, tenantID string) ([]member.RS
 	var out []member.RSA
 	err := r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
-			SELECT id, tenant_id, person_id, pin, pin_status, pin_fail_reason, fund_id, scheme_id, status, contrib_rate_pct, opened_at
+			SELECT id, tenant_id, person_id, pin, pin_status, pin_fail_reason, fund_id, scheme_id, status, contrib_rate_pct, opened_at,
+				is_child, guardian_person_id, guardian_relationship, guardian_consent_ref
 			FROM rsa_account WHERE tenant_id = $1 ORDER BY opened_at, id`, tenantID)
 		if err != nil {
 			return err
@@ -173,16 +180,20 @@ func (r *MemberRepo) LoadRSAs(ctx context.Context, tenantID string) ([]member.RS
 		defer rows.Close()
 		for rows.Next() {
 			var rsa member.RSA
-			var pin, failReason, scheme sql.NullString
+			var pin, failReason, scheme, guardian, relationship, consentRef sql.NullString
 			var pinStatus string
 			if err := rows.Scan(&rsa.ID, &rsa.TenantID, &rsa.PersonID, &pin,
 				&pinStatus, &failReason, &rsa.FundID, &scheme, &rsa.Status,
-				&rsa.ContribRatePct, &rsa.OpenedAt); err != nil {
+				&rsa.ContribRatePct, &rsa.OpenedAt, &rsa.Child,
+				&guardian, &relationship, &consentRef); err != nil {
 				return err
 			}
 			rsa.PIN, rsa.SchemeID = pin.String, scheme.String
 			rsa.PINFailReason = failReason.String
 			rsa.PINStatus = member.PINStatus(pinStatus)
+			rsa.GuardianPersonID = guardian.String
+			rsa.GuardianRelationship = relationship.String
+			rsa.GuardianConsentRef = consentRef.String
 			out = append(out, rsa)
 		}
 		return rows.Err()

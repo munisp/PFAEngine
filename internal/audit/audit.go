@@ -65,6 +65,26 @@ type Record struct {
 	After      any    `json:"after,omitempty"`
 	ConsentRef string `json:"consent_ref,omitempty"`
 	KYCRef     string `json:"kyc_ref,omitempty"`
+	// SigningContext is the Wave-13 (Track A) e-sign execution context
+	// (PenCom/INSP/CIR/Surv/2026/927 audit-trail requirement: IP address,
+	// timestamp, device id, OTP evidence). ADDITIVE and optional: it is
+	// nil for every non-esign record and nil-safe at every consumer.
+	// Append does not hash or persist it directly — the esign engine
+	// mirrors the same context into After so the durable chain covers it
+	// (ComputeHash canonicalizes After); this typed slot exists so
+	// producers and inspectors share one canonical shape.
+	SigningContext *SigningContext `json:"signing_context,omitempty"`
+}
+
+// SigningContext captures HOW an electronic signature was executed:
+// the edge-verified client IP, the device fingerprint header, the user
+// agent, the OTP delivery reference and the execution timestamp.
+type SigningContext struct {
+	IP        string    `json:"ip,omitempty"`
+	DeviceID  string    `json:"device_id,omitempty"`
+	UserAgent string    `json:"user_agent,omitempty"`
+	OTPRef    string    `json:"otp_ref,omitempty"`
+	At        time.Time `json:"at"`
 }
 
 // Store is the append-only chain projection. The zero value is not ready;

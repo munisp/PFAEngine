@@ -35,6 +35,8 @@ const (
 	// Wave 9: member channel intents for the new retirement journeys.
 	IntentOneView // one retirement view: RSA + FCY + legacy + NSITF total
 	IntentTopup   // instant PPP top-up via Paystack / OPay / NIP rails
+	// Wave 13 (Track D): standing micro-debit (autopay) plan setup.
+	IntentAutopay
 	IntentUnknown
 )
 
@@ -56,6 +58,7 @@ var intentKey = map[Intent]string{
 	IntentCaseStatus:       "chat.case_status",
 	IntentOneView:          "chat.oneview",
 	IntentTopup:            "chat.topup",
+	IntentAutopay:          "chat.autopay",
 	IntentUnknown:          "chat.unknown",
 }
 
@@ -93,6 +96,10 @@ var rules = []keywordRule{
 	// "how much i get for all my pension" classifies here as intended.
 	{IntentOneView, []string{"all my pension", "all my money", "one retirement view", "one view", "total pension", "everything wey i get"}},
 	{IntentTopup, []string{"voluntary contribution", "instant contribution", "add money to my pension", "put money for my pension", "i wan top up", "how to add money", "top up", "topup", "top-up"}},
+	// Wave 13 (Track D): standing micro-debit plan setup. Like one-view
+	// and top-up it has no USSD digit (menu capped at 14) — the canned
+	// reply points to the app/WhatsApp deep link.
+	{IntentAutopay, []string{"standing order", "standing instruction", "automatic contribution", "recurring contribution", "auto debit", "auto-debit", "autopay", "auto pay", "auto-pay"}},
 }
 
 // Classify returns the intent for msg using longest-keyword-first

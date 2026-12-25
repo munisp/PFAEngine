@@ -137,6 +137,15 @@ type Activity struct {
 	// Ref is the caller-supplied idempotency key (Wave 10 durability;
 	// agent_activity.ref). Empty means no idempotency guarantee.
 	Ref string `json:"ref,omitempty"`
+	// BundleCode / BundlePremiumKobo carry the Wave 13 (C5) APA
+	// insurance-bundle attachment: the partner product code (e.g. the
+	// Awabah health/accident/life bundle sold alongside the pension
+	// enrolment) and the premium share of this activity in kobo. Empty
+	// code = no bundle (additive; pre-Wave-13 rows carry zero values).
+	// Durable via ref-encoded metadata in agent_activity.ref — see
+	// internal/store/agent_repo.go (no schema change).
+	BundleCode        string     `json:"bundle_code,omitempty"`
+	BundlePremiumKobo money.Kobo `json:"bundle_premium_kobo,omitempty"`
 }
 
 // KPIObservation is the measured KPI picture of one agent for one period.
@@ -243,6 +252,13 @@ type KPIAssessment struct {
 	BonusKobo          money.Kobo     `json:"bonus_kobo"`
 	BonusCommissionID  string         `json:"bonus_commission_id,omitempty"`
 	AssessedAt         time.Time      `json:"assessed_at"`
+	// BundleMix (Wave 13, C5) reports the insurance-bundle mix attached to
+	// the agent's activities in the measurement period:
+	// {partner product code: {count, premium_kobo}}. Additive and derived —
+	// recomputed from the activity log at assessment time (and by
+	// store.AgentRepo.LoadAssessments on durable reads), never stored in a
+	// dedicated column.
+	BundleMix map[string]BundleStat `json:"bundle_mix,omitempty"`
 }
 
 // quarterWindow parses "YYYY-Qn" into the half-open window [start, end).
@@ -396,6 +412,11 @@ func (e *Engine) AssessKPI(tenantID, agentID, period string, managementFees mone
 		BonusGated:    o.BonusGated(), HardGated: o.HardGated(),
 		ManagementFeesKobo: managementFees, BonusPct: pct, BonusKobo: bonus,
 		AssessedAt: at,
+	}
+	// Wave 13 (C5): attach the period's insurance-bundle mix (derived from
+	// the activity log — the same window MeasureKPI measured).
+	if start, end, werr := quarterWindow(period); werr == nil {
+		a.BundleMix = e.bundleMixLocked(tenantID, agentID, start, end)
 	}
 	if bonus > 0 {
 		e.seq++

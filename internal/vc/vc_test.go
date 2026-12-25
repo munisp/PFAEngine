@@ -15,8 +15,11 @@ func TestContributeSplitAndLedger(t *testing.T) {
 	if a.Contingent != money.NGN(10000) || a.Fixed != money.NGN(10000) {
 		t.Fatalf("split: %+v", a)
 	}
-	a.Contribute(money.Kobo(101), opened) // 50 contingent, 51 fixed (remainder to fixed)
-	if a.Contingent != money.NGN(10000)+50 || a.Fixed != money.NGN(10000)+51 {
+	// Odd kobo mirrors the PPP engine's SplitAmount (Wave 13: MulKobo
+	// rounds half away from zero, fixed re-derived as the remainder):
+	// 101×50% = 50.5 → 51 contingent, 50 fixed.
+	a.Contribute(money.Kobo(101), opened)
+	if a.Contingent != money.NGN(10000)+51 || a.Fixed != money.NGN(10000)+50 {
 		t.Fatalf("odd split: %+v", a)
 	}
 	if len(a.Ledger) != 2 || a.Ledger[0].Amount != money.NGN(20000) {

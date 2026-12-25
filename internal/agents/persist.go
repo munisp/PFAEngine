@@ -87,6 +87,13 @@ func (e *Engine) repoSnapshot() Repo {
 // Idempotent by ref: a repeat call with a non-empty ref already recorded
 // for the (tenant, agent) pair returns the original row.
 func (e *Engine) RecordActivity(tenantID, agentID, memberID string, kind ActivityKind, amount money.Kobo, ref string, at time.Time) (Activity, error) {
+	return e.recordActivity(tenantID, agentID, memberID, kind, amount, ref, Bundle{}, at)
+}
+
+// recordActivity is the shared core of RecordActivity and
+// RecordActivityWithBundle (Wave 13): bundle is the optional insurance-
+// bundle metadata attachment (zero Bundle{} = none).
+func (e *Engine) recordActivity(tenantID, agentID, memberID string, kind ActivityKind, amount money.Kobo, ref string, bundle Bundle, at time.Time) (Activity, error) {
 	e.mu.Lock()
 	if _, ok := e.agents[tenantID+"|"+agentID]; !ok {
 		e.mu.Unlock()
@@ -125,7 +132,8 @@ func (e *Engine) RecordActivity(tenantID, agentID, memberID string, kind Activit
 	}
 	e.seq++
 	a := Activity{ID: fmt.Sprintf("aga-%06d", e.seq), TenantID: tenantID, AgentID: agentID,
-		RSAID: memberID, Kind: kind, Amount: amount, At: at, Ref: ref}
+		RSAID: memberID, Kind: kind, Amount: amount, At: at, Ref: ref,
+		BundleCode: bundle.Code, BundlePremiumKobo: bundle.PremiumKobo}
 	e.activities = append(e.activities, a)
 	repo := e.repo
 	e.mu.Unlock()

@@ -24,6 +24,30 @@ var (
 	ErrPINNotRequested = errors.New("member: no outstanding PIN request")
 	// ErrReasonRequired rejects a FAILED acknowledgement without a reason.
 	ErrReasonRequired = errors.New("member: PIN failure reason required")
+
+	// Wave 13 (Track B): child RSA registrations (under-18 RSAs opened by
+	// a parent/guardian).
+	// ErrGuardianNotActive rejects a child RSA whose guardian person is
+	// not an ACTIVE member.
+	ErrGuardianNotActive = errors.New("member: child RSA guardian must be an ACTIVE member")
+	// ErrGuardianNotAdult rejects a child RSA whose guardian is under 18 —
+	// or whose DOB is missing/unparseable (fail-closed: adulthood must be
+	// provable).
+	ErrGuardianNotAdult = errors.New("member: child RSA guardian must be an adult (18+) with a recorded DOB")
+	// ErrChildNotMinor rejects a child RSA whose DOB is missing,
+	// unparseable (fail-closed), or already 18+ at opening — an adult
+	// must open a regular RSA.
+	ErrChildNotMinor = errors.New("member: child RSA requires the holder to be under 18 with a recorded DOB")
+	// ErrConsentRequired rejects a child RSA without the guardian's
+	// recorded NDPA consent reference (consent_record is never
+	// backfilled — Wave 4).
+	ErrConsentRequired = errors.New("member: child RSA requires recorded guardian consent (consent_ref)")
+	// ErrRelationshipRequired rejects a child RSA without the
+	// guardian-to-child relationship.
+	ErrRelationshipRequired = errors.New("member: child RSA requires the guardian relationship")
+	// ErrMinorWithdrawal blocks withdrawals from a child RSA while the
+	// holder is under 18 (fail-closed when the DOB is missing).
+	ErrMinorWithdrawal = errors.New("member: child RSA withdrawals are blocked until the holder turns 18")
 )
 
 // Lifecycle categories drive rights and workflows (SCM-03).
@@ -90,6 +114,16 @@ type RSA struct {
 	Employment     []Employment `json:"employment_history"`
 	ContribRatePct int          `json:"contrib_rate_pct"` // voluntary top-up election
 	OpenedAt       time.Time    `json:"opened_at"`
+
+	// Wave 13 (Track B): child RSA linkage. Child flags an under-18 RSA
+	// opened by a parent/guardian; withdrawals are blocked until the
+	// holder turns 18 (Registry.WithdrawalBlocked). GuardianConsentRef
+	// ties the RSA to the guardian's recorded NDPA consent
+	// (consent_record; never backfilled).
+	Child                bool   `json:"child,omitempty"`
+	GuardianPersonID     string `json:"guardian_person_id,omitempty"`
+	GuardianRelationship string `json:"guardian_relationship,omitempty"`
+	GuardianConsentRef   string `json:"guardian_consent_ref,omitempty"`
 }
 
 type Registry struct {

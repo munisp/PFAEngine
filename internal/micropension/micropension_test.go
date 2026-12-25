@@ -22,9 +22,10 @@ func TestContributeSplit(t *testing.T) {
 	if !a.FirstContribution.Equal(t0) {
 		t.Fatal("first contribution not recorded")
 	}
-	// Odd kobo: remainder goes to retirement.
-	a.Contribute(money.Kobo(101), t0.AddDate(0, 0, 1)) // 50 -> contingent, 51 -> retirement
-	if a.Contingent != money.NGN(5000)+50 || a.Retirement != money.NGN(5000)+51 {
+	// Odd kobo: MulKobo rounds half away from zero (101×50% = 50.5 → 51
+	// contingent) and the retirement share is the exact remainder.
+	a.Contribute(money.Kobo(101), t0.AddDate(0, 0, 1)) // 51 -> contingent, 50 -> retirement
+	if a.Contingent != money.NGN(5000)+51 || a.Retirement != money.NGN(5000)+50 {
 		t.Fatalf("odd split: %+v", a)
 	}
 	if !a.FirstContribution.Equal(t0) {

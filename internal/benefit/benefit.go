@@ -103,6 +103,14 @@ type Claim struct {
 	SettleEntryID  string     `json:"settle_entry_id,omitempty"` // clearing-settlement entry
 	SubmittedAt    time.Time  `json:"submitted_at"`
 	DecidedAt      time.Time  `json:"decided_at,omitempty"`
+	// Wave 13 (Track E, C4 48-hour benefits SLA): paid_at is the
+	// decided→paid SLA leg anchor, stamped by ConfirmPaid. Zero for
+	// claims paid before this field existed (snapshot payloads are
+	// untouched — the zero value simply excludes them from the
+	// decided→paid metric, documented in sla.go); new payments always
+	// carry it. Nullable paid_at also lands on the SQL benefit_claim
+	// table via db/migrations/0030_migration.sql for reporting parity.
+	PaidAt time.Time `json:"paid_at,omitempty"`
 	// Wave 9 (G4 follow-up) PenCom gate for depleted-RSA (en-bloc) payouts
 	// (PRA 2014 s.8(2)): PenComRequired is set when InstructPayment detects
 	// the payout would exhaust the RSA; the payout then stays blocked until
@@ -385,6 +393,7 @@ func (s *Service) ConfirmPaid(id, paymentRef string) error {
 		c.SettleEntryID = e.ID
 	}
 	c.PaymentRef = paymentRef
+	c.PaidAt = time.Now().UTC()
 	c.State = StatePaid
 	persist.Save(s.sink, kindClaim, c.TenantID, c.ID, *c)
 	return nil

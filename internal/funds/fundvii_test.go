@@ -7,14 +7,15 @@ import (
 	"github.com/munisp/pfaengine/internal/persist"
 )
 
-// G11: SeedStandard registers all seven funds, with FUND_VII on a USD
-// price basis (FCY Guidelines, Sep 2025).
+// G11: SeedStandard registers all nine funds, with FUND_VII on a USD
+// price basis (FCY Guidelines, Sep 2025) and FUND_V_A/FUND_V_B as the
+// PPP sub-funds (Sep-2025 PPP Guidelines, Wave 13 Track B).
 func TestSeedStandardIncludesFundVII(t *testing.T) {
 	r := NewRegistry()
 	r.SeedStandard("t1")
 	ids := r.FundIDs()
-	if len(ids) != 7 {
-		t.Fatalf("expected 7 funds, got %v", ids)
+	if len(ids) != 9 {
+		t.Fatalf("expected 9 funds, got %v", ids)
 	}
 	f, err := fundByID(r, FundVII)
 	if err != nil {

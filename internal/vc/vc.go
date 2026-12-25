@@ -83,14 +83,15 @@ type Account struct {
 // NewAccount opens a VC account.
 func NewAccount(openedAt time.Time) *Account { return &Account{OpenedAt: openedAt} }
 
-// Contribute splits amount 50% contingent / 50% fixed; the integer
-// remainder goes to fixed (the same 50/50 kobo math the PPP engine
-// applies, so both engines agree). The lodgment is appended to the
+// Contribute splits amount 50% contingent / 50% fixed through the PPP
+// engine's shared SplitAmount helper (money.MulKobo integer math,
+// fixed re-derived as the remainder), so both engines agree
+// kobo-for-kobo. The lodgment is appended to the
 // ledger; lodgments on/after PPPEffective are deemed PPP sub-balances.
 func (a *Account) Contribute(amount money.Kobo, at time.Time) {
-	c := money.Kobo(int64(amount) * micropension.ContingentPct / 100) // truncated; remainder to fixed
+	c, f := micropension.SplitAmount(amount, micropension.ContingentPct)
 	a.Contingent += c
-	a.Fixed += amount - c
+	a.Fixed += f
 	a.Ledger = append(a.Ledger, Lodgment{Amount: amount, At: at})
 }
 
@@ -122,13 +123,13 @@ func (a *Account) DeemedBalances() DeemedBalances {
 		return d
 	}
 	for _, l := range a.Ledger {
-		c := money.Kobo(int64(l.Amount) * micropension.ContingentPct / 100)
+		c, f := micropension.SplitAmount(l.Amount, micropension.ContingentPct)
 		if l.IsLegacy() {
 			d.LegacyContingent += c
-			d.LegacyFixed += l.Amount - c
+			d.LegacyFixed += f
 		} else {
 			d.PPPContingent += c
-			d.PPPRetirement += l.Amount - c
+			d.PPPRetirement += f
 		}
 	}
 	// Attribute withdrawals legacy-first.

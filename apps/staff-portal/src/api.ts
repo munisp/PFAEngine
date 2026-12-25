@@ -210,6 +210,94 @@ export class Api {
   kybReview(id: string, approve: boolean, note: string) {
     return this.req<KybBiz>('POST', `/api/v1/kyb/businesses/${id}/review`, { approve, note });
   }
+
+  // ---- Wave 13 Track G: employer compliance (employer-portal via the
+  // gateway; the staff identity goes in the X-Actor header) ----
+  private async reqActor<T>(method: string, path: string, actor: string, body?: unknown): Promise<T> {
+    const res = await fetch(this.base + path, {
+      method,
+      headers: { ...this.headers(), 'X-Actor': actor },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    return res.json();
+  }
+  pccApplications(employerId: string) {
+    return this.req<{ applications: PCCApplication[] }>('GET', `/api/v1/employers/${employerId}/pcc/applications`);
+  }
+  pccCreate(employerId: string, actor: string, periodYear: number) {
+    return this.reqActor<{ application: PCCApplication }>('POST', `/api/v1/employers/${employerId}/pcc/applications`, actor, { period_year: periodYear });
+  }
+  pccRefresh(employerId: string, appId: string, actor: string) {
+    return this.reqActor<{ application: PCCApplication }>('POST', `/api/v1/employers/${employerId}/pcc/applications/${appId}/refresh`, actor, {});
+  }
+  pccSubmit(employerId: string, appId: string, actor: string) {
+    return this.reqActor<{ application: PCCApplication }>('POST', `/api/v1/employers/${employerId}/pcc/applications/${appId}/submit`, actor, {});
+  }
+  pccReview(employerId: string, appId: string, actor: string, decision: 'APPROVE' | 'REJECT', reason: string) {
+    return this.reqActor<{ application: PCCApplication }>('POST', `/api/v1/employers/${employerId}/pcc/applications/${appId}/review`, actor, { decision, reason });
+  }
+  // pack.pdf is a binary download: fetch with the tenant/actor headers
+  // and hand the blob to the view (an <a href> could not send them).
+  async pccPackPdf(employerId: string, appId: string, actor: string): Promise<Blob> {
+    const res = await fetch(`${this.base}/api/v1/employers/${employerId}/pcc/applications/${appId}/pack.pdf`, {
+      headers: { 'X-Tenant-ID': this.tenantId, 'X-Actor': actor, ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) },
+    });
+    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    return res.blob();
+  }
+  groupLifeGet(employerId: string, actor: string) {
+    return this.reqActor<{ employer_id: string; current: GroupLifePolicy | null; history: GroupLifePolicy[] }>(
+      'GET', `/api/v1/employers/${employerId}/group-life`, actor);
+  }
+  groupLifeRegister(employerId: string, actor: string, body: GroupLifeRegisterInput) {
+    return this.reqActor<{ policy: GroupLifePolicy; superseded: GroupLifePolicy | null }>(
+      'POST', `/api/v1/employers/${employerId}/group-life`, actor, body);
+  }
+  groupLifeVerify(employerId: string, policyId: string, actor: string) {
+    return this.reqActor<{ policy: GroupLifePolicy }>(
+      'POST', `/api/v1/employers/${employerId}/group-life/${policyId}/verify`, actor, {});
+  }
+  groupLifeCoverage(employerId: string, actor: string) {
+    return this.reqActor<GroupLifeCoverage>('GET', `/api/v1/employers/${employerId}/group-life/coverage`, actor);
+  }
+}
+
+// ---- Wave 13 Track G interfaces ----
+export interface PCCRemittanceEvidence {
+  source: string; outstanding_penalty_charges: number;
+  penalties_outstanding_kobo: number; periods_with_arrears: number; clear: boolean;
+}
+export interface PCCGroupLifeEvidence { source: string; valid: boolean; detail?: string }
+export interface PCCEvidence {
+  generated_at: string; period_year: number;
+  remittance: PCCRemittanceEvidence; group_life: PCCGroupLifeEvidence; findings?: string[];
+}
+export interface PCCApplication {
+  tenant_id: string; id: string; employer_id: string; period_year: number; status: string;
+  contributions_clear: boolean; group_life_valid: boolean; penalties_outstanding_kobo: number;
+  evidence?: PCCEvidence;
+  submitted_by?: string; submitted_at?: string; reviewed_by?: string; reviewed_at?: string;
+  cert_ref?: string; issued_at?: string; expires_at?: string; notes?: string;
+  created_at: string; updated_at: string;
+}
+export interface GroupLifePolicy {
+  id: string; tenant_id: string; employer_id: string;
+  insurer_name: string; insurer_licence: string; policy_number: string;
+  coverage_kobo: number; premium_kobo: number; employees_covered: number;
+  starts_on: string; expires_on: string; status: string;
+  evidence_ref?: string; verified_by?: string; verified_at?: string;
+  created_at: string; updated_at: string;
+}
+export interface GroupLifeRegisterInput {
+  insurer_name: string; insurer_licence: string; policy_number: string;
+  coverage_kobo: number; premium_kobo: number; employees_covered: number;
+  starts_on: string; expires_on: string; evidence_ref: string;
+}
+export interface GroupLifeCoverage {
+  employer_id: string; annual_emolument_kobo: number; required_kobo: number;
+  covered: boolean; shortfall_kobo: number; data_gap: boolean;
+  policy: GroupLifePolicy | null; compliance_state: string; emolument_source_error?: string;
 }
 
 export interface CaseComment { author: string; body: string; at: string }

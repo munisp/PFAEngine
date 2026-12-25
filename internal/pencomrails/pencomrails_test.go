@@ -726,3 +726,116 @@ func TestPenCasFailClosed(t *testing.T) {
 		t.Fatal("REJECTED receipt status must fail closed")
 	}
 }
+
+// Wave 13 (Track C, R3): PenCas delegated functions — employer-code
+// generation, multiple-PIN and manual-NIN resolution.
+
+func TestPenCasGenerateEmployerCode(t *testing.T) {
+	rail := newPenCasTestRail(t, "k1")
+	c := &PenCasClient{BaseURL: rail.srv.URL, APIKey: "k1", PFACode: "PFA001"}
+	rec, err := c.GenerateEmployerCode(context.Background(), "emp-001", EmployerCodeRequest{
+		EmployerRef: "emp-001", Name: "Dangote Cement Plc", RCNumber: "RC12345",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Operation != PenCasOpEmployerCodeGen || rail.lastOp != string(PenCasOpEmployerCodeGen) {
+		t.Fatalf("op mismatch: receipt=%s rail=%s", rec.Operation, rail.lastOp)
+	}
+	if rec.ReceiptID == "" || rec.Status != PenCasStatusAccepted {
+		t.Fatalf("receipt %+v", rec)
+	}
+	if rail.lastEnv.Ref != "emp-001" || rail.lastEnv.RecordCount != 1 {
+		t.Fatalf("envelope %+v", rail.lastEnv)
+	}
+	// Idempotency: the employer reference rides in the record line.
+	line := rail.lastEnv.Records[0]
+	if !strings.Contains(line, "REC|emp-001|Dangote Cement Plc|RC12345") {
+		t.Fatalf("record line %q", line)
+	}
+	// Validation is fail-closed before any HTTP call.
+	if _, err := c.GenerateEmployerCode(context.Background(), "x", EmployerCodeRequest{}); err == nil {
+		t.Fatal("empty request must be rejected client-side")
+	}
+	if _, err := c.GenerateEmployerCode(context.Background(), "x", EmployerCodeRequest{
+		EmployerRef: "e", Name: "N",
+	}); err == nil {
+		t.Fatal("missing RC number must be rejected client-side")
+	}
+}
+
+func TestPenCasResolveMultiplePIN(t *testing.T) {
+	rail := newPenCasTestRail(t, "k1")
+	c := &PenCasClient{BaseURL: rail.srv.URL, APIKey: "k1"}
+	rec, err := c.ResolveMultiplePIN(context.Background(), "mpin-1", "person-77",
+		[]string{"PEN123456789012", "PEN210987654321"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Operation != PenCasOpResolveMultiplePIN || rail.lastOp != string(PenCasOpResolveMultiplePIN) {
+		t.Fatalf("op mismatch: receipt=%s rail=%s", rec.Operation, rail.lastOp)
+	}
+	line := rail.lastEnv.Records[0]
+	if !strings.Contains(line, "person-77|PEN123456789012|PEN210987654321") {
+		t.Fatalf("record line %q", line)
+	}
+	// Fewer than two PINs is not a multiple-PIN case.
+	if _, err := c.ResolveMultiplePIN(context.Background(), "x", "person-77",
+		[]string{"PEN123456789012"}); err == nil {
+		t.Fatal("single PIN must be rejected")
+	}
+	// A malformed PIN fails the whole request before any HTTP call.
+	if _, err := c.ResolveMultiplePIN(context.Background(), "x", "person-77",
+		[]string{"PEN123456789012", "bad"}); err == nil {
+		t.Fatal("malformed PIN must be rejected")
+	}
+	if _, err := c.ResolveMultiplePIN(context.Background(), "x", "",
+		[]string{"PEN123456789012", "PEN210987654321"}); err == nil {
+		t.Fatal("missing person reference must be rejected")
+	}
+}
+
+func TestPenCasResolveManualNIN(t *testing.T) {
+	rail := newPenCasTestRail(t, "k1")
+	c := &PenCasClient{BaseURL: rail.srv.URL, APIKey: "k1"}
+	rec, err := c.ResolveManualNIN(context.Background(), "mnin-1", "12345678901",
+		[]string{"doc-birth-cert-1", "doc-affidavit-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Operation != PenCasOpResolveManualNIN || rail.lastOp != string(PenCasOpResolveManualNIN) {
+		t.Fatalf("op mismatch: receipt=%s rail=%s", rec.Operation, rail.lastOp)
+	}
+	line := rail.lastEnv.Records[0]
+	if !strings.Contains(line, "12345678901|doc-birth-cert-1|doc-affidavit-2") {
+		t.Fatalf("record line %q", line)
+	}
+	// Fail-closed: no evidence, no submission.
+	if _, err := c.ResolveManualNIN(context.Background(), "x", "12345678901", nil); err == nil {
+		t.Fatal("missing evidence must be rejected")
+	}
+	if _, err := c.ResolveManualNIN(context.Background(), "x", "12345678901", []string{"  "}); err == nil {
+		t.Fatal("blank evidence must be rejected")
+	}
+	// Bad NIN rejected before any HTTP call.
+	if _, err := c.ResolveManualNIN(context.Background(), "x", "12345", []string{"doc-1"}); err == nil {
+		t.Fatal("bad NIN must be rejected")
+	}
+}
+
+func TestPenCasDelegatedOpsFailClosed(t *testing.T) {
+	c := &PenCasClient{} // unconfigured
+	if _, err := c.GenerateEmployerCode(context.Background(), "x", EmployerCodeRequest{
+		EmployerRef: "e", Name: "N", RCNumber: "RC1",
+	}); err == nil {
+		t.Fatal("unconfigured client must fail closed")
+	}
+	if _, err := c.ResolveMultiplePIN(context.Background(), "x", "p",
+		[]string{"PEN123456789012", "PEN210987654321"}); err == nil {
+		t.Fatal("unconfigured client must fail closed")
+	}
+	if _, err := c.ResolveManualNIN(context.Background(), "x", "12345678901",
+		[]string{"doc-1"}); err == nil {
+		t.Fatal("unconfigured client must fail closed")
+	}
+}

@@ -60,6 +60,11 @@ func TestClassifyMatrix(t *testing.T) {
 		{"how to add money to my pension", IntentTopup},
 		{"can I make a voluntary contribution", IntentTopup},
 		{"I want to do an instant contribution", IntentTopup},
+		// Wave 13 (Track D): standing micro-debit (autopay) setup.
+		{"how do I set up a standing order for my pension", IntentAutopay},
+		{"I want to set up autopay", IntentAutopay},
+		{"make e dey auto debit my account small small", IntentAutopay}, // pidgin
+		{"recurring contribution setup", IntentAutopay},
 		{"hello there", IntentUnknown},
 		{"", IntentUnknown},
 	}

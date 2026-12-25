@@ -1382,7 +1382,7 @@ paths:
   # --- Wave 10 Track A: agent APA routes ---
   /v1/agents/{id}/activity:
     post:
-      summary: Record an APA KPI activity (CONTRIBUTION / CONTINGENCY_WITHDRAWAL / ENROLMENT attribution link) — staff; idempotent on ref
+      summary: "Record an APA KPI activity (CONTRIBUTION / CONTINGENCY_WITHDRAWAL / ENROLMENT attribution link) — staff; idempotent on ref; Wave 13 (C5): the body may carry the optional APA insurance-bundle attachment (bundle_code partner product code + bundle_premium_kobo premium share — activity metadata, never KPI money); assessments report the derived bundle_mix {code: {count, premium_kobo}}"
       tags: [Innovation]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
@@ -1487,6 +1487,415 @@ paths:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: appId, in: path, required: true, schema: { type: string } }
       responses: { '200': { description: Application (ISSUED | REJECTED) }, '400': { description: Bad decision / missing reason }, '403': { description: Staff role required / same-approver dual-control breach }, '404': { description: Unknown application }, '409': { description: Not awaiting review } }
+
+  # --- Wave 13 Track D: autopay + activation ---
+  /v1/members/{id}/autopay-plans:
+    post:
+      summary: "Member self-service (OwnsRSA) or staff: register a standing micro-debit mandate (C1 funded-account activation) — amount_kobo >= 10000 (₦100 floor), frequency DAILY|WEEKLY (weekday 0-6)|MONTHLY (monthday 1-31, clamped to the month length), rail paystack|opay|nip; first run is the next occurrence strictly after today"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: "{plan} (ACTIVE, next_run_on)" }, '400': { description: Malformed body / unknown rail }, '403': { description: Not the member's own RSA }, '404': { description: Member not found }, '422': { description: Validation failed (amount below ₦100, bad frequency/weekday/monthday) } }
+    get:
+      summary: "Member self-service (OwnsRSA) or staff: list the member's standing micro-debit mandates oldest-first"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{member_id, plans}" }, '403': { description: Not the member's own RSA }, '404': { description: Member not found } }
+  /v1/autopay-plans/{planId}/pause:
+    post:
+      summary: "Member self-service (plan owner) or staff: suspend an ACTIVE mandate (idempotent; CANCELLED is terminal 409)"
+      tags: [Members]
+      parameters:
+        - { name: planId, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{plan} (PAUSED)" }, '403': { description: Not the plan owner's RSA }, '404': { description: Plan not found }, '409': { description: Plan CANCELLED (terminal) } }
+  /v1/autopay-plans/{planId}/resume:
+    post:
+      summary: "Member self-service (plan owner) or staff: re-arm a PAUSED mandate — fail_count resets and a lapsed schedule moves to the next occurrence after today (missed days skip, never catch up)"
+      tags: [Members]
+      parameters:
+        - { name: planId, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{plan} (ACTIVE)" }, '403': { description: Not the plan owner's RSA }, '404': { description: Plan not found }, '409': { description: Plan CANCELLED (terminal) } }
+  /v1/autopay-plans/{planId}/cancel:
+    post:
+      summary: "Member self-service (plan owner) or staff: terminate the mandate (terminal CANCELLED, history retained; idempotent)"
+      tags: [Members]
+      parameters:
+        - { name: planId, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{plan} (CANCELLED)" }, '403': { description: Not the plan owner's RSA }, '404': { description: Plan not found } }
+  /v1/jobs/autopay-run:
+    post:
+      summary: "Scheduler job: daily standing micro-debit run (cron SCHED_AUTOPAY_RUN, 06:11) — reconciles INITIATED runs off the instant top-up store (settlement rides the Wave-10 signed webhook + recon fallback), then executes due plans: one instant top-up per plan+due-date via the rail seam (idempotent ref autopay:{plan}|{yyyymmdd}); RAIL_UNCONFIGURED records FAILED without counting toward the 3-failure auto-pause"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with {plans_due, initiated, failed_rail, skipped, auto_paused, reconciled}" }, '403': { description: Staff role required } }
+  /v1/jobs/ppp-activation-sweep:
+    post:
+      summary: "Scheduler job: weekly unfunded-PPP-account activation sweep (cron SCHED_PPP_ACTIVATION, Mondays 06:41; PPP_ACTIVATION_DAYS default 30) — PPP accounts with zero contributions opened >= N days ago get a WhatsApp activation nudge (template ppp-activation); WORM audit per nudge; idempotent per account+ISO-week (audit-chain dedupe)"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with {accounts_scanned, eligible, nudged, skipped_duplicate, notify_failed}" }, '403': { description: Staff role required } }
+  # --- end Wave 13 Track D: autopay + activation ---
+
+  # --- Wave 13 Track C: NDPA + VAPT ---
+  /v1/pencom/pencas/employer-code:
+    post:
+      summary: "Staff: R3 PenCas delegated employer-code generation {employer_id, name, rc_number} — idempotent by employer reference; fail-closed 503 RAIL_UNCONFIGURED when PenCas is unconfigured"
+      tags: [PenCom]
+      responses: { '200': { description: PenCas receipt (ACCEPTED) }, '400': { description: Validation failed client-side }, '403': { description: Staff role required }, '502': { description: Rail rejected the envelope }, '503': { description: PenCas not configured } }
+  /v1/pencom/pencas/resolve-multiple-pin:
+    post:
+      summary: "Staff: R3 PenCas multiple-PIN resolution {ref, person_ref, pins} (>= 2 PINs) — one person's duplicate RSA PINs resolved by PenCas; fail-closed 503 RAIL_UNCONFIGURED"
+      tags: [PenCom]
+      responses: { '200': { description: PenCas receipt (ACCEPTED) }, '400': { description: Validation failed client-side }, '403': { description: Staff role required }, '502': { description: Rail rejected the envelope }, '503': { description: PenCas not configured } }
+  /v1/pencom/pencas/resolve-manual-nin:
+    post:
+      summary: "Staff: R3 PenCas manual-NIN resolution {ref, nin, evidence_refs} — manual override for NINs that failed the automated channel; evidence references mandatory; fail-closed 503 RAIL_UNCONFIGURED"
+      tags: [PenCom]
+      responses: { '200': { description: PenCas receipt (ACCEPTED) }, '400': { description: Validation failed client-side }, '403': { description: Staff role required }, '502': { description: Rail rejected the envelope }, '503': { description: PenCas not configured } }
+  /v1/compliance/dpo:
+    post:
+      summary: "Staff: appoint the tenant DPO (NDPA 2023 s.32) {name, email, phone?, appointed_at?} — one ACTIVE DPO per tenant; the prior record is retired (history retained); WORM-audited"
+      tags: [Compliance]
+      responses: { '201': { description: DPO record }, '400': { description: Bad input }, '403': { description: Staff role required } }
+    get:
+      summary: "Staff: DPO register — {dpo: active record, history: appointment chain}"
+      tags: [Compliance]
+      responses: { '200': { description: Active DPO + history }, '403': { description: Staff role required } }
+  /v1/compliance/dpia:
+    post:
+      summary: "Staff: register a DRAFT DPIA (NDPA 2023 s.28) {title, purpose, risk: LOW|MEDIUM|HIGH, mitigations?, review_due}"
+      tags: [Compliance]
+      responses: { '201': { description: DPIA entry }, '400': { description: Bad input }, '403': { description: Staff role required } }
+    get:
+      summary: "Staff: DPIA register (newest-first)"
+      tags: [Compliance]
+      responses: { '200': { description: "{dpias}" }, '403': { description: Staff role required } }
+  /v1/compliance/dpia/{id}/approve:
+    post:
+      summary: "Staff: approve a DRAFT DPIA — HIGH risk requires recorded mitigations (409); records approved_by/approved_at"
+      tags: [Compliance]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: DPIA (APPROVED) }, '403': { description: Staff role required }, '404': { description: Unknown DPIA }, '409': { description: Already approved / mitigations missing } }
+  /v1/compliance/processors:
+    post:
+      summary: "Staff: register a data-processor agreement (NDPA 2023 s.29) {vendor, purpose, signed_on, expires_on}"
+      tags: [Compliance]
+      responses: { '201': { description: Agreement }, '400': { description: Bad input }, '403': { description: Staff role required } }
+    get:
+      summary: "Staff: processor agreements register (newest-first)"
+      tags: [Compliance]
+      responses: { '200': { description: "{processors}" }, '403': { description: Staff role required } }
+  /v1/compliance/audit-returns:
+    post:
+      summary: "Staff: open the annual NDPC compliance audit return (GAID 2025) {year} — idempotent; due 31 March of the following year"
+      tags: [Compliance]
+      responses: { '201': { description: Audit return }, '400': { description: Bad input }, '403': { description: Staff role required } }
+    get:
+      summary: "Staff: audit returns with derived deadline flags {returns: [{..., due_date, due_soon, overdue}]}"
+      tags: [Compliance]
+      responses: { '200': { description: Returns + flags }, '403': { description: Staff role required } }
+  /v1/compliance/audit-returns/{year}/submit:
+    post:
+      summary: "Staff: record the NDPC filing of the year's return {ref} — filing reference mandatory (fail-closed); idempotent on same ref"
+      tags: [Compliance]
+      parameters:
+        - { name: year, in: path, required: true, schema: { type: integer } }
+      responses: { '200': { description: Return (submitted) }, '400': { description: Missing ref }, '403': { description: Staff role required }, '409': { description: Already submitted under a different ref } }
+  /v1/compliance/breaches:
+    post:
+      summary: "Staff: open a personal-data breach (NDPA 2023 s.40) {detected_at?, description, affected_count?, severity: LOW|MEDIUM|HIGH|CRITICAL} — status OPEN; the 72h NDPC deadline runs from detected_at"
+      tags: [Compliance]
+      responses: { '201': { description: Breach (OPEN) }, '400': { description: Bad input }, '403': { description: Staff role required } }
+    get:
+      summary: "Staff: breach register (newest-first)"
+      tags: [Compliance]
+      responses: { '200': { description: "{breaches}" }, '403': { description: Staff role required } }
+  /v1/compliance/breaches/{id}/notify-ndpc:
+    post:
+      summary: "Staff: record the NDPC notification timestamp (NDPA s.40, 72h) — OPEN→CONTAINED; idempotent"
+      tags: [Compliance]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Breach (CONTAINED) }, '403': { description: Staff role required }, '404': { description: Unknown breach }, '409': { description: Already CLOSED } }
+  /v1/compliance/breaches/{id}/notify-subjects:
+    post:
+      summary: "Staff: record the affected-data-subject notification timestamp; idempotent"
+      tags: [Compliance]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Breach }, '403': { description: Staff role required }, '404': { description: Unknown breach }, '409': { description: Already CLOSED } }
+  /v1/compliance/breaches/{id}/close:
+    post:
+      summary: "Staff: close the breach — requires NDPC notified, and subject notification for HIGH/CRITICAL (409 otherwise)"
+      tags: [Compliance]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Breach (CLOSED) }, '403': { description: Staff role required }, '404': { description: Unknown breach }, '409': { description: Notifications outstanding } }
+  /v1/compliance/vapt:
+    post:
+      summary: "Staff: register an independent external VAPT engagement (PenCom Revised ICT Guidelines) {vendor, scope, started_on, completed_on?, findings_*, report_ref?, retest_due?}"
+      tags: [Compliance]
+      responses: { '201': { description: Engagement }, '400': { description: Bad input }, '403': { description: Staff role required } }
+    get:
+      summary: "Staff: VAPT engagements (newest-first)"
+      tags: [Compliance]
+      responses: { '200': { description: "{engagements}" }, '403': { description: Staff role required } }
+  /v1/compliance/vapt/{id}/report-pencom:
+    post:
+      summary: "Staff: record the PenCom security-status report submission — engagement must be COMPLETED (409); idempotent"
+      tags: [Compliance]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Engagement (pencom_reported_at set) }, '403': { description: Staff role required }, '404': { description: Unknown engagement }, '409': { description: Not completed } }
+  /v1/compliance/pack:
+    get:
+      summary: "Staff: consolidated NDPA + VAPT evidence pack (board/PenCom) — {dpo, dpia_count, dpia_approved, dpia_review_overdue, open_breaches, breaches, ndpc_notices_late, processors_total, processors_expired, audit_return: {year, submitted, due_date, due_soon, overdue}, vapt: {last_completed, cadence_due_by, annual_overdue, never_completed, pencom_reported, open_engagements}}"
+      tags: [Compliance]
+      responses: { '200': { description: Compliance pack }, '403': { description: Staff role required } }
+  /v1/jobs/dp-annual-reminder:
+    post:
+      summary: "Scheduler job: annual NDPA audit-return reminder + VAPT cadence check (cron SCHED_DP_AUDIT_RETURN, Mar 1 07:03) — opens the current filing-year return, mirrors WORM audit for returns due within 30 days or overdue and for >12-month-old/never-completed VAPT, notifies compliance-ops (de-duplicated per process)"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with {filing_year, returns_due_count, vapt_overdue, audit_mirrors, notified}" }, '403': { description: Staff role required } }
+  # --- end Wave 13 Track C: NDPA + VAPT ---
+
+  # --- Wave 13 Track B: PPP + child RSA ---
+  /v1/members/{id}/micropension/withdrawals:
+    post:
+      summary: "Staff: initiate a PPP contingent-balance withdrawal — engine enforces the Sep-2025 rules (3-month seasoning from ACCOUNT OPENING, 7-day cadence) and stamps the 24-hour payout SLA clock (due_at = requested_at + 24h; PenCom officials, Oct 2026); child RSAs are blocked from ALL withdrawals until the holder turns 18 (422 MINOR_WITHDRAWAL_BLOCKED, fail-closed on missing DOB)"
+      tags: [Micropension]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: "Withdrawal {id, amount_kobo, requested_at, due_at, paid_at, breach}" }, '403': { description: Staff role required }, '404': { description: No PPP account for member }, '422': { description: INSUFFICIENT_CONTINGENT | SEASONING | CADENCE | BAD_AMOUNT | MINOR_WITHDRAWAL_BLOCKED } }
+  /v1/micropension/withdrawals/{id}/paid:
+    post:
+      summary: "Staff: settle a contingent withdrawal's 24-hour SLA clock — paying at exactly due_at is ON TIME, strictly after latches breach=true; re-marking a settled withdrawal is 409 (payout evidence never rewrites); write-through persists to micropension_withdrawal (0027)"
+      tags: [Micropension]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Settled withdrawal }, '403': { description: Staff role required }, '404': { description: Unknown withdrawal }, '409': { description: Already marked paid } }
+  /v1/micropension/sla-report:
+    get:
+      summary: "Staff: live 24h contingent-withdrawal payout SLA report, computed on read from the engine registers — {tenant, as_of, on_time, late, open_breaches[{id, person_id, amount_kobo, requested_at, due_at, hours_open}], avg_hours}"
+      tags: [Micropension]
+      responses: { '200': { description: SLA report }, '403': { description: Staff role required } }
+  /v1/members/child-rsa:
+    post:
+      summary: "Staff: register an under-18 RSA for the child of an ACTIVE adult guardian — guardian must be ACTIVE and 18+ (DOB-provable, fail-closed), child must be <18 at opening (fail-closed on missing DOB), guardian relationship required, and the guardian's recorded NDPA consent (purpose child_rsa, never backfilled) must match consent_ref; the RSA is flagged child and withdrawals are blocked until 18"
+      tags: [Members]
+      responses: { '201': { description: "{child_person_id, rsa}" }, '400': { description: Missing guardian_id/child_name }, '403': { description: Staff role required }, '404': { description: GUARDIAN_NOT_FOUND }, '422': { description: GUARDIAN_NOT_ACTIVE | GUARDIAN_NOT_ADULT | CHILD_NOT_MINOR | CONSENT_REQUIRED | RELATIONSHIP_REQUIRED } }
+  /v1/members/{id}/guardian-children:
+    get:
+      summary: "Staff: list the child RSAs registered under a guardian ({guardian_id, children[]})"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Child RSAs }, '403': { description: Staff role required }, '404': { description: Guardian not found } }
+  # --- end Wave 13 Track B: PPP + child RSA ---
+
+  # --- Wave 13 Track A: e-sign ---
+  /v1/esign/sessions:
+    post:
+      summary: "Member self-service (OwnsRSA on subject_id for member subjects) or staff: open an OTP-gated digital-agreement signing session {subject_type: member|benefit_claim|onboarding, subject_id, document_id} (R1 PenCom digitalisation circular PenCom/INSP/CIR/Surv/2026/927) — the agreement_hash is SHA-256 over the document bytes cross-checked against the upload-time hash (409 DOC_TAMPERED on divergence); the one-time code is dispatched via the OTP sender seam (fail-closed: with no sender the session stays PENDING with an explicit status_reason)"
+      tags: [ESign]
+      responses: { '201': { description: "{session} (PENDING; otp_ref + otp_expires_at when the OTP was dispatched, status_reason when fail-closed)" }, '400': { description: Malformed body }, '403': { description: Not the member's own RSA / staff role required }, '404': { description: Unknown document }, '409': { description: Document bytes diverge from the upload-time SHA-256 (tamper evidence) }, '502': { description: OTP dispatch failed }, '503': { description: Document source not configured } }
+  /v1/esign/sessions/{id}/sign:
+    post:
+      summary: "Session subject (member self-service OwnsRSA) or staff: execute the agreement {otp} — verifies the one-time code (TTL-bound, constant-time), captures the signing context (edge-verified signer_ip from the gateway-written X-Forwarded-For, X-Device-Id, User-Agent, timestamp), computes the executed hash SHA-256(agreement_hash | signer | timestamp), freezes the document into the per-tenant hash-chained document_freeze ledger and mirrors the full context into the WORM audit chain"
+      tags: [ESign]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{session (SIGNED), freeze (seq, prev_hash, frozen_hash)}" }, '400': { description: Malformed body }, '403': { description: Not the signing member / staff role required }, '404': { description: Unknown session }, '409': { description: Session not pending / document already frozen }, '410': { description: OTP expired (session now EXPIRED) }, '422': { description: Invalid OTP }, '503': { description: No OTP was issued (sender unconfigured, fail-closed) } }
+  /v1/esign/sessions/{id}:
+    get:
+      summary: "Session subject (member self-service OwnsRSA) or staff: read the signing session state (the OTP code hash is never serialized)"
+      tags: [ESign]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{session}" }, '403': { description: Not the session subject / staff role required }, '404': { description: Unknown session } }
+  /v1/documents/{id}/freeze-evidence:
+    get:
+      summary: "Staff or the document's owning member: executed-document hash evidence — {document_id, frozen, hash, chain_ok, freeze, session}; chain_ok=false is tamper evidence for the per-tenant freeze hash chain"
+      tags: [Documents]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{evidence} (frozen=false when never executed)" }, '403': { description: Staff role or the document owner's own RSA required } }
+  # --- end Wave 13 Track A: e-sign ---
+
+  # --- Wave 13 Track G: settlement + PCC PDF ---
+  /v1/employers/{id}/penalties/settle:
+    post:
+      summary: "Staff (X-Actor): record an employer's payment of accrued PRA s.11 penalty charges — posts one WORM ledger entry per settled charge (Dr custody-cash / Cr penalty-receivable, ref penalty-settle:{tenant}|{employer}|{period}|m{n}); full settlement only (amount_kobo must equal the outstanding total of the selected charges); idempotent by reference (double-settle is 409); the PCC arrears source nets the credits so settled charges stop blocking issuance"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [period, amount_kobo, bank_ref]
+              properties:
+                period: { type: string, description: "YYYY-MM remittance period" }
+                month: { type: integer, description: "optional: settle one started overdue month only" }
+                amount_kobo: { type: integer }
+                bank_ref: { type: string }
+      responses: { '201': { description: Settlement recorded (entries posted) }, '400': { description: Bad period / non-positive amount / missing bank_ref / amount mismatch (full settlement only) }, '403': { description: Staff role required }, '404': { description: Unknown employer / no outstanding charge }, '409': { description: ALREADY_SETTLED (double-settle) }, '503': { description: Durable ledger unavailable (fail-closed) } }
+  /v1/employers/{id}/pcc/applications/{appId}/pack.pdf:
+    get:
+      summary: "Staff (X-Actor): rendered PDF download of the PCC evidence pack (application summary, remittance findings, PRA s.4(5) group-life section, findings, review trail, SHA-256 pack hash) — content-type application/pdf"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: appId, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: PDF pack, content: { application/pdf: { schema: { type: string, format: binary } } } }, '403': { description: Staff role required }, '404': { description: Unknown employer / application } }
+  # --- end Wave 13 Track G: settlement + PCC PDF ---
+
+  # --- Wave 13 Track F: annuity + autopay ---
+  /v1/annuity/quotes:
+    post:
+      summary: "Staff: register an insurer's indicative annuity quote (C3 marketplace) — insurer name + NAICOM licence + product, monthly income per 1,000,000 kobo purchase price by age band (0 < min_age <= max_age) / sex (M|F|ANY) / guarantee_years, over an effective_from..effective_to window (YYYY-MM-DD; effective_to optional, must be after effective_from)"
+      tags: [Members]
+      responses: { '201': { description: "{quote} (ACTIVE, aq-<n>)" }, '400': { description: Malformed body / bad date format }, '403': { description: Staff role required }, '422': { description: Validation failed (age band, sex, missing licence, non-positive income, bad effective window) } }
+    get:
+      summary: "Staff: list the annuity quote register (all statuses, oldest first)"
+      tags: [Members]
+      responses: { '200': { description: "{quotes}" }, '403': { description: Staff role required } }
+  /v1/annuity/quotes/{id}/withdraw:
+    post:
+      summary: "Staff: pull a quote from the marketplace (terminal WITHDRAWN, history retained, never ranked again; idempotent)"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{quote} (WITHDRAWN)" }, '403': { description: Staff role required }, '404': { description: Quote not found } }
+  /v1/members/{id}/annuity-comparison:
+    get:
+      summary: "Member self-service (OwnsRSA) or staff: rank the ACTIVE quotes in force today matching the member's age band and sex, best monthly income first — monthly_income = purchase_kobo * rate / 1,000,000 (integer kobo), per-row spread_vs_best, best/worst/spread summary; ALWAYS illustrative_only=true with the mandatory disclaimer (indicative offers, never binding rates); ties break by quote id"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: purchase_kobo, in: query, required: true, schema: { type: integer } }
+        - { name: age, in: query, required: true, schema: { type: integer } }
+        - { name: sex, in: query, required: true, schema: { type: string, enum: [M, F] } }
+      responses: { '200': { description: "{comparison}" }, '400': { description: Bad query params }, '403': { description: Not the member's own RSA }, '404': { description: Member not found }, '422': { description: Non-positive purchase / bad age / bad sex } }
+  /v1/members/{id}/withdrawal-schedules:
+    post:
+      summary: "Member self-service (OwnsRSA) or staff: opt into an automatic monthly programmed-withdrawal payout calendar — kind FIXED_AMOUNT (amount_kobo > 0, no pct_mille) | PCT_BALANCE (pct_mille 1-1000 per-mille of the RSA balance, no amount_kobo), monthday 1-28, bank_ref required; first run is the next occurrence of monthday strictly after today"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: "{schedule} (ACTIVE, ws-<n>, next_run_on)" }, '400': { description: Malformed body }, '403': { description: Not the member's own RSA }, '404': { description: Member not found }, '422': { description: Validation failed (kind fields, monthday bounds, missing bank_ref) } }
+    get:
+      summary: "Member self-service (OwnsRSA) or staff: list the member's payout calendars oldest-first"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{member_id, schedules}" }, '403': { description: Not the member's own RSA }, '404': { description: Member not found } }
+  /v1/withdrawal-schedules/{id}/pause:
+    post:
+      summary: "Member self-service (schedule owner) or staff: suspend an ACTIVE payout calendar (idempotent; CANCELLED is terminal 409)"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{schedule} (PAUSED)" }, '403': { description: Not the schedule owner's RSA }, '404': { description: Schedule not found }, '409': { description: Schedule CANCELLED (terminal) } }
+  /v1/withdrawal-schedules/{id}/resume:
+    post:
+      summary: "Member self-service (schedule owner) or staff: re-arm a PAUSED payout calendar — fail_count resets and a lapsed calendar moves to the next monthday strictly after today (missed months skip, never catch up)"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{schedule} (ACTIVE)" }, '403': { description: Not the schedule owner's RSA }, '404': { description: Schedule not found }, '409': { description: Schedule CANCELLED (terminal) } }
+  /v1/withdrawal-schedules/{id}/cancel:
+    post:
+      summary: "Member self-service (schedule owner) or staff: terminate the payout calendar (terminal CANCELLED, history retained; idempotent)"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{schedule} (CANCELLED)" }, '403': { description: Not the schedule owner's RSA }, '404': { description: Schedule not found } }
+  /v1/jobs/autopay-calendar-run:
+    post:
+      summary: "Scheduler job: daily programmed-withdrawal autopay payout run (cron SCHED_AUTOPAY_CALENDAR, 06:53) — pays each due schedule (ACTIVE, next_run_on <= today) one double-entry payout (Dr member-rsa / Cr custody-cash, ref autopay-cal:{schedule}|{yyyymm}; FIXED_AMOUNT fixed amount, PCT_BALANCE per-mille of the live RSA balance); idempotent per schedule+due-date (run PK + ledger ref are the double-payout guard); platform gaps (missing member / RSA / custody account) record FAILED without counting toward the 3-failure auto-pause; zero/excess payout vs balance records INSUFFICIENT_FUNDS and counts; missed days skip, never catch up"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with {schedules_due, paid, failed, failed_platform, skipped, auto_paused, runs}" }, '403': { description: Staff role required } }
+  # --- end Wave 13 Track F: annuity + autopay ---
+
+  # --- Wave 13 Track E: migration + benefits SLA ---
+  /v1/migration/batches:
+    post:
+      summary: "Staff: open an M&A book-migration batch {source_system, label?, notes?} (PenCom recapitalization consolidation; C2) — creator = staff actor; dual control: someone ELSE must apply it"
+      tags: [Migration]
+      responses: { '201': { description: "{batch}" }, '400': { description: Missing source_system }, '403': { description: Staff role required } }
+    get:
+      summary: "Staff: list the tenant's book-migration batches"
+      tags: [Migration]
+      responses: { '200': { description: "{batches[]}" }, '403': { description: Staff role required } }
+  /v1/migration/batches/{id}:
+    get:
+      summary: "Staff: read one migration batch plus its staged mapping rows"
+      tags: [Migration]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{batch, rows[]}" }, '403': { description: Staff role required }, '404': { description: Unknown batch } }
+  /v1/migration/batches/{id}/rows:
+    post:
+      summary: "Staff: stage a bulk block of mapping rows {rows[{source_ref, member_id, rsa_pin?}]} against an OPEN batch — all-or-nothing validation (any invalid row → 422, NOTHING staged), a replayed source_ref is an idempotent duplicate, never a re-stage"
+      tags: [Migration]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{added, duplicates}" }, '400': { description: Malformed body }, '403': { description: Staff role required }, '404': { description: Unknown batch }, '409': { description: Batch not OPEN }, '422': { description: ROWS_REJECTED (per-row errors; nothing staged) } }
+  /v1/migration/batches/{id}/apply:
+    post:
+      summary: "Staff: apply an OPEN migration batch — dual control: applier must differ from the creator (403 DUAL_CONTROL); every staged row flips to APPLIED with the timestamp and the batch closes APPLIED"
+      tags: [Migration]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{applied}" }, '403': { description: Staff role required / DUAL_CONTROL }, '404': { description: Unknown batch }, '409': { description: Batch not OPEN } }
+  /v1/migration/map:
+    get:
+      summary: "Staff: dual-running reconciliation lookup — resolve a source-system reference (source_ref query) to the platform member/RSA across the tenant's APPLIED mappings so both systems reconcile during the transition"
+      tags: [Migration]
+      parameters:
+        - { name: source_ref, in: query, required: true, schema: { type: string } }
+      responses: { '200': { description: "{mapping}" }, '400': { description: Missing source_ref }, '403': { description: Staff role required }, '404': { description: No applied mapping for source_ref } }
+  /v1/migration/merges:
+    post:
+      summary: "Staff: propose an RSA duplicate-merge decision {primary_rsa, duplicate_rsa} — mapping-level merge: the engine-level balance move is a ledger posting instruction emitted at execute (one ACTIVE merge per duplicate RSA, 409 ACTIVE_MERGE_EXISTS)"
+      tags: [Migration]
+      responses: { '201': { description: "{merge} (PROPOSED)" }, '400': { description: Missing/equal RSAs }, '403': { description: Staff role required }, '409': { description: ACTIVE_MERGE_EXISTS } }
+    get:
+      summary: "Staff: list the tenant's RSA merge decisions"
+      tags: [Migration]
+      responses: { '200': { description: "{merges[]}" }, '403': { description: Staff role required } }
+  /v1/migration/merges/{id}/approve:
+    post:
+      summary: "Staff: approve a PROPOSED RSA merge — dual control: approver must differ from the proposer (403 DUAL_CONTROL)"
+      tags: [Migration]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{merge} (APPROVED)" }, '403': { description: Staff role required / DUAL_CONTROL }, '404': { description: Unknown merge }, '409': { description: Merge not PROPOSED } }
+  /v1/migration/merges/{id}/reject:
+    post:
+      summary: "Staff: reject a PROPOSED/APPROVED RSA merge — dual control: rejector must differ from the proposer (403 DUAL_CONTROL)"
+      tags: [Migration]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{merge} (REJECTED)" }, '403': { description: Staff role required / DUAL_CONTROL }, '404': { description: Unknown merge }, '409': { description: Merge terminal } }
+  /v1/migration/merges/{id}/execute:
+    post:
+      summary: "Staff: execute an APPROVED RSA merge — stamps the decision EXECUTED and emits the deterministic ledger posting instruction (ref RSAMERGE:{tenant}:{id}) the job layer posts later; the actual balance move is NOT done here (mapping-level merge design)"
+      tags: [Migration]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{merge (EXECUTED), instruction}" }, '403': { description: Staff role required }, '404': { description: Unknown merge }, '409': { description: Merge not APPROVED } }
+  /v1/reports/benefits-sla:
+    get:
+      summary: "Staff: PenCom 48-hour benefits-processing SLA report (C4), read-computed over the tenant's benefit-claim snapshots — {period, sla_hours, claims_decided, within_48h, pct, avg_hours, p95_hours, breaches[], paid_count, avg_paid_hours}; clock is submitted→decided (boundary exactly the window = WITHIN), decided→paid leg reported where paid_at is recorded; window from BENEFIT_SLA_HOURS (default 48)"
+      tags: [Reports]
+      parameters:
+        - { name: period, in: query, schema: { type: string, pattern: '^\\d{4}-\\d{2}$' } }
+      responses: { '200': { description: SLA report }, '400': { description: BAD_PERIOD }, '403': { description: Staff role required } }
+  # --- end Wave 13 Track E ---
 
 components:
   securitySchemes:

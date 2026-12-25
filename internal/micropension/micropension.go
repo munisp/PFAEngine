@@ -2,9 +2,17 @@
 // Plan (PPP) account, successor to the retired Micro Pension Plan (MPP),
 // per the PenCom PPP Guidelines of September 2025:
 //
-//   - Each contribution splits 50% contingent / 50% retirement (integer
-//     split, remainder to retirement). This supersedes the retired MPP
-//     40% contingent / 60% retirement split.
+//   - Each contribution splits CONFIGURABLY between the contingent and
+//     retirement sub-balances (integer kobo, retirement derived as the
+//     remainder). REGULATORY CONFLICT — the split percentage is
+//     unresolved as of Oct 2026: a law-firm summary of the Sep-2025 PPP
+//     Guidelines describes 50% contingent / 50% retirement (implemented
+//     Wave 8, still the default), while PenCom officials (Oct 2026)
+//     describe 40% contingent / 60% retirement; the gazetted circular is
+//     unverified. The split is therefore per-account configurable at
+//     construction (OpenWithSplit, env PPP_CONTINGENT_PCT in
+//     cmd/member-svc) and OPS MUST CONFIRM the gazetted ratio before
+//     go-live. This supersedes the retired MPP 40/60 split.
 //   - The contingent portion is first accessible 3 months after ACCOUNT
 //     OPENING — the Sep-2025 guidelines anchor seasoning to account
 //     opening, not the first contribution — and thereafter at most once
@@ -23,6 +31,7 @@ package micropension
 
 import (
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/money"
@@ -33,6 +42,13 @@ var (
 	ErrSeasoning         = errors.New("micropension: contingent access only 3 months after account opening")
 	ErrWithdrawalCadence = errors.New("micropension: contingent withdrawals at most once every 7 days")
 	ErrNonPositive       = errors.New("micropension: amount must be positive")
+	// ErrSplitRange rejects a contingent split percentage outside 0–100.
+	ErrSplitRange = errors.New("micropension: contingent split percent must be between 0 and 100")
+	// ErrWithdrawalNotFound: no contingent withdrawal carries that ID.
+	ErrWithdrawalNotFound = errors.New("micropension: contingent withdrawal not found")
+	// ErrWithdrawalPaid rejects re-marking a settled withdrawal (409 at
+	// the HTTP layer).
+	ErrWithdrawalPaid = errors.New("micropension: contingent withdrawal already marked paid")
 	// ErrConverted rejects new contributions after the account has been
 	// converted to the CPS.
 	ErrConverted = errors.New("micropension: account already converted to CPS")
@@ -45,8 +61,15 @@ var (
 )
 
 const (
-	// ContingentPct / RetirementPct are the PPP split per the Sep-2025
-	// PPP Guidelines (was 40/60 under the retired MPP).
+	// ContingentPct / RetirementPct are the DEFAULT PPP split (was 40/60
+	// under the retired MPP). REGULATORY CONFLICT (Oct 2026): a law-firm
+	// summary of the Sep-2025 PPP Guidelines gives 50/50, but PenCom
+	// officials describe 40/60 and the gazette is unverified — the split
+	// is per-account configurable (OpenWithSplit; env PPP_CONTINGENT_PCT
+	// in cmd/member-svc, validated 0–100) and ops must confirm the
+	// gazetted ratio before go-live. These constants remain the default
+	// and the stable reference for engines that mirror the PPP split
+	// (internal/vc).
 	ContingentPct = 50
 	RetirementPct = 100 - ContingentPct
 
@@ -62,6 +85,12 @@ const (
 
 // WithdrawalCadence is the minimum gap between contingent withdrawals.
 const WithdrawalCadence = 7 * 24 * time.Hour
+
+// ContingentWithdrawalSLA is the 24-hour payout SLA on PPP contingent
+// withdrawals (PenCom officials, Oct 2026): a contingent withdrawal must
+// be PAID within 24 hours of request. Paying at exactly the deadline is
+// on time; the breach test is strictly after due_at.
+const ContingentWithdrawalSLA = 24 * time.Hour
 
 // PPPEffective is the PPP commencement date used across the platform
 // (PPP Guidelines, September 2025). Ops must confirm the exact
@@ -103,6 +132,22 @@ type Account struct {
 	LastContingentWithdrawal time.Time      `json:"last_contingent_withdrawal,omitempty"`
 	Ledger                   []Contribution `json:"ledger,omitempty"`
 
+	// OwnerID ties the account to its member/person ID so withdrawal
+	// records mint globally unique IDs (<owner>-cw-<n>). Empty on legacy
+	// accounts; withdrawal IDs then stay account-local (cw-<n>).
+	OwnerID string `json:"owner_id,omitempty"`
+
+	// ContingentSplitPct overrides the default ContingentPct split for
+	// this account (REGULATORY CONFLICT, Oct 2026: law-firm summary says
+	// 50/50, PenCom officials say 40/60, gazette unverified — ops must
+	// confirm). nil = default (ContingentPct). A pointer so the valid
+	// 0% edge is distinguishable from "unset" after JSON round-trips.
+	ContingentSplitPct *int `json:"contingent_split_pct,omitempty"`
+
+	// Withdrawals is the contingent-withdrawal register carrying the
+	// 24-hour payout SLA clock (Wave 13 Track B; see Withdrawal).
+	Withdrawals []Withdrawal `json:"withdrawals,omitempty"`
+
 	// FormalRemittanceSince is when the first formal-sector (CPS)
 	// remittance for this member was observed; drives auto-conversion.
 	FormalRemittanceSince time.Time `json:"formal_remittance_since,omitempty"`
@@ -110,12 +155,66 @@ type Account struct {
 	ConvertedAt           time.Time `json:"converted_at,omitempty"`
 }
 
+// Withdrawal is one contingent-balance withdrawal with its 24-hour payout
+// SLA clock (PenCom officials, Oct 2026): due_at = requested_at + 24h.
+// PaidAt is nil until the payout settles (MarkWithdrawalPaid). Breach is
+// latched when a late payment settles; withdrawals still open past due_at
+// are OPEN breaches, surfaced live by the SLA report (not latched here).
+// Paying at exactly due_at is ON TIME (the breach test is strictly
+// after).
+type Withdrawal struct {
+	ID          string     `json:"id"`
+	Amount      money.Kobo `json:"amount_kobo"`
+	RequestedAt time.Time  `json:"requested_at"`
+	DueAt       time.Time  `json:"due_at"`
+	PaidAt      *time.Time `json:"paid_at,omitempty"`
+	Breach      bool       `json:"breach"`
+}
+
 // Open opens a PPP account; the contingent-access seasoning clock starts
 // at openedAt (PPP Guidelines, Sep 2025: 3 months after account opening).
+// The split is the default ContingentPct/RetirementPct.
 func Open(openedAt time.Time) *Account { return &Account{OpenedAt: openedAt} }
 
-// Contribute splits amount ContingentPct% contingent / RetirementPct%
-// retirement; the integer remainder goes to retirement. The source is
+// OpenWithSplit opens a PPP account with an explicit contingent split
+// percentage (0–100; retirement gets the remainder). It exists because
+// the Sep-2025 PPP split is contested (see ContingentPct): ops set the
+// ratio from PPP_CONTINGENT_PCT once the gazette is confirmed, and every
+// account opened afterwards carries it explicitly. The seasoning clock
+// anchors at openedAt exactly as Open.
+func OpenWithSplit(openedAt time.Time, contingentPct int) (*Account, error) {
+	if contingentPct < 0 || contingentPct > 100 {
+		return nil, ErrSplitRange
+	}
+	a := Open(openedAt)
+	a.ContingentSplitPct = &contingentPct
+	return a, nil
+}
+
+// SplitPct is the account's effective contingent split percentage: the
+// per-account override when set, else the platform default ContingentPct.
+func (a *Account) SplitPct() int {
+	if a.ContingentSplitPct != nil {
+		return *a.ContingentSplitPct
+	}
+	return ContingentPct
+}
+
+// SplitAmount computes the contingent/retirement split of one PPP
+// contribution at contingentPct%: integer kobo via money.MulKobo (round
+// half away from zero), the retirement share re-derived as the remainder
+// so the pair always sums exactly to amount. internal/vc mirrors the PPP
+// split through this helper so the two engines stay kobo-for-kobo
+// identical (internal/vc consistency test).
+func SplitAmount(amount money.Kobo, contingentPct int) (contingent, retirement money.Kobo) {
+	c := money.MulKobo(amount, int64(contingentPct), 100)
+	return c, amount - c
+}
+
+// Contribute splits amount at the account's effective split (SplitPct —
+// default ContingentPct% contingent, remainder retirement) via
+// money.MulKobo integer math; the retirement share is the exact
+// remainder. The source is
 // recorded as SourceInformal (the member's own PPP contribution).
 //
 // For legacy zero-value accounts (no OpenedAt), the first contribution
@@ -130,7 +229,8 @@ func (a *Account) Contribute(amount money.Kobo, at time.Time) {
 // SourceFormalDirect or SourceFormalEmployer; employer-remitted
 // contributions additionally require employerAuthorized (the member's
 // written authorization). Withdrawal rules are unchanged: the money
-// splits 50/50 like any other PPP contribution.
+// splits at the account's configured ratio like any other PPP
+// contribution.
 func (a *Account) ContributeSupplementary(amount money.Kobo, at time.Time, source ContributionSource, employerAuthorized bool) error {
 	switch source {
 	case SourceFormalDirect:
@@ -153,9 +253,9 @@ func (a *Account) ContributeSupplementary(amount money.Kobo, at time.Time, sourc
 }
 
 func (a *Account) contribute(amount money.Kobo, at time.Time, source ContributionSource) {
-	c := money.Kobo(int64(amount) * ContingentPct / 100) // truncated; remainder to retirement
+	c, r := SplitAmount(amount, a.SplitPct()) // MulKobo; retirement = remainder
 	a.Contingent += c
-	a.Retirement += amount - c
+	a.Retirement += r
 	if a.OpenedAt.IsZero() {
 		a.OpenedAt = at // legacy backfill; new accounts use Open
 	}
@@ -178,7 +278,10 @@ func (a *Account) seasoningAnchor() time.Time {
 // WithdrawContingent pays amount out of the contingent balance. The first
 // withdrawal requires SeasoningMonths since the account was opened;
 // subsequent withdrawals require WithdrawalCadence since the last one.
-// The retirement balance is never touchable here.
+// The retirement balance is never touchable here. Every accepted
+// withdrawal is recorded with its 24-hour payout SLA clock
+// (ContingentWithdrawalSLA): due_at = at + 24h, paid_at open until
+// MarkWithdrawalPaid settles it.
 func (a *Account) WithdrawContingent(amount money.Kobo, at time.Time) error {
 	if amount <= 0 {
 		return ErrNonPositive
@@ -196,7 +299,60 @@ func (a *Account) WithdrawContingent(amount money.Kobo, at time.Time) error {
 	}
 	a.Contingent -= amount
 	a.LastContingentWithdrawal = at
+	id := "cw-" + strconv.Itoa(len(a.Withdrawals)+1)
+	if a.OwnerID != "" {
+		id = a.OwnerID + "-" + id
+	}
+	a.Withdrawals = append(a.Withdrawals, Withdrawal{
+		ID: id, Amount: amount, RequestedAt: at, DueAt: at.Add(ContingentWithdrawalSLA),
+	})
 	return nil
+}
+
+// MarkWithdrawalPaid settles a contingent withdrawal's SLA clock at
+// paidAt: paying at exactly due_at is on time; strictly after latches
+// the breach flag. Re-marking an already-paid withdrawal is rejected
+// (ErrWithdrawalPaid) so payout evidence is never rewritten.
+func (a *Account) MarkWithdrawalPaid(id string, paidAt time.Time) (*Withdrawal, error) {
+	for i := range a.Withdrawals {
+		w := &a.Withdrawals[i]
+		if w.ID != id {
+			continue
+		}
+		if w.PaidAt != nil {
+			return nil, ErrWithdrawalPaid
+		}
+		w.PaidAt = &paidAt
+		w.Breach = paidAt.After(w.DueAt)
+		cp := *w
+		return &cp, nil
+	}
+	return nil, ErrWithdrawalNotFound
+}
+
+// Withdrawal returns a copy of one recorded withdrawal by ID.
+func (a *Account) Withdrawal(id string) (Withdrawal, bool) {
+	for _, w := range a.Withdrawals {
+		if w.ID == id {
+			return w, true
+		}
+	}
+	return Withdrawal{}, false
+}
+
+// WithdrawalRegister returns a copy of the contingent-withdrawal
+// register. Open withdrawals past their SLA deadline are reported with
+// breach=true evaluated against now (open breaches are live-computed,
+// never latched onto the stored record until payment settles).
+func (a *Account) WithdrawalRegister(now time.Time) []Withdrawal {
+	out := make([]Withdrawal, 0, len(a.Withdrawals))
+	for _, w := range a.Withdrawals {
+		if w.PaidAt == nil && now.After(w.DueAt) {
+			w.Breach = true // open breach, live view only
+		}
+		out = append(out, w)
+	}
+	return out
 }
 
 // RecordFormalRemittance notes that a formal-sector (CPS) employer

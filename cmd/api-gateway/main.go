@@ -144,6 +144,21 @@ var backendSpecs = []backendSpec{
 	// service-side; also a gatewayPublicPath) + staff ops tooling.
 	{"member-svc", "/api/v1/webhooks", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/ops", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Wave 13 (Track E): M&A book-migration suite on member-svc; the
+	// benefits-SLA report is a member-svc route (read-computed over
+	// benefit-claim snapshots), mounted exactly so ServeMux longest-match
+	// wins over the cmd/reporting /api/v1/reports subtree below.
+	{"member-svc", "/api/v1/migration", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "GET /api/v1/reports/benefits-sla", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Wave 13 (lead): remaining new member-svc nouns — e-sign (R1),
+	// NDPA/VAPT compliance (R4/R5), autopay plans (C1), PPP SLA (R2),
+	// annuity marketplace + withdrawal schedules (C3).
+	{"member-svc", "/api/v1/esign", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/compliance", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/autopay-plans", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/micropension", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/annuity", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/withdrawal-schedules", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	// Wave 10: member-svc retirees routes under /api/v1/tenants — ServeMux
 	// longest-match wins over the broader identity subtree below.
 	{"member-svc", "/api/v1/tenants/{tenant}/retirees", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},

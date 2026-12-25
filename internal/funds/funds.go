@@ -38,6 +38,17 @@ const (
 	// early-withdrawal tax) BEFORE unitization ever reaches this
 	// registry; the registry itself records units and prices only.
 	FundVII = "FUND_VII"
+	// FundVA / FundVB are the PPP sub-funds under the Sep-2025 PPP
+	// Guidelines (Wave 13 Track B): the Personal Pension Plan invests
+	// across two NGN sub-funds rather than the legacy single Fund V
+	// micro-pension pool. They are NGN price basis like Funds I–VI,
+	// registered for every tenant by SeedStandard, and auto-included in
+	// performance publication exactly like Fund VII. They are NEVER
+	// auto-assigned by the age/status default ladder (DefaultFund) —
+	// PPP accounts allocate into them via the PPP contribution flow,
+	// not the CPS fund ladder. Both are flagged PPP-only in Fund.PPPOnly.
+	FundVA = "FUND_V_A" // PPP sub-fund A (conservative)
+	FundVB = "FUND_V_B" // PPP sub-fund B (growth)
 )
 
 // DefaultFund assigns a fund by age and status (multi-fund rules). Fund
@@ -64,6 +75,11 @@ type Fund struct {
 	TenantID string `json:"tenant_id"`
 	Name     string `json:"name"`
 	Currency string `json:"currency"`
+	// PPPOnly marks the PPP sub-funds (FUND_V_A / FUND_V_B, Sep-2025 PPP
+	// Guidelines): they take PPP contributions only and are never
+	// auto-assigned by the CPS default ladder. omitempty keeps
+	// pre-existing snapshots decoding unchanged (absent = false).
+	PPPOnly bool `json:"ppp_only,omitempty"`
 }
 
 // NAV is the daily price per whole unit (FR-304). The price is integer
@@ -271,12 +287,16 @@ func (r *Registry) FundIDs() []string {
 	return out
 }
 
-// SeedStandard registers the seven PenCom multi-fund RSA funds for a
-// tenant: Funds I–VI (NGN) plus Fund VII, the foreign-currency fund under
-// the FCY Guidelines (Sep 2025). Fund VII is USD price basis — its NAV
-// series and returns are computed and published in USD terms with no
-// currency conversion, and movements into/out of it are gated upstream by
-// the FCY account rules (internal/fcy) before unitization.
+// SeedStandard registers the PenCom multi-fund RSA funds for a tenant:
+// Funds I–VI (NGN), Fund VII (the foreign-currency fund under the FCY
+// Guidelines, Sep 2025), and the two PPP sub-funds FUND_V_A / FUND_V_B
+// (Sep-2025 PPP Guidelines, Wave 13 Track B). Fund VII is USD price
+// basis — its NAV series and returns are computed and published in USD
+// terms with no currency conversion, and movements into/out of it are
+// gated upstream by the FCY account rules (internal/fcy) before
+// unitization. The PPP sub-funds are NGN price basis, flagged PPP-only,
+// and auto-included in performance publication like every registered
+// fund.
 func (r *Registry) SeedStandard(tenantID string) {
 	names := map[string]string{
 		FundI: "RSA Fund I (Aggressive)", FundII: "RSA Fund II (Default ≤49)",
@@ -288,4 +308,9 @@ func (r *Registry) SeedStandard(tenantID string) {
 	}
 	r.Register(Fund{ID: FundVII, TenantID: tenantID,
 		Name: "Fund VII (Foreign Currency, USD)", Currency: "USD"})
+	// PPP sub-funds (Sep-2025 PPP Guidelines): NGN, PPP-only.
+	r.Register(Fund{ID: FundVA, TenantID: tenantID,
+		Name: "Fund V-A (PPP Conservative)", Currency: "NGN", PPPOnly: true})
+	r.Register(Fund{ID: FundVB, TenantID: tenantID,
+		Name: "Fund V-B (PPP Growth)", Currency: "NGN", PPPOnly: true})
 }

@@ -52,6 +52,10 @@
 //	SCHED_PPP_CPS_CONVERSION default "43 3 * * *"    (daily 03:43 PPP→CPS)
 //	SCHED_CSSA_BREACHES     default "17 4 * * *"     (daily 04:17 CSSA review breaches)
 //	SCHED_GROUP_LIFE_SWEEP  default "29 5 * * *"     (daily 05:29 PRA s.4(5) group-life expiry sweep)
+//	SCHED_DP_AUDIT_RETURN   default "3 7 1 3 *"      (annual Mar 1 07:03 NDPA audit-return + VAPT reminder)
+//	SCHED_AUTOPAY_RUN       default "11 6 * * *"     (daily 06:11 standing micro-debit run, Wave 13 Track D)
+//	SCHED_PPP_ACTIVATION    default "41 6 * * 1"     (Mondays 06:41 unfunded-PPP activation sweep, Wave 13 Track D)
+//	SCHED_AUTOPAY_CALENDAR  default "53 6 * * *"     (daily 06:53 programmed-withdrawal payout calendar, Wave 13 Track F)
 //	SCHED_ANALYTICS_REFRESH default "*/30 * * * *"  (every 30m)
 //	ANALYTICS_REFRESH_CMD   optional shell command executed on the
 //	                        analytics schedule (the refresh is the Python
@@ -100,6 +104,27 @@ var httpJobs = []httpJob{
 	// Wave 12 (Track B): daily PRA s.4(5) group-life expiry sweep — 05:29
 	// sits clear of the other dailies (01:37/02:41/02:47/03:43/04:17).
 	{name: "group-life-sweep", env: "SCHED_GROUP_LIFE_SWEEP", spec: "29 5 * * *", path: "/api/v1/jobs/group-life-sweep"},
+	// --- Wave 13 Track C: NDPA + VAPT ---
+	// Annual NDPA 2023 + GAID 2025 compliance audit-return reminder (due
+	// 31 March — Mar 1 07:03 is 30 days out) plus the PenCom Revised ICT
+	// Guidelines annual VAPT cadence check. 5-field spec; normalizeSpec
+	// adds the seconds-first leading "0".
+	{name: "dp-annual-reminder", env: "SCHED_DP_AUDIT_RETURN", spec: "3 7 1 3 *", path: "/api/v1/jobs/dp-annual-reminder"},
+	// --- end Wave 13 Track C ---
+	// --- Wave 13 Track D: autopay + activation ---
+	// Daily standing micro-debit run (06:11 sits clear of the other
+	// dailies 01:37/02:41/02:47/03:43/04:17/05:29) and the weekly
+	// unfunded-PPP-account activation sweep (06:41 Mondays).
+	{name: "autopay-run", env: "SCHED_AUTOPAY_RUN", spec: "11 6 * * *", path: "/api/v1/jobs/autopay-run"},
+	{name: "ppp-activation-sweep", env: "SCHED_PPP_ACTIVATION", spec: "41 6 * * 1", path: "/api/v1/jobs/ppp-activation-sweep"},
+	// --- end Wave 13 Track D: autopay + activation ---
+	// --- Wave 13 Track F: annuity + autopay ---
+	// Daily programmed-withdrawal autopay payout calendar (06:53 sits
+	// clear of the other dailies 01:37/02:41/02:47/03:43/04:17/05:29/
+	// 06:11/06:41). 5-field spec; normalizeSpec adds the seconds-first
+	// leading "0".
+	{name: "autopay-calendar-run", env: "SCHED_AUTOPAY_CALENDAR", spec: "53 6 * * *", path: "/api/v1/jobs/autopay-calendar-run"},
+	// --- end Wave 13 Track F: annuity + autopay ---
 }
 
 // analyticsJobName is the job_run name for the analytics shell refresh.

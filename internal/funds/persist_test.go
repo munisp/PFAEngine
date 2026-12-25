@@ -39,7 +39,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	if v := b.Value("rsa-1", "2026-11-15"); v != money.NGN(4) {
 		t.Fatalf("value = %v, want 400 kobo", v)
 	}
-	if got := len(b.FundIDs()); got != 7 { // FUND_I..VI + FUND_VII (USD)
-		t.Fatalf("funds restored = %d, want 7", got)
+	if got := len(b.FundIDs()); got != 9 { // FUND_I..VII + FUND_V_A/B (PPP)
+		t.Fatalf("funds restored = %d, want 9", got)
 	}
 }
