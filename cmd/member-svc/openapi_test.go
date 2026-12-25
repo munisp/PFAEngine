@@ -32,6 +32,9 @@ var documentedElsewhere = map[string]string{
 	"POST /v1/employers/{id}/pcc/applications/{appId}/refresh": "cmd/employer-portal",
 	"POST /v1/employers/{id}/pcc/applications/{appId}/submit":  "cmd/employer-portal",
 	"POST /v1/employers/{id}/pcc/applications/{appId}/review":  "cmd/employer-portal",
+	// Wave 13 (Track G): PCC pack.pdf download + PRA s.11 penalty settlement.
+	"GET /v1/employers/{id}/pcc/applications/{appId}/pack.pdf": "cmd/employer-portal",
+	"POST /v1/employers/{id}/penalties/settle":                 "cmd/employer-portal",
 	"POST /v1/contributions":                                   "cmd/contribution (schedule posting)",
 	"GET /v1/members/{id}/contributions":                       "cmd/contribution",
 	"GET /v1/members/{id}/statement.pdf":                       "cmd/statement (PDF rendering)",

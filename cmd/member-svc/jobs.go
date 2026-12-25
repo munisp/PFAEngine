@@ -19,8 +19,16 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/audit"
+	// --- Wave 13 Track F: annuity + autopay ---
+	"github.com/munisp/pfaengine/internal/annuity"
+	// --- end Wave 13 Track F: annuity + autopay ---
+	"github.com/munisp/pfaengine/internal/autopay"
 	"github.com/munisp/pfaengine/internal/blobstore"
 	"github.com/munisp/pfaengine/internal/casemgmt"
+	"github.com/munisp/pfaengine/internal/contribution"
+	// --- Wave 13 Track C ---
+	"github.com/munisp/pfaengine/internal/dataprotection"
+	// --- end Wave 13 Track C ---
 	"github.com/munisp/pfaengine/internal/fcy"
 	"github.com/munisp/pfaengine/internal/grouplife"
 	"github.com/munisp/pfaengine/internal/httpsrv"
@@ -33,6 +41,7 @@ import (
 	"github.com/munisp/pfaengine/internal/reporting"
 	"github.com/munisp/pfaengine/internal/statement"
 	"github.com/munisp/pfaengine/internal/store"
+	"github.com/munisp/pfaengine/internal/vendors"
 	wf "github.com/munisp/pfaengine/internal/workflow"
 )
 
@@ -1130,3 +1139,784 @@ func (d *deps) jobGroupLifeSweep(w http.ResponseWriter, r *http.Request) {
 		"notify_failed":       notifyFailed,
 	})
 }
+
+// ---------------------------------------------------------------------------
+// # --- Wave 13 Track D: autopay + activation ---
+// C1 funded-account activation: (1) the daily standing micro-debit run
+// (autopay plans execute through the existing instant-rail seam) and (2)
+// the weekly unfunded-PPP-account activation sweep. Plan/mandate state
+// lives in internal/autopay (engine) + internal/store.AutopayRepo
+// (db/migrations/0029_autopay.sql); the self-service routes live in
+// routes_autopay.go. No money moves here: a due plan creates one INSTANT
+// TOP-UP (the idempotency/audit anchor) and settlement rides the Wave-10
+// signed instant-rail webhook path (routes_webhooks.go) with the existing
+// recon/settlement fallback — the run's deterministic reference
+// autopay:{plan}|{yyyymmdd} is the webhook/recon anchor end-to-end.
+// ---------------------------------------------------------------------------
+
+// autopayEngine lazily builds the process-singleton standing-debit engine
+// (mirroring the groupLifeEngine pattern, which keeps the Wave-3 deps
+// struct untouched). Postgres write-through attaches when DATABASE_URL is
+// set; the engine is in-memory otherwise (dev/test). The self-service
+// routes (routes_autopay.go) share the same engine, and the DB is the
+// shared state between replicas — both Restore DB-wins.
+var (
+	autopayOnce sync.Once
+	autopayVal  *autopay.Engine
+)
+
+func autopayEngine() *autopay.Engine {
+	autopayOnce.Do(func() {
+		autopayVal = autopay.NewEngine()
+		if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
+			db, err := store.Open(context.Background(), dsn)
+			if err != nil {
+				log.Printf("member-svc: autopay store open failed (in-memory engine): %v", err)
+				return
+			}
+			autopayVal.AttachRepo(store.NewAutopayRepo(db))
+			log.Printf("member-svc: autopay register persists to Postgres (0029_autopay)")
+		}
+	})
+	return autopayVal
+}
+
+// autopayEnsureRestored lazily rehydrates a tenant's plans/runs into the
+// engine (idempotent per tenant; a restore failure retries on the next
+// touch — fail-loud in the logs, never silently skipped).
+func autopayEnsureRestored(ctx context.Context, eng *autopay.Engine, tenant string) {
+	if eng.Restored(tenant) {
+		return
+	}
+	if err := eng.Restore(ctx, tenant); err != nil {
+		log.Printf("member-svc: autopay restore %s: %v", tenant, err)
+	}
+}
+
+// jobAutopayRun handles POST /api/v1/jobs/autopay-run — the daily standing
+// micro-debit run (cron SCHED_AUTOPAY_RUN, 06:11). Two phases:
+//
+//  1. RECONCILE: every INITIATED run is settled from the shared instant
+//     top-up store — settlement lands there via the Wave-10 signed
+//     instant-rail webhook (HMAC-verified) or the recon fallback. A
+//     CONFIRMED top-up marks the run SETTLED (fail_count resets); a
+//     FAILED top-up marks it FAILED and counts toward the auto-pause
+//     threshold (3 consecutive failures PAUSE the plan — documented in
+//     internal/autopay).
+//  2. EXECUTE: for each due plan (ACTIVE, next_run_on <= today) the job
+//     records one run (idempotent per plan+run_on — the PK is the
+//     double-debit guard), advances the schedule (missed days SKIP,
+//     never catch up), and initiates one instant top-up through the
+//     configured rail seam with the deterministic reference
+//     autopay:{plan}|{yyyymmdd}. Fail-closed: an UNCONFIGURED rail
+//     records the run FAILED with reason RAIL_UNCONFIGURED and does NOT
+//     count toward auto-pause (a platform credential gap must never
+//     pause the member's mandate); a rail initiation ERROR records
+//     FAILED and counts.
+//
+// Idempotent re-run safe: due plans are consumed (schedule advanced) and
+// RecordRun dedupes per plan+due-date, so a same-day replay is a no-op
+// (skipped), never a duplicate debit.
+func (d *deps) jobAutopayRun(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	eng := autopayEngine()
+	autopayEnsureRestored(r.Context(), eng, tenant)
+
+	// Phase 1: settle INITIATED runs off the instant store (the Wave-10
+	// webhook + recon fallback write the terminal state there).
+	reconciled := 0
+	for _, run := range eng.RunsByStatus(tenant, autopay.RunInitiated) {
+		tp, ok := instantTopups.ByReference(run.InstantRef)
+		if !ok || tp.Status == contribution.InstantPending {
+			continue
+		}
+		var err error
+		switch tp.Status {
+		case contribution.InstantConfirmed:
+			_, _, err = eng.MarkSettled(tenant, run.PlanID, run.RunOn, started)
+		case contribution.InstantFailed:
+			reason := tp.FailureReason
+			if reason == "" {
+				reason = "rail reported the collection failed"
+			}
+			_, _, err = eng.MarkFailed(tenant, run.PlanID, run.RunOn, started, reason, true)
+		}
+		if err != nil {
+			log.Printf("member-svc: autopay reconcile %s: %v", run.InstantRef, err)
+			continue
+		}
+		reconciled++
+	}
+
+	// Phase 2: execute due plans.
+	due := eng.DuePlans(tenant, started)
+	initiated, failedRail, failedOther, skipped, autoPaused := 0, 0, 0, 0, 0
+	runs := []map[string]any{}
+	for _, plan := range due {
+		runOn := plan.NextRunOn
+		run, created, err := eng.RecordRun(tenant, plan.ID, runOn, plan.AmountKobo)
+		if err != nil {
+			httpsrv.WriteError(w, http.StatusInternalServerError, "AUTOPAY_RUN_FAILED", err)
+			return
+		}
+		if !created {
+			skipped++ // idempotent replay of a crashed/retried tick
+			continue
+		}
+		// Advance the schedule regardless of the initiation outcome below:
+		// missed days are skipped, never caught up (engine docs) — and a
+		// crash after this point never re-debits the same due date.
+		if _, err := eng.AdvanceNextRun(tenant, plan.ID, started); err != nil {
+			httpsrv.WriteError(w, http.StatusInternalServerError, "AUTOPAY_ADVANCE_FAILED", err)
+			return
+		}
+		entry := map[string]any{
+			"plan_id": plan.ID, "member_id": plan.MemberID,
+			"run_on": run.RunOn.Format("2006-01-02"), "instant_ref": run.InstantRef,
+			"amount_kobo": int64(plan.AmountKobo), "rail": plan.Rail,
+		}
+		rail, ok := instantRails()[plan.Rail]
+		if !ok {
+			// Fail-closed (never a mock success): the run is recorded
+			// FAILED with reason RAIL_UNCONFIGURED and — per the documented
+			// policy — does NOT count toward the auto-pause threshold.
+			reason := "RAIL_UNCONFIGURED: rail " + plan.Rail + " not configured (set " + railEnvHint(plan.Rail) + ")"
+			if _, _, err := eng.MarkFailed(tenant, plan.ID, runOn, started, reason, false); err != nil {
+				log.Printf("member-svc: autopay mark-failed %s: %v", run.InstantRef, err)
+			}
+			entry["status"] = string(autopay.RunFailed)
+			entry["failure_reason"] = reason
+			failedRail++
+			runs = append(runs, entry)
+			continue
+		}
+		// Paystack requires an email; the member's registry email is
+		// preferred, with the documented deterministic placeholder.
+		email := plan.MemberID + "@autopay.local"
+		if p, ok := d.members.Person(plan.MemberID); ok && p.Email != "" {
+			email = p.Email
+		}
+		if _, err := instantHTTP(rail, vendors.RailRequest{
+			Reference: run.InstantRef, Amount: plan.AmountKobo,
+			MemberID: plan.MemberID, Email: email,
+		}); err != nil {
+			_, upd, merr := eng.MarkFailed(tenant, plan.ID, runOn, started, err.Error(), true)
+			if merr != nil {
+				log.Printf("member-svc: autopay mark-failed %s: %v", run.InstantRef, merr)
+			}
+			entry["status"] = string(autopay.RunFailed)
+			entry["failure_reason"] = err.Error()
+			if upd.Status == autopay.Paused {
+				autoPaused++
+				entry["auto_paused"] = true
+			}
+			failedOther++
+			runs = append(runs, entry)
+			continue
+		}
+		// Anchor the top-up in the shared instant store so the Wave-10
+		// webhook settles this run (ref = webhook/recon anchor). The
+		// rail instruction itself is re-derivable from the reference;
+		// the member-facing channel renders it on demand.
+		instantTopups.Put(contribution.InstantTopup{
+			Reference: run.InstantRef, TenantID: tenant, MemberID: plan.MemberID,
+			Rail: plan.Rail, Amount: plan.AmountKobo,
+			Status: contribution.InstantPending, InitiatedAt: started,
+		}, run.InstantRef)
+		entry["status"] = string(autopay.RunInitiated)
+		initiated++
+		runs = append(runs, entry)
+		d.audit.Append(audit.Record{TenantID: tenant, Actor: "scheduler",
+			Action: "autopay.run_initiated", EntityType: "autopay_run", EntityID: run.InstantRef,
+			After: map[string]any{
+				"plan_id": plan.ID, "member_id": plan.MemberID,
+				"amount_kobo": int64(plan.AmountKobo), "rail": plan.Rail,
+				"run_on": run.RunOn.Format("2006-01-02"),
+			}})
+	}
+	d.writeJob(w, tenant, "autopay-run", started, map[string]any{
+		"as_of":       started,
+		"reconciled":  reconciled,
+		"plans_due":   len(due),
+		"initiated":   initiated,
+		"failed_rail": failedRail,
+		"failed":      failedOther,
+		"auto_paused": autoPaused,
+		"skipped":     skipped,
+		"runs":        runs,
+	})
+}
+
+// pppActivationTemplates are registered on the notify service at sweep
+// time (same pattern as groupLifeTemplates). The nudge is member-facing
+// on WhatsApp (the mass-market informal-sector channel, INT-07). Ops
+// should mirror the template into cmd/notification's registry when the
+// templated-notification service owns dispatch — required vars:
+//
+//	member, ref, days, tenant
+var pppActivationTemplates = []notify.Template{
+	{ID: "ppp-activation", Channel: notify.WhatsApp, Name: "ppp_activation", Version: 1,
+		Body: "Hello {{member}}, your Personal Pension Plan ({{ref}}) was opened over {{days}} days ago but has " +
+			"no contribution yet. Start small — from just ₦100 you can fund it instantly in the app (Top Up: card, " +
+			"OPay or bank transfer) or set up a standing micro-debit (autopay) so a small amount moves automatically " +
+			"every day, week or month. Every kobo counts toward your retirement."},
+}
+
+// pppActivationDays is the inactivity threshold for the activation sweep
+// (env PPP_ACTIVATION_DAYS, default 30).
+func pppActivationDays() int {
+	if v := strings.TrimSpace(httpsrv.Getenv("PPP_ACTIVATION_DAYS", "")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 30
+}
+
+// pppNudgeWeek is the ISO-week idempotency key for one sweep nudge.
+func pppNudgeWeek(at time.Time) string {
+	y, w := at.ISOWeek()
+	return fmt.Sprintf("%04d-W%02d", y, w)
+}
+
+// jobPPPActivationSweep handles POST /api/v1/jobs/ppp-activation-sweep —
+// the weekly unfunded-account activation nudge (cron
+// SCHED_PPP_ACTIVATION, 06:41 Mondays; C1: ~7.6% of PPP RSAs are funded).
+//
+// INACTIVITY HEURISTIC (documented): the micropension package exposes no
+// tenant-wide read seam, so — mirroring the ppp-cps-conversion job — the
+// sweep walks the tenant's member registry and inspects each member's
+// micropension.Account directly (member-svc holds the account map). An
+// account is UNFUNDED when its contribution ledger is empty (zero
+// contributions ever), INACTIVE >= N days when it was opened on or
+// before now-N (PPP_ACTIVATION_DAYS, default 30); legacy accounts with
+// no opening timestamp are treated as inactive (the nudge is
+// non-destructive). CPS-converted accounts are excluded.
+//
+// Every nudge goes out on the ppp-activation WhatsApp template (vars
+// member/ref/days/tenant) and is mirrored into the WORM audit chain
+// (action ppp.activation_nudge, entity micropension_account). Idempotent
+// per account+ISO-week: the audit chain itself is the dedupe ledger
+// (survives restarts when the durable audit repo is attached) — a
+// re-run the same week skips the account as a duplicate.
+func (d *deps) jobPPPActivationSweep(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	days := pppActivationDays()
+	week := pppNudgeWeek(started)
+	cutoff := started.AddDate(0, 0, -days)
+
+	// Weekly dedupe from the WORM audit chain (engine-level, documented).
+	nudgedBefore := map[string]bool{}
+	for _, e := range d.audit.Events() {
+		if e.TenantID == tenant && e.Action == "ppp.activation_nudge" {
+			nudgedBefore[e.EntityID] = true
+		}
+	}
+
+	if d.notify != nil {
+		for _, t := range pppActivationTemplates {
+			d.notify.RegisterTemplate(t)
+		}
+	}
+	scanned, eligible, sent, duplicates, notifyFailed := 0, 0, 0, 0, 0
+	nudges := []map[string]any{}
+	for _, p := range d.members.ListPersons(tenant) {
+		d.microMu.Lock()
+		acct, ok := d.micro[p.ID]
+		d.microMu.Unlock()
+		if !ok || acct.ConvertedToCPS {
+			continue // not a PPP account (or already converted to the CPS)
+		}
+		scanned++
+		if len(acct.Ledger) != 0 {
+			continue // funded: at least one contribution on record
+		}
+		if !acct.OpenedAt.IsZero() && acct.OpenedAt.After(cutoff) {
+			continue // opened too recently to be inactive
+		}
+		eligible++
+		ref := p.ID + "|" + week
+		if nudgedBefore[ref] {
+			duplicates++
+			continue
+		}
+		to := p.Phone
+		if to == "" {
+			to = p.Email
+		}
+		if to == "" {
+			to = p.ID // documented fallback: the member id as the channel address
+		}
+		entry := map[string]any{"member_id": p.ID, "to": to, "week": week}
+		notified := false
+		if d.notify == nil {
+			entry["note"] = "notify service unconfigured"
+		} else if _, err := d.notify.Send(tenant, "ppp-activation", to, map[string]string{
+			"member": p.FullName, "ref": p.ID, "days": strconv.Itoa(days), "tenant": tenant,
+		}); err != nil {
+			notifyFailed++
+			entry["error"] = err.Error()
+			log.Printf("member-svc: ppp-activation notify %s: %v", p.ID, err)
+		} else {
+			notified = true
+			sent++
+		}
+		entry["notified"] = notified
+		// WORM audit per nudge (also the weekly dedupe anchor).
+		d.audit.Append(audit.Record{TenantID: tenant, Actor: "scheduler",
+			Action: "ppp.activation_nudge", EntityType: "micropension_account", EntityID: ref,
+			After: map[string]any{
+				"member_id": p.ID, "to": to, "week": week,
+				"inactive_days": days, "notified": notified,
+			}})
+		nudges = append(nudges, entry)
+	}
+	d.writeJob(w, tenant, "ppp-activation-sweep", started, map[string]any{
+		"as_of":             started,
+		"week":              week,
+		"inactive_days":     days,
+		"accounts_scanned":  scanned,
+		"eligible":          eligible,
+		"nudged":            sent,
+		"notify_failed":     notifyFailed,
+		"skipped_duplicate": duplicates,
+		"nudges":            nudges,
+	})
+}
+
+// ---------------------------------------------------------------------------
+// --- Wave 13 Track C ---
+// NDPA 2023 + GAID 2025 annual compliance audit-return reminder and the
+// PenCom Revised ICT Guidelines annual VAPT cadence check. Cron
+// SCHED_DP_AUDIT_RETURN (default "3 7 1 3 *" — Mar 1 07:03, thirty days
+// before the 31 March filing deadline). The register lives in
+// internal/dataprotection (engine) + internal/store.DPRepo
+// (db/migrations/0028_dataprotection.sql); reminders mirror into the WORM
+// audit chain and notify compliance-ops (best-effort, never fatal).
+// ---------------------------------------------------------------------------
+
+// dpReminderTemplates are registered on the notify service at reminder
+// time (same pattern as the group-life sweep). These are INTERNAL OPS
+// alarms: the recipient is the compliance-ops mailbox (DP_OPS_EMAIL).
+// Required vars:
+//
+//	year, due, ref, tenant (audit return)
+//	engagement_id, vendor, last_completed, cadence_due_by, tenant (VAPT)
+var dpReminderTemplates = []notify.Template{
+	{ID: "dp-audit-return-due", Channel: notify.Email, Name: "dp_audit_return_due", Version: 1,
+		Body: "[NDPC AUDIT RETURN DUE] Tenant {{tenant}}: the {{year}} annual NDPC compliance audit return " +
+			"(GAID 2025) is due {{due}}. File with the NDPC and record the reference via " +
+			"POST /api/v1/compliance/audit-returns/{{year}}/submit."},
+	{ID: "dp-audit-return-overdue", Channel: notify.Email, Name: "dp_audit_return_overdue", Version: 1,
+		Body: "[NDPC AUDIT RETURN OVERDUE] Tenant {{tenant}}: the {{year}} annual NDPC compliance audit " +
+			"return was due {{due}} and is UNSUBMITTED — this is a filing breach under GAID 2025."},
+	{ID: "dp-vapt-annual-overdue", Channel: notify.Email, Name: "dp_vapt_annual_overdue", Version: 1,
+		Body: "[VAPT ANNUAL CADENCE OVERDUE] Tenant {{tenant}}: last completed independent external VAPT " +
+			"engagement {{engagement_id}} ({{vendor}}, completed {{last_completed}}) predates the 12-month " +
+			"cadence (due by {{cadence_due_by}}) required by the PenCom Revised ICT Guidelines — commission " +
+			"a new engagement and report the security status to PenCom."},
+	{ID: "dp-vapt-never-completed", Channel: notify.Email, Name: "dp_vapt_never_completed", Version: 1,
+		Body: "[VAPT NEVER COMPLETED] Tenant {{tenant}}: no completed independent external VAPT engagement " +
+			"is on record — the PenCom Revised ICT Guidelines require an annual test. Commission one now."},
+}
+
+// dpOpsRecipient is the internal compliance-ops mailbox these reminders go
+// to (member-svc holds no DPO contact guarantee; the details ride in the
+// template vars). Configurable for deployments routing ops mail elsewhere.
+func dpOpsRecipient() string {
+	if v := strings.TrimSpace(httpsrv.Getenv("DP_OPS_EMAIL", "")); v != "" {
+		return v
+	}
+	return "compliance-ops"
+}
+
+// jobDPAnnualReminder handles POST /api/v1/jobs/dp-annual-reminder — the
+// annual (Mar 1, 07:03) NDPA/VAPT compliance reminder. It:
+//
+//  1. opens the current filing year's NDPC audit return when missing
+//     (year = started.Year()-1, due 31 March of started.Year());
+//  2. flags every unsubmitted return due within 30 days or overdue —
+//     each flagged return mirrors dataprotection.audit_return_reminder
+//     into the WORM audit chain and notifies compliance-ops;
+//  3. flags the VAPT annual cadence when the last completed engagement
+//     is older than 12 months (or none exists) — mirrored as
+//     dataprotection.vapt_annual_overdue plus the ops notification.
+//
+// Idempotent per cron tick: the reminder audit mirrors re-derive the same
+// set (a re-run adds a fresh WORM record — the evidence trail of repeated
+// reminders), while the ops notification is de-duplicated per
+// (tenant, kind, entity, due) per process so a manual double-trigger does
+// not spam the mailbox.
+func (d *deps) jobDPAnnualReminder(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	eng := d.dpEngine()
+	// Open the current filing year's return (idempotent) so the reminder
+	// fires even when staff never registered the row.
+	currentYear := started.Year() - 1
+	if _, err := eng.EnsureAuditReturn(tenant, "scheduler", currentYear); err != nil {
+		log.Printf("member-svc: dp annual reminder: ensure audit return %d: %v", currentYear, err)
+	}
+	due := eng.AuditReturnsDue(tenant, started, 30*24*time.Hour)
+	lastVAPT, vaptOverdue, vaptNever := eng.VAPTOverdue(tenant, started)
+
+	notified, notifyFailed := 0, 0
+	sendReminder := func(key, templateID string, vars map[string]string) {
+		if d.notify == nil {
+			return
+		}
+		// Per-process de-dup: a repeated trigger in the same process does
+		// not re-send the identical reminder (the WORM mirror still
+		// records every run).
+		d.dpReminderMu.Lock()
+		if d.dpReminderSent == nil {
+			d.dpReminderSent = map[string]bool{}
+		}
+		sent := d.dpReminderSent[key]
+		if !sent {
+			d.dpReminderSent[key] = true
+		}
+		d.dpReminderMu.Unlock()
+		if sent {
+			return
+		}
+		for _, t := range dpReminderTemplates {
+			d.notify.RegisterTemplate(t)
+		}
+		if _, err := d.notify.Send(tenant, templateID, dpOpsRecipient(), vars); err != nil {
+			notifyFailed++
+			log.Printf("member-svc: dp reminder notify %s (%s): %v", templateID, key, err)
+			return
+		}
+		notified++
+	}
+
+	returnEntries := []map[string]any{}
+	for _, a := range due {
+		overdue := a.Overdue(started)
+		templateID := "dp-audit-return-due"
+		if overdue {
+			templateID = "dp-audit-return-overdue"
+		}
+		d.audit.Append(audit.Record{
+			TenantID: tenant, Actor: "system", Action: "dataprotection.audit_return_reminder",
+			EntityType: "dp_audit_return", EntityID: a.ID,
+			After: map[string]any{
+				"year": a.Year, "due": a.DueDate(), "overdue": overdue,
+				"note": "GAID 2025 annual NDPC compliance audit return (due 31 March)",
+			},
+		})
+		sendReminder(fmt.Sprintf("%s|return|%d|%s", tenant, a.Year, a.DueDate().Format("2006-01-02")),
+			templateID, map[string]string{
+				"year": strconv.Itoa(a.Year), "due": a.DueDate().Format("2006-01-02"),
+				"ref": a.Ref, "tenant": tenant,
+			})
+		returnEntries = append(returnEntries, map[string]any{
+			"return_id": a.ID, "year": a.Year, "due": a.DueDate(), "overdue": overdue,
+		})
+	}
+	vaptEntries := []map[string]any{}
+	if vaptOverdue {
+		entry := map[string]any{"never_completed": vaptNever}
+		templateID := "dp-vapt-never-completed"
+		vars := map[string]string{"tenant": tenant}
+		if !vaptNever {
+			templateID = "dp-vapt-annual-overdue"
+			dueBy := lastVAPT.CompletedOn.AddDate(0, dataprotection.VAPTCadenceMonths, 0)
+			entry["engagement_id"] = lastVAPT.ID
+			entry["vendor"] = lastVAPT.Vendor
+			entry["last_completed"] = lastVAPT.CompletedOn
+			entry["cadence_due_by"] = dueBy
+			vars["engagement_id"] = lastVAPT.ID
+			vars["vendor"] = lastVAPT.Vendor
+			vars["last_completed"] = lastVAPT.CompletedOn.Format("2006-01-02")
+			vars["cadence_due_by"] = dueBy.Format("2006-01-02")
+		}
+		d.audit.Append(audit.Record{
+			TenantID: tenant, Actor: "system", Action: "dataprotection.vapt_annual_overdue",
+			EntityType: "dp_vapt", EntityID: lastVAPT.ID, After: entry,
+		})
+		sendReminder(tenant+"|vapt|"+lastVAPT.ID, templateID, vars)
+		vaptEntries = append(vaptEntries, entry)
+	}
+	d.writeJob(w, tenant, "dp-annual-reminder", started, map[string]any{
+		"as_of":                started,
+		"filing_year":          currentYear,
+		"returns_due_count":    len(due),
+		"returns_due":          returnEntries,
+		"vapt_overdue":         vaptOverdue,
+		"vapt_never_completed": vaptNever,
+		"vapt_flags":           vaptEntries,
+		"audit_mirrors":        len(due) + len(vaptEntries),
+		"notified":             notified,
+		"notify_failed":        notifyFailed,
+	})
+}
+
+// --- end Wave 13 Track C ---
+
+// ---------------------------------------------------------------------------
+// # --- Wave 13 Track F: annuity + autopay ---
+// C3 retirement-income marketplace: the daily PROGRAMMED-WITHDRAWAL
+// AUTOPAY calendar run. Due withdrawal schedules (ACTIVE, next_run_on <=
+// today) are paid through the retiree payout ledger pattern — one
+// double-entry posting per due run debiting the member's RSA liability
+// and crediting the tenant custody-cash asset (the same direction the
+// FCY withdrawal path posts: member debit / custody credit), anchored by
+// the deterministic reference autopay-cal:{schedule}|{yyyymm}. Schedule
+// state lives in internal/annuity (engine) + internal/store.AnnuityRepo
+// (db/migrations/0031_annuity.sql); the marketplace + self-service
+// routes live in routes_annuity.go.
+// ---------------------------------------------------------------------------
+
+// annuityEngine lazily builds the process-singleton annuity/withdrawal
+// engine (mirroring the autopayEngine pattern, which keeps the Wave-3
+// deps struct untouched). Postgres write-through attaches when
+// DATABASE_URL is set; the engine is in-memory otherwise (dev/test). The
+// routes (routes_annuity.go) share the same engine, and the DB is the
+// shared state between replicas — both Restore DB-wins.
+var (
+	annuityOnce sync.Once
+	annuityVal  *annuity.Engine
+)
+
+func annuityEngine() *annuity.Engine {
+	annuityOnce.Do(func() {
+		annuityVal = annuity.NewEngine()
+		if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
+			db, err := store.Open(context.Background(), dsn)
+			if err != nil {
+				log.Printf("member-svc: annuity store open failed (in-memory engine): %v", err)
+				return
+			}
+			annuityVal.AttachRepo(store.NewAnnuityRepo(db))
+			log.Printf("member-svc: annuity register persists to Postgres (0031_annuity)")
+		}
+	})
+	return annuityVal
+}
+
+// annuityEnsureRestored lazily rehydrates a tenant's quotes, schedules
+// and runs into the engine (idempotent per tenant; a restore failure
+// retries on the next touch — fail-loud in the logs, never silently
+// skipped).
+func annuityEnsureRestored(ctx context.Context, eng *annuity.Engine, tenant string) {
+	if eng.Restored(tenant) {
+		return
+	}
+	if err := eng.Restore(ctx, tenant); err != nil {
+		log.Printf("member-svc: annuity restore %s: %v", tenant, err)
+	}
+}
+
+// jobAutopayCalendarRun handles POST /api/v1/jobs/autopay-calendar-run —
+// the daily programmed-withdrawal autopay payout (cron
+// SCHED_AUTOPAY_CALENDAR, 06:53). For each due schedule (ACTIVE,
+// next_run_on <= today):
+//
+//  1. PREREQUISITES (fail-closed, platform gaps do NOT count toward the
+//     3-failure auto-pause — a platform data/config gap must never pause
+//     the retiree's mandate; mirrors the Track D RAIL_UNCONFIGURED
+//     policy): the member must exist in the registry, the member's RSA
+//     ledger account and the tenant custody-cash account must exist. A
+//     gap records the run FAILED with the gap reason and advances the
+//     calendar (missed days skip, never catch up).
+//  2. SIZING: FIXED_AMOUNT pays the fixed amount; PCT_BALANCE pays
+//     pct_mille per-mille of the live RSA balance (Schedule.AmountFor —
+//     the draw tracks a shrinking pot, never negative). A zero computed
+//     payout or a payout above the balance records FAILED
+//     INSUFFICIENT_FUNDS and DOES count toward the auto-pause threshold
+//     (an exhausted RSA needs member/staff action).
+//  3. POSTING: one double-entry payout entry per due run —
+//     Dr member-rsa:{member} / Cr custody-cash — reference
+//     autopay-cal:{schedule}|{yyyymm}, then MarkPaid (fail_count
+//     resets). The ledger reference is the idempotency anchor: a ref
+//     already in the journal (crash between Post and MarkPaid) marks the
+//     run PAID without re-posting.
+//
+// Idempotent re-run safe: RecordRun dedupes per schedule+due-date (the
+// PK is the double-payout guard) and due schedules are consumed
+// (calendar advanced), so a same-day replay is a no-op (skipped), never
+// a duplicate payout.
+func (d *deps) jobAutopayCalendarRun(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	eng := annuityEngine()
+	annuityEnsureRestored(r.Context(), eng, tenant)
+
+	balances := d.ledger.TrialBalance()
+	refs := ledgerReferences(d.ledger, "autopay-cal:")
+
+	due := eng.DueSchedules(tenant, started)
+	paid, failed, failedPlatform, skipped, autoPaused := 0, 0, 0, 0, 0
+	runs := []map[string]any{}
+	for _, s := range due {
+		runOn := s.NextRunOn
+		entry := map[string]any{
+			"schedule_id": s.ID, "member_id": s.MemberID, "kind": s.Kind,
+			"run_on": runOn.Format("2006-01-02"),
+		}
+		// Phase 1: prerequisites. Platform gaps record FAILED without
+		// counting toward auto-pause; the calendar advances regardless
+		// (missed days skip, never catch up).
+		gap := ""
+		if _, ok := d.members.Person(s.MemberID); !ok {
+			gap = "MEMBER_NOT_FOUND: member " + s.MemberID + " not in the registry"
+		} else if _, ok := balances[rsaAccount(s.MemberID)]; !ok {
+			gap = "PAYOUT_ACCOUNT_MISSING: no RSA ledger account for member " + s.MemberID
+		} else if _, ok := balances["custody-cash"]; !ok {
+			gap = "CUSTODY_ACCOUNT_MISSING: tenant custody-cash account is not open"
+		}
+		if gap != "" {
+			run, created, err := eng.RecordRun(tenant, s.ID, runOn, s.AmountFor(0))
+			if err != nil {
+				httpsrv.WriteError(w, http.StatusInternalServerError, "AUTOPAY_CAL_RUN_FAILED", err)
+				return
+			}
+			if !created {
+				skipped++ // replay of a crashed/retried tick
+				continue
+			}
+			if _, _, merr := eng.MarkFailed(tenant, s.ID, runOn, started, gap, false); merr != nil {
+				log.Printf("member-svc: autopay-cal mark-failed %s: %v", run.LedgerRef, merr)
+			}
+			if _, aerr := eng.AdvanceNextRun(tenant, s.ID, started); aerr != nil {
+				log.Printf("member-svc: autopay-cal advance %s: %v", s.ID, aerr)
+			}
+			entry["status"] = string(annuity.RunFailed)
+			entry["failure_reason"] = gap
+			entry["amount_kobo"] = int64(run.AmountKobo)
+			entry["ledger_ref"] = run.LedgerRef
+			failedPlatform++
+			runs = append(runs, entry)
+			continue
+		}
+		// Phase 2: sizing against the live RSA balance.
+		balance := balances[rsaAccount(s.MemberID)]
+		amount := s.AmountFor(balance)
+		run, created, err := eng.RecordRun(tenant, s.ID, runOn, amount)
+		if err != nil {
+			httpsrv.WriteError(w, http.StatusInternalServerError, "AUTOPAY_CAL_RUN_FAILED", err)
+			return
+		}
+		if !created {
+			skipped++ // idempotent replay of a crashed/retried tick
+			continue
+		}
+		// Advance the calendar regardless of the payout outcome below:
+		// missed days are skipped, never caught up — and a crash after
+		// this point never re-pays the same due date.
+		if _, err := eng.AdvanceNextRun(tenant, s.ID, started); err != nil {
+			httpsrv.WriteError(w, http.StatusInternalServerError, "AUTOPAY_CAL_ADVANCE_FAILED", err)
+			return
+		}
+		entry["amount_kobo"] = int64(amount)
+		entry["ledger_ref"] = run.LedgerRef
+		entry["balance_kobo"] = int64(balance)
+		// A zero computed payout or a payout above the balance is a
+		// MEMBER-side failure and counts toward the auto-pause threshold.
+		if amount <= 0 || amount > balance {
+			reason := "INSUFFICIENT_FUNDS: computed payout " + strconv.FormatInt(int64(amount), 10) +
+				" kobo against RSA balance " + strconv.FormatInt(int64(balance), 10) + " kobo"
+			_, upd, merr := eng.MarkFailed(tenant, s.ID, runOn, started, reason, true)
+			if merr != nil {
+				log.Printf("member-svc: autopay-cal mark-failed %s: %v", run.LedgerRef, merr)
+			}
+			entry["status"] = string(annuity.RunFailed)
+			entry["failure_reason"] = reason
+			if upd.Status == annuity.SchedulePaused {
+				autoPaused++
+				entry["auto_paused"] = true
+			}
+			failed++
+			runs = append(runs, entry)
+			continue
+		}
+		// Phase 3: the payout posting. Crash recovery: the reference is
+		// already in the journal — mark PAID, never re-post.
+		if refs[run.LedgerRef] {
+			if _, _, merr := eng.MarkPaid(tenant, s.ID, runOn, started); merr != nil {
+				log.Printf("member-svc: autopay-cal mark-paid %s: %v", run.LedgerRef, merr)
+			}
+			entry["status"] = string(annuity.RunPaid)
+			entry["recovered"] = true
+			paid++
+			runs = append(runs, entry)
+			continue
+		}
+		_, perr := d.ledger.Post(tenant, "autopay calendar payout "+s.ID+" "+run.Period, run.LedgerRef,
+			[]ledger.Posting{
+				{AccountID: rsaAccount(s.MemberID), Debit: amount},
+				{AccountID: "custody-cash", Credit: amount},
+			})
+		if perr != nil {
+			// A mid-flight account disappearance is a platform gap (never
+			// counted); any other posting failure is counted.
+			counted := true
+			if errors.Is(perr, ledger.ErrNoAccount) {
+				counted = false
+			}
+			reason := perr.Error()
+			_, upd, merr := eng.MarkFailed(tenant, s.ID, runOn, started, reason, counted)
+			if merr != nil {
+				log.Printf("member-svc: autopay-cal mark-failed %s: %v", run.LedgerRef, merr)
+			}
+			entry["status"] = string(annuity.RunFailed)
+			entry["failure_reason"] = reason
+			if counted {
+				failed++
+				if upd.Status == annuity.SchedulePaused {
+					autoPaused++
+					entry["auto_paused"] = true
+				}
+			} else {
+				failedPlatform++
+			}
+			runs = append(runs, entry)
+			continue
+		}
+		if _, _, merr := eng.MarkPaid(tenant, s.ID, runOn, started); merr != nil {
+			log.Printf("member-svc: autopay-cal mark-paid %s: %v", run.LedgerRef, merr)
+		}
+		// The account just paid out: keep the in-tick balance snapshot
+		// honest for any later schedule on the same RSA.
+		balances[rsaAccount(s.MemberID)] = balance - amount
+		balances["custody-cash"] -= amount
+		entry["status"] = string(annuity.RunPaid)
+		paid++
+		runs = append(runs, entry)
+		d.audit.Append(audit.Record{TenantID: tenant, Actor: "scheduler",
+			Action: "annuity.autopay_payout", EntityType: "withdrawal_schedule_run", EntityID: run.LedgerRef,
+			After: map[string]any{
+				"schedule_id": s.ID, "member_id": s.MemberID, "kind": s.Kind,
+				"amount_kobo": int64(amount), "bank_ref": s.BankRef,
+				"run_on": runOn.Format("2006-01-02"),
+			}})
+	}
+	d.writeJob(w, tenant, "autopay-calendar-run", started, map[string]any{
+		"as_of":           started,
+		"schedules_due":   len(due),
+		"paid":            paid,
+		"failed":          failed,
+		"failed_platform": failedPlatform,
+		"auto_paused":     autoPaused,
+		"skipped":         skipped,
+		"runs":            runs,
+	})
+}
+
+// --- end Wave 13 Track F: annuity + autopay ---

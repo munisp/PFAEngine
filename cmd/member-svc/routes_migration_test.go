@@ -1,0 +1,228 @@
+package main
+
+// # --- Wave 13 Track E: migration + benefits SLA ---
+//
+// Route tests (light): staff gating, the batch lifecycle with
+// dual-controlled apply, the dual-running mapping lookup, the
+// dual-controlled merge decision flow with its ledger instruction, and
+// the read-computed benefits-SLA report. Engine math and the Postgres
+// repo live in internal/migration, internal/benefit and internal/store
+// tests.
+
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+)
+
+var (
+	staffAliceHdr = map[string]string{"X-Actor-Role": "STAFF", "X-Actor": "alice"}
+	staffBobHdr   = map[string]string{"X-Actor-Role": "STAFF", "X-Actor": "bob"}
+)
+
+// createMigBatch opens a batch as alice and returns its id.
+func createMigBatch(t *testing.T, h http.Handler) string {
+	t.Helper()
+	rr := doHdr(t, h, http.MethodPost, "/api/v1/migration/batches", "t1",
+		`{"source_system":"TRUSTFUND-LEGACY","label":"Q3 book"}`, staffAliceHdr)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("create batch code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	var out struct {
+		Batch struct {
+			ID string `json:"id"`
+		} `json:"batch"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out.Batch.ID
+}
+
+func TestMigrationBatchRouteFlow(t *testing.T) {
+	h := newTestDeps().handler()
+
+	// Members are gated out: staff only.
+	if rr := doHdr(t, h, http.MethodPost, "/api/v1/migration/batches", "t1",
+		`{"source_system":"X"}`, map[string]string{"X-Actor": "m-1"}); rr.Code != http.StatusForbidden {
+		t.Fatalf("member code = %d, want 403", rr.Code)
+	}
+
+	batchID := createMigBatch(t, h)
+
+	// Stage rows; an invalid row rejects the whole submission (422).
+	rr := doHdr(t, h, http.MethodPost, "/api/v1/migration/batches/"+batchID+"/rows", "t1",
+		`{"rows":[{"source_ref":"TF-1","member_id":"m-1"},{"source_ref":"TF-2"}]}`, staffAliceHdr)
+	if rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid rows code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	// Valid block stages; replay of a ref is an idempotent duplicate.
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/batches/"+batchID+"/rows", "t1",
+		`{"rows":[{"source_ref":"TF-1","member_id":"m-1","rsa_pin":"PEN100"},{"source_ref":"TF-2","member_id":"m-2"}]}`, staffAliceHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("rows code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/batches/"+batchID+"/rows", "t1",
+		`{"rows":[{"source_ref":"TF-1","member_id":"m-1"}]}`, staffAliceHdr)
+	var addOut struct {
+		Added      int `json:"added"`
+		Duplicates int `json:"duplicates"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &addOut); err != nil {
+		t.Fatal(err)
+	}
+	if addOut.Added != 0 || addOut.Duplicates != 1 {
+		t.Fatalf("replay = %+v", addOut)
+	}
+
+	// Mapping is invisible before apply (dual-running: APPLIED only).
+	rr = doHdr(t, h, http.MethodGet, "/api/v1/migration/map?source_ref=TF-1", "t1", "", staffAliceHdr)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("pre-apply lookup code = %d, want 404", rr.Code)
+	}
+
+	// Dual control: the creator cannot apply their own batch.
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/batches/"+batchID+"/apply", "t1", `{}`, staffAliceHdr)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("creator apply code = %d (%s), want 403", rr.Code, rr.Body.String())
+	}
+	// A different staff actor applies.
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/batches/"+batchID+"/apply", "t1", `{}`, staffBobHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("apply code = %d (%s)", rr.Code, rr.Body.String())
+	}
+
+	// The dual-running lookup now resolves source_ref -> member/RSA.
+	rr = doHdr(t, h, http.MethodGet, "/api/v1/migration/map?source_ref=TF-1", "t1", "", staffAliceHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("lookup code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	var mapOut struct {
+		Mapping struct {
+			MemberID string `json:"member_id"`
+			RSAPIN   string `json:"rsa_pin"`
+			Status   string `json:"row_status"`
+		} `json:"mapping"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &mapOut); err != nil {
+		t.Fatal(err)
+	}
+	if mapOut.Mapping.MemberID != "m-1" || mapOut.Mapping.RSAPIN != "PEN100" || mapOut.Mapping.Status != "APPLIED" {
+		t.Fatalf("mapping = %+v", mapOut.Mapping)
+	}
+}
+
+func TestMigrationMergeRouteFlow(t *testing.T) {
+	h := newTestDeps().handler()
+
+	rr := doHdr(t, h, http.MethodPost, "/api/v1/migration/merges", "t1",
+		`{"primary_rsa":"PEN100","duplicate_rsa":"PEN100-DUP"}`, staffAliceHdr)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("propose code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	var propOut struct {
+		Merge struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		} `json:"merge"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &propOut); err != nil {
+		t.Fatal(err)
+	}
+	mergeID := propOut.Merge.ID
+	if propOut.Merge.Status != "PROPOSED" {
+		t.Fatalf("merge = %+v", propOut.Merge)
+	}
+
+	// One active merge per duplicate RSA.
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges", "t1",
+		`{"primary_rsa":"PEN200","duplicate_rsa":"PEN100-DUP"}`, staffBobHdr)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("second active merge code = %d, want 409", rr.Code)
+	}
+	// Dual control: proposer cannot approve.
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges/"+mergeID+"/approve", "t1", `{}`, staffAliceHdr)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("self-approve code = %d, want 403", rr.Code)
+	}
+	// Execute before approve is a conflict.
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges/"+mergeID+"/execute", "t1", `{}`, staffBobHdr)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("pre-approve execute code = %d, want 409", rr.Code)
+	}
+	// Approve then execute: the ledger instruction comes back.
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges/"+mergeID+"/approve", "t1", `{}`, staffBobHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("approve code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/migration/merges/"+mergeID+"/execute", "t1", `{}`, staffBobHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("execute code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	var execOut struct {
+		Merge struct {
+			Status    string `json:"status"`
+			LedgerRef string `json:"ledger_ref"`
+		} `json:"merge"`
+		Instruction struct {
+			Ref          string `json:"ref"`
+			PrimaryRSA   string `json:"primary_rsa"`
+			DuplicateRSA string `json:"duplicate_rsa"`
+		} `json:"instruction"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &execOut); err != nil {
+		t.Fatal(err)
+	}
+	wantRef := "RSAMERGE:t1:" + mergeID
+	if execOut.Merge.Status != "EXECUTED" || execOut.Merge.LedgerRef != wantRef ||
+		execOut.Instruction.Ref != wantRef ||
+		execOut.Instruction.PrimaryRSA != "PEN100" ||
+		execOut.Instruction.DuplicateRSA != "PEN100-DUP" {
+		t.Fatalf("execute = %+v", execOut)
+	}
+	// List reflects the decision.
+	rr = doHdr(t, h, http.MethodGet, "/api/v1/migration/merges", "t1", "", staffAliceHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("list code = %d", rr.Code)
+	}
+}
+
+func TestBenefitsSLAReportRoute(t *testing.T) {
+	h := newTestDeps().handler()
+
+	// Members are gated out: staff only.
+	if rr := doHdr(t, h, http.MethodGet, "/api/v1/reports/benefits-sla", "t1", "",
+		map[string]string{"X-Actor": "m-1"}); rr.Code != http.StatusForbidden {
+		t.Fatalf("member code = %d, want 403", rr.Code)
+	}
+	// Empty register: zero report (no snapshot store in tests).
+	rr := doHdr(t, h, http.MethodGet, "/api/v1/reports/benefits-sla?period=2026-11", "t1", "", staffAliceHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("report code = %d (%s)", rr.Code, rr.Body.String())
+	}
+	var rep struct {
+		Period        string  `json:"period"`
+		SLAHours      int     `json:"sla_hours"`
+		ClaimsDecided int     `json:"claims_decided"`
+		WithinSLA     int     `json:"within_48h"`
+		Pct           float64 `json:"pct"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if rep.Period != "2026-11" || rep.SLAHours != 48 || rep.ClaimsDecided != 0 || rep.WithinSLA != 0 {
+		t.Fatalf("report = %+v", rep)
+	}
+	// Bad period shape → 400.
+	rr = doHdr(t, h, http.MethodGet, "/api/v1/reports/benefits-sla?period=2026-13", "t1", "", staffAliceHdr)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("bad period code = %d, want 400", rr.Code)
+	}
+	// Default period (current month, UTC) is accepted.
+	rr = doHdr(t, h, http.MethodGet, "/api/v1/reports/benefits-sla", "t1", "", staffAliceHdr)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("default period code = %d", rr.Code)
+	}
+}
+
+// # --- end Wave 13 Track E ---

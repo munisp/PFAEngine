@@ -288,7 +288,18 @@ func (d *deps) activate(ctx context.Context, tenant string, c *onboarding.Case, 
 		// Wave 9 (G1 follow-up): open via micropension.Open so the Sep-2025
 		// contingent-access seasoning clock anchors at ACCOUNT OPENING
 		// (3 months), not the first contribution.
-		d.micro[person.ID] = micropension.Open(time.Now().UTC())
+		// --- Wave 13 Track B: PPP + child RSA ---
+		// Carry the configured contingent split (PPP_CONTINGENT_PCT; see
+		// the 40/60-vs-50/50 gazette conflict on micropension.ContingentPct)
+		// and the owner ID so withdrawal SLA records mint global IDs.
+		acct, splitErr := micropension.OpenWithSplit(time.Now().UTC(), d.microContingentPct())
+		if splitErr != nil {
+			// Unreachable: microContingentPct is validated 0–100 at boot.
+			log.Printf("member-svc: PPP split %d rejected: %v", d.microContingentPct(), splitErr)
+			acct = micropension.Open(time.Now().UTC())
+		}
+		acct.OwnerID = person.ID
+		d.micro[person.ID] = acct
 		d.microMu.Unlock()
 		d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "micropension.account.opened",
 			EntityType: "micropension_account", EntityID: person.ID,

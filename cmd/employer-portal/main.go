@@ -280,6 +280,14 @@ func main() {
 	}
 	// --- end Wave 12 Track A ---
 
+	// --- Wave 13 Track G: penalty settlement + PCC pack.pdf ---
+	// PRA s.11 penalty settlement (penalties.go: POST
+	// /v1/employers/{id}/penalties/settle, WORM entries through
+	// store.LedgerRepo; the Wave-12 arrears source nets the credits).
+	// The pack.pdf route mounts inside registerPCCRoutes (pccpdf.go).
+	registerPenaltySettle(mux)
+	// --- end Wave 13 Track G ---
+
 	appx.Serve("employer-portal", appx.Env("PORT", "8091"), appx.TenantMiddleware(mux))
 }
 

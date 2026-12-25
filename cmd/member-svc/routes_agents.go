@@ -25,15 +25,21 @@ import (
 // one KPI activity (CONTRIBUTION / CONTINGENCY_WITHDRAWAL / ENROLMENT
 // attribution link) on the agent's book. Idempotent by ref: a repeat
 // POST with a ref already recorded returns the original row.
+// Wave 13 (Track G, C5): the body may carry an optional insurance-bundle
+// attachment (bundle_code + bundle_premium_kobo — the Awabah partner
+// product code and premium share); it is activity metadata and never
+// changes the KPI observation.
 func (d *deps) agentsRecordActivity(w http.ResponseWriter, r *http.Request) {
 	if !requireStaff(w, r) {
 		return
 	}
 	var in struct {
-		MemberID   string     `json:"member_id"`
-		Kind       string     `json:"kind"`
-		AmountKobo money.Kobo `json:"amount_kobo"`
-		Ref        string     `json:"ref"`
+		MemberID          string     `json:"member_id"`
+		Kind              string     `json:"kind"`
+		AmountKobo        money.Kobo `json:"amount_kobo"`
+		Ref               string     `json:"ref"`
+		BundleCode        string     `json:"bundle_code"`
+		BundlePremiumKobo money.Kobo `json:"bundle_premium_kobo"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
@@ -44,8 +50,9 @@ func (d *deps) agentsRecordActivity(w http.ResponseWriter, r *http.Request) {
 			errors.New("kind is required"))
 		return
 	}
-	a, err := d.agents.RecordActivity(httpsrv.TenantOf(r), r.PathValue("id"),
-		in.MemberID, agents.ActivityKind(strings.ToUpper(in.Kind)), in.AmountKobo, in.Ref, time.Now())
+	a, err := d.agents.RecordActivityWithBundle(httpsrv.TenantOf(r), r.PathValue("id"),
+		in.MemberID, agents.ActivityKind(strings.ToUpper(in.Kind)), in.AmountKobo, in.Ref,
+		agents.Bundle{Code: in.BundleCode, PremiumKobo: in.BundlePremiumKobo}, time.Now())
 	if err != nil {
 		httpsrv.WriteError(w, http.StatusUnprocessableEntity, "AGENTS_REJECTED", err)
 		return

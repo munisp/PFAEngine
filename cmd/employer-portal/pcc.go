@@ -20,7 +20,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net/http"
 	"strings"
@@ -28,7 +27,6 @@ import (
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/grouplife"
-	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/pcc"
 	"github.com/munisp/pfaengine/internal/store"
 )
@@ -51,43 +49,25 @@ func (a groupLifeCheckerAdapter) GroupLifeValid(_ context.Context, tenantID, emp
 // ledgerArrearsSource implements pcc.ArrearsSource over the shared ledger
 // journal: each accrued PRA s.11 late-remittance penalty charge is one
 // ledger_entry (ref penalty:{tenant}|{employer}|{period}|m{n}) whose debit
-// sits on the employer's penalty-receivable account. Outstanding = accrued
-// debits (no penalty-settlement flow exists yet — accrued IS outstanding).
+// sits on the employer's penalty-receivable account. Wave 13 (Track G):
+// outstanding = accrued debits NET of penalty-settlement credits
+// (penalty-settle:{tenant}|{employer}|{period}|m{n} entries posted by
+// POST /v1/employers/{id}/penalties/settle), so the pack shows true
+// outstanding — a settled charge stops blocking issuance. The netting is
+// shared with the settle handler (penalties.go,
+// outstandingPenaltyCharges).
 type ledgerArrearsSource struct{ db *store.DB }
 
 func (s ledgerArrearsSource) OutstandingArrears(ctx context.Context, tenantID, employerID string, _ time.Time) ([]pcc.ArrearsPosition, error) {
-	if s.db == nil {
-		return nil, nil
-	}
-	prefix := "penalty:" + tenantID + "|" + employerID + "|%"
-	var out []pcc.ArrearsPosition
-	err := s.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `
-			SELECT e.reference, COALESCE(SUM(p.debit_kobo), 0)
-			FROM ledger_entry e
-			JOIN ledger_posting p ON p.entry_id = e.id
-			WHERE e.tenant_id = $1 AND e.reference LIKE $2 AND p.debit_kobo > 0
-			GROUP BY e.reference`, tenantID, prefix)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var pos pcc.ArrearsPosition
-			var debit int64
-			if err := rows.Scan(&pos.Reference, &debit); err != nil {
-				return err
-			}
-			if parts := strings.Split(pos.Reference, "|"); len(parts) >= 3 {
-				pos.Period = parts[2]
-			}
-			pos.Outstanding = money.Kobo(debit)
-			out = append(out, pos)
-		}
-		return rows.Err()
-	})
+	charges, err := outstandingPenaltyCharges(ctx, s.db, tenantID, employerID)
 	if err != nil {
 		return nil, err
+	}
+	var out []pcc.ArrearsPosition
+	for _, c := range charges {
+		out = append(out, pcc.ArrearsPosition{
+			Reference: c.Ref, Period: c.Period, Outstanding: c.Outstanding,
+		})
 	}
 	return out, nil
 }
@@ -196,6 +176,10 @@ func registerPCCRoutes(mux *http.ServeMux) {
 		pccRestore(r.Context(), tenant)
 		appx.JSON(w, 200, map[string]any{"applications": pccEngine.List(tenant, emp.ID)})
 	})
+
+	// Wave 13 Track G: rendered PDF download of the evidence pack
+	// (handler + hand-rolled renderer in pccpdf.go).
+	mux.HandleFunc("GET /v1/employers/{id}/pcc/applications/{appId}/pack.pdf", pccPackPDF)
 
 	// (Re)generate the evidence pack: recomputes contributions_clear from
 	// outstanding penalty arrears and group_life_valid via the

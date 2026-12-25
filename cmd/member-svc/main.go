@@ -33,6 +33,9 @@ import (
 	"github.com/munisp/pfaengine/internal/claimsfast"
 	"github.com/munisp/pfaengine/internal/contribution"
 	"github.com/munisp/pfaengine/internal/crm"
+	// --- Wave 13 Track C: NDPA + VAPT ---
+	"github.com/munisp/pfaengine/internal/dataprotection"
+	// --- end Wave 13 Track C ---
 	"github.com/munisp/pfaengine/internal/diaspora"
 	"github.com/munisp/pfaengine/internal/disclosure"
 	"github.com/munisp/pfaengine/internal/docslib"
@@ -41,6 +44,9 @@ import (
 	"github.com/munisp/pfaengine/internal/embedded"
 	"github.com/munisp/pfaengine/internal/escalation"
 	"github.com/munisp/pfaengine/internal/esg"
+	// --- Wave 13 Track A: e-sign ---
+	"github.com/munisp/pfaengine/internal/esign"
+	// --- end Wave 13 Track A: e-sign ---
 	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/fcy"
 	"github.com/munisp/pfaengine/internal/fraud"
@@ -57,6 +63,9 @@ import (
 	"github.com/munisp/pfaengine/internal/liveness"
 	"github.com/munisp/pfaengine/internal/member"
 	"github.com/munisp/pfaengine/internal/micropension"
+	// --- Wave 13 Track E: migration + benefits SLA ---
+	"github.com/munisp/pfaengine/internal/migration"
+	// --- end Wave 13 Track E ---
 	"github.com/munisp/pfaengine/internal/mlscore"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/mortgage"
@@ -108,6 +117,14 @@ type deps struct {
 	onbPayloads map[string]onboardPayload
 	microMu     sync.Mutex
 	micro       map[string]*micropension.Account
+	// --- Wave 13 Track B: PPP + child RSA ---
+	// microSplitPct is the PPP contingent split override from
+	// PPP_CONTINGENT_PCT (nil = engine default 50; see the 40/60-vs-50/50
+	// gazette conflict note on micropension.ContingentPct — ops must
+	// confirm). microRepo persists the 24h contingent-withdrawal payout
+	// SLA rows (nil unless DATABASE_URL is set).
+	microSplitPct *int
+	microRepo     *store.MicropensionRepo
 	// Tranche 15a: MPG (₦52,500 minimum pension guarantee, PRA s.84) +
 	// PPF contribution ledger. mpgRepo is nil unless DATABASE_URL is set;
 	// mpgAssess caches assessments for the in-memory read path.
@@ -206,6 +223,48 @@ type deps struct {
 	// only in tests that never exercise the campaign — the route fails
 	// closed with 503 NOTIFY_UNCONFIGURED.
 	notify *notify.Service
+	// --- Wave 13 Track A: e-sign ---
+	// Digital agreement execution (PenCom/INSP/CIR/Surv/2026/927):
+	// OTP-gated signing sessions + hash-chained document freeze ledger.
+	// esignRepo is nil unless DATABASE_URL is set (in-memory fallback).
+	esign     *esign.Engine
+	esignRepo *store.ESignRepo
+	// --- end Wave 13 Track A: e-sign ---
+	// --- Wave 13 Track C: NDPA + VAPT ---
+	// dp is the NDPA 2023 + GAID 2025 data-protection register and the
+	// PenCom Revised ICT Guidelines VAPT evidence pack
+	// (internal/dataprotection); dpRepo is its Postgres write-through
+	// (nil unless DATABASE_URL is set). pencas is the PenCas unified-
+	// platform client for the R3 delegated functions (employer-code
+	// generation, multiple-PIN + manual-NIN resolution); nil when
+	// PENCAS_URL/PENCAS_KEY are unset — the routes then fail closed with
+	// 503 RAIL_UNCONFIGURED like the other PenCom rails.
+	dp     *dataprotection.Engine
+	dpRepo *store.DPRepo
+	pencas *pencomrails.PenCasClient
+	// dpMu/dpFallback back the dpEngine() accessor's lazy in-memory
+	// fallback for tests that build deps without the Wave-13 wiring.
+	dpMu       sync.Mutex
+	dpFallback *dataprotection.Engine
+	// dpReminderMu/dpReminderSent de-duplicate the annual reminder job's
+	// ops notifications per (tenant, kind, entity, due) per process (the
+	// WORM audit mirror still records every run).
+	dpReminderMu   sync.Mutex
+	dpReminderSent map[string]bool
+	// --- end Wave 13 Track C ---
+	// --- Wave 13 Track E: migration + benefits SLA ---
+	// mig is the M&A book-migration suite engine (internal/migration):
+	// batches, dual-running source->platform mapping, dual-controlled RSA
+	// merge decisions. migRepo is its Postgres write-through (nil unless
+	// DATABASE_URL is set; in-memory fallback otherwise). The benefits
+	// SLA report reads the benefit-claim snapshots via snapRepo (above).
+	mig     *migration.Engine
+	migRepo *store.MigrationRepo
+	// migMu/migFallback back the migEngine() accessor's lazy in-memory
+	// fallback for tests that build deps without the Wave-13 wiring.
+	migMu       sync.Mutex
+	migFallback *migration.Engine
+	// --- end Wave 13 Track E ---
 }
 
 func mlClientFromEnv() *mlscore.Client {
@@ -251,10 +310,19 @@ func main() {
 	var agentRepo *store.AgentRepo
 	var caseRepo *store.CaseRepo
 	var snapRepo *store.SnapshotRepo
+	// --- Wave 13 Track C: NDPA + VAPT ---
+	var dpRepo *store.DPRepo
+	// --- end Wave 13 Track C ---
 	var ledgerRepo *store.LedgerRepo
 	var ledgerAcctRepo *store.LedgerAccountRepo
 	var memberRepo *store.MemberRepo
 	var instantRepo *store.InstantRepo
+	// --- Wave 13 Track B: PPP + child RSA ---
+	var microRepo *store.MicropensionRepo
+	// --- end Wave 13 Track B ---
+	// --- Wave 13 Track E: migration + benefits SLA ---
+	var migRepo *store.MigrationRepo
+	// --- end Wave 13 Track E ---
 	var geoDB *store.DB
 	var authStore authn.AccountStore = authn.NewMemStore()
 	if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
@@ -283,16 +351,40 @@ func main() {
 		agentRepo = store.NewAgentRepo(db)
 		caseRepo = store.NewCaseRepo(db)
 		snapRepo = store.NewSnapshotRepo(db)
+		// --- Wave 13 Track C: NDPA + VAPT ---
+		dpRepo = store.NewDPRepo(db)
+		// --- end Wave 13 Track C ---
+		// --- Wave 13 Track E: migration + benefits SLA ---
+		migRepo = store.NewMigrationRepo(db)
+		// --- end Wave 13 Track E ---
 		ledgerRepo = store.NewLedgerRepo(db)
 		ledgerAcctRepo = store.NewLedgerAccountRepo(db)
 		memberRepo = store.NewMemberRepo(db)
 		instantRepo = store.NewInstantRepo(db)
+		// --- Wave 13 Track B: PPP + child RSA ---
+		microRepo = store.NewMicropensionRepo(db)
+		// --- end Wave 13 Track B ---
 		// Wave 6: audit hash chain writes through to the durable WORM
 		// audit_event table (fork-safe per-tenant serialization).
 		audit.OnError = func(err error) { log.Printf("member-svc: audit write-through: %v", err) }
 		aud.AttachRepo(store.NewAuditRepo(db))
 		persist.OnError = func(err error) { log.Printf("member-svc: snapshot persist: %v", err) }
 		log.Printf("member-svc: DATABASE_URL set — onboarding + prefs + mpg + pencare + invmandate + innovations + casemgmt + engine snapshots persist to Postgres")
+	}
+	// --- Wave 13 Track B: PPP + child RSA ---
+	// PPP contingent/retirement split (REGULATORY CONFLICT, Oct 2026): a
+	// law-firm summary of the Sep-2025 PPP Guidelines gives 50/50
+	// (implemented Wave 8, still the default), while PenCom officials
+	// describe 40/60 — the gazette is unverified and OPS MUST CONFIRM the
+	// ratio before go-live. PPP_CONTINGENT_PCT (0–100) overrides the
+	// contingent share for every PPP account opened from here on;
+	// retirement is always the exact remainder. An out-of-range value
+	// fails safe to the default with a loud warning.
+	microSplitPct := pppContingentPctFromEnv()
+	if microSplitPct != nil {
+		log.Printf("member-svc: PPP contingent split override active: %d%% contingent / %d%% retirement (PPP_CONTINGENT_PCT; 40/60-vs-50/50 gazette conflict — ops must confirm)", *microSplitPct, 100-*microSplitPct)
+	} else {
+		log.Printf("member-svc: PPP contingent split at default: %d%% contingent / %d%% retirement (set PPP_CONTINGENT_PCT to override; 40/60-vs-50/50 gazette conflict — ops must confirm)", micropension.ContingentPct, micropension.RetirementPct)
 	}
 	mpgEngine := mpg.NewEngine()
 	literacyEngine := literacy.NewEngine() // Seed() runs after sink attach/restore
@@ -315,19 +407,22 @@ func main() {
 		log.Printf("member-svc: live vendors: %s", strings.Join(ven.Summary(), ", "))
 	}
 	d := &deps{
-		kyc:            kyc.NewService(salt, kycProviders...),
-		members:        member.NewRegistry(),
-		ledger:         ledger.New(),
-		recon:          recon.NewEngine(),
-		audit:          aud,
-		authn:          authn.NewServiceWithStore(signingSecret, authStore),
-		devMode:        devMode,
-		retirees:       retiree.NewRegister(),
-		prefs:          prefs.NewPersistentStore(prefs.NewStore(), prefsRepo),
-		alive:          newAliveTracker(),
-		onb:            onboarding.NewPersistentStore(onboarding.NewStore(aud), onbRepo),
-		onbPayloads:    map[string]onboardPayload{},
-		micro:          map[string]*micropension.Account{},
+		kyc:         kyc.NewService(salt, kycProviders...),
+		members:     member.NewRegistry(),
+		ledger:      ledger.New(),
+		recon:       recon.NewEngine(),
+		audit:       aud,
+		authn:       authn.NewServiceWithStore(signingSecret, authStore),
+		devMode:     devMode,
+		retirees:    retiree.NewRegister(),
+		prefs:       prefs.NewPersistentStore(prefs.NewStore(), prefsRepo),
+		alive:       newAliveTracker(),
+		onb:         onboarding.NewPersistentStore(onboarding.NewStore(aud), onbRepo),
+		onbPayloads: map[string]onboardPayload{},
+		micro:       map[string]*micropension.Account{},
+		// --- Wave 13 Track B: PPP + child RSA ---
+		microSplitPct:  microSplitPct,
+		microRepo:      microRepo,
 		mpgEngine:      mpgEngine,
 		mpgRepo:        mpgRepo,
 		pencare:        pencare.NewEngine(mpgEngine.Floor().Minimum),
@@ -360,6 +455,30 @@ func main() {
 		caseRepo:       caseRepo,
 	}
 	d.crm = crm.New(caseEngine, d.memberFacts)
+
+	// --- Wave 13 Track C: NDPA + VAPT ---
+	// NDPA 2023 + GAID 2025 data-protection register + PenCom Revised ICT
+	// Guidelines VAPT evidence pack (internal/dataprotection). Every engine
+	// state change mirrors into the WORM audit chain via the audit hook;
+	// the Postgres write-through + boot restore are wired below with the
+	// other repo-backed engines (dpRepo is nil without DATABASE_URL).
+	d.dp = dataprotection.NewEngine()
+	d.dpRepo = dpRepo
+	d.dp.SetAuditHook(func(ev dataprotection.AuditEvent) {
+		aud.Append(audit.Record{
+			TenantID: ev.TenantID, Actor: ev.Actor, Action: ev.Action,
+			EntityType: ev.EntityType, EntityID: ev.EntityID, After: ev.After,
+		})
+	})
+	// R3 PenCas delegated functions (employer-code generation,
+	// multiple-PIN + manual-NIN resolution): env-configured; absent
+	// credentials leave a nil client and the routes fail closed with 503
+	// RAIL_UNCONFIGURED like the other PenCom rails.
+	if pc, perr := pencomrails.NewPenCasFromEnv(); perr == nil {
+		d.pencas = pc
+		log.Printf("member-svc: pencom rails: PenCas configured (R3 delegated functions)")
+	}
+	// --- end Wave 13 Track C ---
 
 	// Tranche 21/22 wiring: regulatory-surface + eKYC/KYB engines.
 	d.docslib = docslib.New()
@@ -445,6 +564,42 @@ func main() {
 	// Geospatial: PostGIS KNN when Postgres is up, in-memory haversine else.
 	d.geo = geo.New(d.branch, geoDB)
 
+	// --- Wave 13 Track A: e-sign ---
+	// Digital agreement execution (R1 PenCom digitalisation circular):
+	// OTP-gated signing sessions + executed-document freeze chain. The
+	// wiring is self-contained: the engine takes the docupload+blobstore
+	// DocumentSource adapter and the fail-closed OTP seam (routes_esign.go
+	// — notify service when wired, dev mock under AUTH_DEV_MODE, nil =
+	// fail-closed otherwise); persistence uses its own store.Open pool
+	// (Wave-12 pattern) with a DB-wins per-tenant restore on boot.
+	{
+		d.esign = esign.New()
+		d.esign.SetAudit(aud)
+		d.esign.SetDocumentSource(esignDocumentSource{d: d})
+		d.esign.SetOTPSender(d.esignOTPSender())
+		if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
+			if edb, err := store.Open(context.Background(), dsn); err != nil {
+				log.Printf("member-svc: esign store open failed: %v — e-sign runs in-memory", err)
+			} else {
+				defer edb.Close()
+				d.esignRepo = store.NewESignRepo(edb)
+				d.esign.AttachRepo(d.esignRepo)
+				for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+					if t = strings.TrimSpace(t); t == "" {
+						continue
+					}
+					if err := d.esign.Restore(context.Background(), t); err != nil {
+						log.Printf("member-svc: esign restore %s: %v", t, err)
+					}
+				}
+				log.Printf("member-svc: e-sign sessions + document freeze chain persist to Postgres (esign_session, document_freeze)")
+			}
+		} else {
+			log.Printf("member-svc: DATABASE_URL unset — e-sign runs in-memory only")
+		}
+	}
+	// --- end Wave 13 Track A: e-sign ---
+
 	// Gap-5 persistence: attach the snapshot sink to every stateful engine
 	// and rehydrate from Postgres before any seeding runs (seeders are
 	// idempotent and skip codes/funds that restored state already has).
@@ -503,6 +658,47 @@ func main() {
 			}
 		}
 	}
+
+	// --- Wave 13 Track C: NDPA + VAPT ---
+	// Data-protection register (DPO, DPIA, processors, audit returns,
+	// breaches, VAPT engagements) writes through to Postgres and
+	// rehydrates on boot — DB-wins per entity (dataprotection.Engine.
+	// Restore), mirroring the agents/instant repo-backed pattern above.
+	if dpRepo != nil {
+		d.dp.AttachRepo(dpRepo)
+		for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+			if t = strings.TrimSpace(t); t == "" {
+				continue
+			}
+			if err := d.dp.Restore(context.Background(), t); err != nil {
+				log.Printf("member-svc: dataprotection restore %s: %v", t, err)
+			}
+		}
+	}
+	// --- end Wave 13 Track C ---
+
+	// --- Wave 13 Track E: migration + benefits SLA ---
+	// M&A book-migration suite (batches, dual-running mapping,
+	// dual-controlled RSA merge decisions): Postgres write-through + boot
+	// restore — DB-wins per entity (migration.Engine.Restore), mirroring
+	// the dataprotection repo-backed pattern above. The benefits-SLA
+	// report needs no wiring: it is read-computed over the benefit-claim
+	// snapshots via snapRepo.
+	d.mig = migration.NewEngine()
+	d.migRepo = migRepo
+	if migRepo != nil {
+		d.mig.AttachRepo(migRepo)
+		for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+			if t = strings.TrimSpace(t); t == "" {
+				continue
+			}
+			if err := d.mig.Restore(context.Background(), t); err != nil {
+				log.Printf("member-svc: migration restore %s: %v", t, err)
+			}
+		}
+		log.Printf("member-svc: migration suite (batches, mapping, RSA merges) persists to Postgres (migration_batch, migration_map, rsa_merge)")
+	}
+	// --- end Wave 13 Track E ---
 
 	// Wave 3 event backbone: one bus attached to every engine. Kafka-backed
 	// when KAFKA_BROKERS is set (failures logged, never fatal); in-process
@@ -992,6 +1188,115 @@ var apiRoutes = []routeEntry{
 	// retirement view (routes_legacy.go).
 	{"POST", "/api/v1/webhooks/instant-rails", func(d *deps) http.HandlerFunc { return d.instantRailWebhook }},
 	{"POST", "/api/v1/ops/legacy-ingest", func(d *deps) http.HandlerFunc { return d.legacyIngest }},
+	// --- Wave 13 Track C: NDPA + VAPT ---
+	// R3 PenCas delegated functions (staff): employer-code generation,
+	// multiple-PIN + manual-NIN resolution — fail-closed 503
+	// RAIL_UNCONFIGURED when PenCas is not configured (routes_pencas.go).
+	{"POST", "/api/v1/pencom/pencas/employer-code", func(d *deps) http.HandlerFunc { return d.penCasEmployerCode }},
+	{"POST", "/api/v1/pencom/pencas/resolve-multiple-pin", func(d *deps) http.HandlerFunc { return d.penCasResolveMultiplePIN }},
+	{"POST", "/api/v1/pencom/pencas/resolve-manual-nin", func(d *deps) http.HandlerFunc { return d.penCasResolveManualNIN }},
+	// NDPA 2023 + GAID 2025 register + PenCom Revised ICT Guidelines VAPT
+	// evidence pack (staff; routes_dataprotection.go). GET
+	// /api/v1/compliance/pack is the consolidated board/PenCom pack.
+	{"POST", "/api/v1/compliance/dpo", func(d *deps) http.HandlerFunc { return d.dpoAppoint }},
+	{"GET", "/api/v1/compliance/dpo", func(d *deps) http.HandlerFunc { return d.dpoList }},
+	{"POST", "/api/v1/compliance/dpia", func(d *deps) http.HandlerFunc { return d.dpiaRegister }},
+	{"GET", "/api/v1/compliance/dpia", func(d *deps) http.HandlerFunc { return d.dpiaList }},
+	{"POST", "/api/v1/compliance/dpia/{id}/approve", func(d *deps) http.HandlerFunc { return d.dpiaApprove }},
+	{"POST", "/api/v1/compliance/processors", func(d *deps) http.HandlerFunc { return d.processorRegister }},
+	{"GET", "/api/v1/compliance/processors", func(d *deps) http.HandlerFunc { return d.processorList }},
+	{"POST", "/api/v1/compliance/audit-returns", func(d *deps) http.HandlerFunc { return d.auditReturnOpen }},
+	{"GET", "/api/v1/compliance/audit-returns", func(d *deps) http.HandlerFunc { return d.auditReturnList }},
+	{"POST", "/api/v1/compliance/audit-returns/{year}/submit", func(d *deps) http.HandlerFunc { return d.auditReturnSubmit }},
+	{"POST", "/api/v1/compliance/breaches", func(d *deps) http.HandlerFunc { return d.breachOpen }},
+	{"GET", "/api/v1/compliance/breaches", func(d *deps) http.HandlerFunc { return d.breachList }},
+	{"POST", "/api/v1/compliance/breaches/{id}/notify-ndpc", func(d *deps) http.HandlerFunc { return d.breachNotifyNDPC }},
+	{"POST", "/api/v1/compliance/breaches/{id}/notify-subjects", func(d *deps) http.HandlerFunc { return d.breachNotifySubjects }},
+	{"POST", "/api/v1/compliance/breaches/{id}/close", func(d *deps) http.HandlerFunc { return d.breachClose }},
+	{"POST", "/api/v1/compliance/vapt", func(d *deps) http.HandlerFunc { return d.vaptRegister }},
+	{"GET", "/api/v1/compliance/vapt", func(d *deps) http.HandlerFunc { return d.vaptList }},
+	{"POST", "/api/v1/compliance/vapt/{id}/report-pencom", func(d *deps) http.HandlerFunc { return d.vaptReportPencom }},
+	{"GET", "/api/v1/compliance/pack", func(d *deps) http.HandlerFunc { return d.compliancePack }},
+	// Wave 13 Track C annual audit-return + VAPT cadence reminder
+	// (scheduler cron SCHED_DP_AUDIT_RETURN, Mar 1 07:03; job handler in
+	// jobs.go).
+	{"POST", "/api/v1/jobs/dp-annual-reminder", func(d *deps) http.HandlerFunc { return d.jobDPAnnualReminder }},
+	// --- end Wave 13 Track C ---
+	// --- Wave 13 Track A: e-sign ---
+	// Digital agreement execution (R1 PenCom digitalisation circular
+	// PenCom/INSP/CIR/Surv/2026/927): OTP-gated signing sessions, executed
+	// documents frozen with a cryptographic hash chain, freeze evidence
+	// (routes_esign.go). Member subjects self-serve via OwnsRSA;
+	// benefit_claim/onboarding subjects are staff-gated.
+	{"POST", "/api/v1/esign/sessions", func(d *deps) http.HandlerFunc { return d.esignCreateSession }},
+	{"POST", "/api/v1/esign/sessions/{id}/sign", func(d *deps) http.HandlerFunc { return d.esignSignSession }},
+	{"GET", "/api/v1/esign/sessions/{id}", func(d *deps) http.HandlerFunc { return d.esignGetSession }},
+	{"GET", "/api/v1/documents/{id}/freeze-evidence", func(d *deps) http.HandlerFunc { return d.esignFreezeEvidence }},
+	// --- end Wave 13 Track A: e-sign ---
+	// --- Wave 13 Track D: autopay + activation ---
+	// Standing micro-debit (autopay) self-service (member OwnsRSA or
+	// staff; see routes_autopay.go) plus the two scheduler job triggers
+	// (staff-gated; see the Wave 13 Track D block in jobs.go).
+	{"POST", "/api/v1/members/{id}/autopay-plans", func(d *deps) http.HandlerFunc { return d.autopayPlanCreate }},
+	{"GET", "/api/v1/members/{id}/autopay-plans", func(d *deps) http.HandlerFunc { return d.autopayPlanList }},
+	{"POST", "/api/v1/autopay-plans/{planId}/pause", func(d *deps) http.HandlerFunc { return d.autopayPlanPause }},
+	{"POST", "/api/v1/autopay-plans/{planId}/resume", func(d *deps) http.HandlerFunc { return d.autopayPlanResume }},
+	{"POST", "/api/v1/autopay-plans/{planId}/cancel", func(d *deps) http.HandlerFunc { return d.autopayPlanCancel }},
+	{"POST", "/api/v1/jobs/autopay-run", func(d *deps) http.HandlerFunc { return d.jobAutopayRun }},
+	{"POST", "/api/v1/jobs/ppp-activation-sweep", func(d *deps) http.HandlerFunc { return d.jobPPPActivationSweep }},
+	// --- end Wave 13 Track D: autopay + activation ---
+	// --- Wave 13 Track B: PPP + child RSA ---
+	// PPP 24h contingent-withdrawal payout SLA (PenCom officials, Oct
+	// 2026): initiate (stamps requested_at/due_at), staff MarkPaid
+	// settles the clock, and the live SLA report surfaces on-time/late
+	// settlements, open breaches and average payout hours. Child RSA:
+	// under-18 RSAs registered by an ACTIVE adult guardian with recorded
+	// consent (routes_ppp.go).
+	{"POST", "/api/v1/members/{id}/micropension/withdrawals", func(d *deps) http.HandlerFunc { return d.microWithdraw }},
+	{"POST", "/api/v1/micropension/withdrawals/{id}/paid", func(d *deps) http.HandlerFunc { return d.microMarkPaid }},
+	{"GET", "/api/v1/micropension/sla-report", func(d *deps) http.HandlerFunc { return d.microSLAReport }},
+	{"POST", "/api/v1/members/child-rsa", func(d *deps) http.HandlerFunc { return d.childRSAOpen }},
+	{"GET", "/api/v1/members/{id}/guardian-children", func(d *deps) http.HandlerFunc { return d.guardianChildren }},
+	// --- end Wave 13 Track B: PPP + child RSA ---
+	// --- Wave 13 Track E: migration + benefits SLA ---
+	// M&A book-migration suite (staff; routes_migration.go): batch
+	// staging with all-or-nothing validation, dual-controlled apply,
+	// dual-running source->platform mapping lookup, and dual-controlled
+	// RSA merge decisions (execute emits the ledger posting instruction
+	// the job layer posts later — mapping-level merge design).
+	{"POST", "/api/v1/migration/batches", func(d *deps) http.HandlerFunc { return d.migrationCreateBatch }},
+	{"GET", "/api/v1/migration/batches", func(d *deps) http.HandlerFunc { return d.migrationListBatches }},
+	{"GET", "/api/v1/migration/batches/{id}", func(d *deps) http.HandlerFunc { return d.migrationGetBatch }},
+	{"POST", "/api/v1/migration/batches/{id}/rows", func(d *deps) http.HandlerFunc { return d.migrationAddRows }},
+	{"POST", "/api/v1/migration/batches/{id}/apply", func(d *deps) http.HandlerFunc { return d.migrationApplyBatch }},
+	{"GET", "/api/v1/migration/map", func(d *deps) http.HandlerFunc { return d.migrationMapLookup }},
+	{"POST", "/api/v1/migration/merges", func(d *deps) http.HandlerFunc { return d.migrationProposeMerge }},
+	{"GET", "/api/v1/migration/merges", func(d *deps) http.HandlerFunc { return d.migrationListMerges }},
+	{"POST", "/api/v1/migration/merges/{id}/approve", func(d *deps) http.HandlerFunc { return d.migrationApproveMerge }},
+	{"POST", "/api/v1/migration/merges/{id}/reject", func(d *deps) http.HandlerFunc { return d.migrationRejectMerge }},
+	{"POST", "/api/v1/migration/merges/{id}/execute", func(d *deps) http.HandlerFunc { return d.migrationExecuteMerge }},
+	// C4: PenCom 48-hour benefits-processing SLA report, read-computed
+	// over the tenant's benefit-claim snapshots (BENEFIT_SLA_HOURS
+	// override, default 48h; boundary exactly 48h = WITHIN).
+	{"GET", "/api/v1/reports/benefits-sla", func(d *deps) http.HandlerFunc { return d.benefitsSLAReport }},
+	// --- end Wave 13 Track E ---
+	// --- Wave 13 Track F: annuity + autopay ---
+	// C3 retirement-income marketplace (routes_annuity.go): the
+	// staff-maintained annuity quote register + member-facing comparison
+	// (always illustrative), the programmed-withdrawal autopay payout
+	// calendars (member OwnsRSA or staff), and the daily scheduler job
+	// trigger (staff-gated; see the Wave 13 Track F block in jobs.go).
+	{"POST", "/api/v1/annuity/quotes", func(d *deps) http.HandlerFunc { return d.annuityQuoteCreate }},
+	{"GET", "/api/v1/annuity/quotes", func(d *deps) http.HandlerFunc { return d.annuityQuoteList }},
+	{"POST", "/api/v1/annuity/quotes/{id}/withdraw", func(d *deps) http.HandlerFunc { return d.annuityQuoteWithdraw }},
+	{"GET", "/api/v1/members/{id}/annuity-comparison", func(d *deps) http.HandlerFunc { return d.annuityComparison }},
+	{"POST", "/api/v1/members/{id}/withdrawal-schedules", func(d *deps) http.HandlerFunc { return d.withdrawalScheduleCreate }},
+	{"GET", "/api/v1/members/{id}/withdrawal-schedules", func(d *deps) http.HandlerFunc { return d.withdrawalScheduleList }},
+	{"POST", "/api/v1/withdrawal-schedules/{id}/pause", func(d *deps) http.HandlerFunc { return d.withdrawalSchedulePause }},
+	{"POST", "/api/v1/withdrawal-schedules/{id}/resume", func(d *deps) http.HandlerFunc { return d.withdrawalScheduleResume }},
+	{"POST", "/api/v1/withdrawal-schedules/{id}/cancel", func(d *deps) http.HandlerFunc { return d.withdrawalScheduleCancel }},
+	{"POST", "/api/v1/jobs/autopay-calendar-run", func(d *deps) http.HandlerFunc { return d.jobAutopayCalendarRun }},
+	// --- end Wave 13 Track F: annuity + autopay ---
 }
 
 // Routes returns the registered route table as "METHOD /path" strings for
