@@ -56,6 +56,7 @@
 //	SCHED_AUTOPAY_RUN       default "11 6 * * *"     (daily 06:11 standing micro-debit run, Wave 13 Track D)
 //	SCHED_PPP_ACTIVATION    default "41 6 * * 1"     (Mondays 06:41 unfunded-PPP activation sweep, Wave 13 Track D)
 //	SCHED_AUTOPAY_CALENDAR  default "53 6 * * *"     (daily 06:53 programmed-withdrawal payout calendar, Wave 13 Track F)
+//	SCHED_ESIGN_EXPIRE      default "17 7 * * *"     (daily 07:17 e-sign OTP-session expiry sweep, Wave 14 Track B)
 //	SCHED_ANALYTICS_REFRESH default "*/30 * * * *"  (every 30m)
 //	ANALYTICS_REFRESH_CMD   optional shell command executed on the
 //	                        analytics schedule (the refresh is the Python
@@ -125,6 +126,13 @@ var httpJobs = []httpJob{
 	// leading "0".
 	{name: "autopay-calendar-run", env: "SCHED_AUTOPAY_CALENDAR", spec: "53 6 * * *", path: "/api/v1/jobs/autopay-calendar-run"},
 	// --- end Wave 13 Track F: annuity + autopay ---
+	// --- Wave 14 Track B: e-sign expiry ---
+	// Daily e-sign OTP-session expiry sweep (07:17 sits clear of the other
+	// dailies 01:37/02:41/02:47/03:43/04:17/05:29/06:11/06:41/06:53 and
+	// the Mar-1 07:03 annual). 5-field spec; normalizeSpec adds the
+	// seconds-first leading "0".
+	{name: "esign-expire", env: "SCHED_ESIGN_EXPIRE", spec: "17 7 * * *", path: "/api/v1/jobs/esign-expire"},
+	// --- end Wave 14 Track B: e-sign expiry ---
 }
 
 // analyticsJobName is the job_run name for the analytics shell refresh.

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { Api, GroupLifeCoverage, GroupLifePolicy, GroupLifeRegisterInput, PCCApplication } from '../api';
+import type { Api, GroupLifeCoverage, GroupLifePolicy, GroupLifeRegisterInput, PCCApplication, PenaltySettleResult } from '../api';
 import { naira } from '../api';
 
 // EmployerCompliance (Wave 13 Track G): the staff UI for the Wave-12
@@ -43,6 +43,14 @@ export default function EmployerCompliance({ api }: { api: Api }) {
     });
   }
 
+  // Refetch just the PCC applications (the evidence packs carry the
+  // settlement-netted penalties_outstanding_kobo — the settlement
+  // section's outstanding figure refreshes through this).
+  async function reloadApps() {
+    const list = await api.pccApplications(employerId);
+    setApps(list.applications ?? []);
+  }
+
   async function pccAction(fn: () => Promise<{ application: PCCApplication }>) {
     await guard(async () => {
       const r = await fn();
@@ -65,6 +73,11 @@ export default function EmployerCompliance({ api }: { api: Api }) {
   }
 
   const ev = selected?.evidence;
+  // Outstanding penalty figure for the settlement section: prefer the
+  // selected application's evidence pack (the freshest netting), else the
+  // highest penalties_outstanding_kobo across the loaded applications.
+  const evidenceOutstanding = ev?.remittance.penalties_outstanding_kobo;
+  const listOutstanding = apps.reduce((m, a) => Math.max(m, a.penalties_outstanding_kobo ?? 0), 0);
   return (
     <section>
       <h2>Employer compliance — PCC &amp; group life</h2>
@@ -179,6 +192,21 @@ export default function EmployerCompliance({ api }: { api: Api }) {
 
       {gl && (
         <>
+          <h3>Penalty settlement (PRA 2014 s.11)</h3>
+          <PenaltySettleForm
+            busy={busy}
+            employerId={employerId}
+            actor={actor}
+            api={api}
+            evidenceOutstanding={evidenceOutstanding}
+            listOutstanding={listOutstanding}
+            onRefresh={reloadApps}
+          />
+        </>
+      )}
+
+      {gl && (
+        <>
           <h3>Group life register (PRA 2014 s.4(5))</h3>
           <GroupLifeRegisterForm
             busy={busy}
@@ -253,6 +281,146 @@ export default function EmployerCompliance({ api }: { api: Api }) {
         </>
       )}
     </section>
+  );
+}
+
+// PenaltySettleForm records an employer's payment of accrued PRA 2014
+// s.11 late-remittance penalty charges (POST
+// /v1/employers/{id}/penalties/settle). Full settlement only: the server
+// nets the outstanding charges on the WORM ledger and rejects anything
+// short with 400 AMOUNT_MISMATCH (the expected total comes back in the
+// error detail). There is no public GET for outstanding penalties, so
+// the amount field is prefilled from the PCC evidence pack's
+// penalties_outstanding_kobo when one has been generated, and the 400
+// mismatch is the guard otherwise. A double-settle is a 409
+// ALREADY_SETTLED (idempotent — notice + refresh); without the durable
+// ledger (DATABASE_URL) the route is a 503 SETTLEMENT_UNAVAILABLE.
+function PenaltySettleForm({ busy, employerId, actor, api, evidenceOutstanding, listOutstanding, onRefresh }: {
+  busy: boolean;
+  employerId: string;
+  actor: string;
+  api: Api;
+  evidenceOutstanding: number | undefined;
+  listOutstanding: number;
+  onRefresh: () => Promise<void>;
+}) {
+  const [period, setPeriod] = useState('');
+  const [month, setMonth] = useState('');
+  const [amount, setAmount] = useState('');
+  const [bankRef, setBankRef] = useState('');
+  const [status, setStatus] = useState<{ kind: 'ok' | 'info' | 'error'; text: string }>();
+  const [result, setResult] = useState<PenaltySettleResult['settlement']>();
+  const [running, setRunning] = useState(false);
+
+  // api errors arrive as "<status>: <body>"; the employer-portal body is
+  // {error, code} JSON. Pull both out for the mapped notices below.
+  function parseApiErr(e: unknown): { status: number; code: string; detail: string } {
+    const m = /^(\d{3}):\s*(.*)$/s.exec(String(e));
+    if (!m) return { status: 0, code: '', detail: String(e) };
+    let code = '';
+    let detail = m[2];
+    try {
+      const j = JSON.parse(m[2]) as { code?: string; error?: string };
+      code = j.code ?? '';
+      detail = j.error ?? m[2];
+    } catch { /* non-JSON body — keep the raw text */ }
+    return { status: Number(m[1]), code, detail };
+  }
+
+  async function settle() {
+    const amountKobo = Number(amount) || 0;
+    const monthNum = month.trim() === '' ? 0 : Number(month) || 0;
+    const scope = monthNum > 0 ? `${period} month ${monthNum}` : `${period} (whole period)`;
+    // Full-settlement-only warning before any money movement.
+    if (!window.confirm(
+      `Settle penalty charges for ${scope}?\n\n` +
+      `Amount: ${naira(amountKobo)}\nBank ref: ${bankRef.trim()}\n\n` +
+      'Full settlement only — a short amount is rejected and a settled charge cannot be settled twice. Proceed?',
+    )) return;
+    setRunning(true); setStatus(undefined); setResult(undefined);
+    try {
+      const r = await api.penaltiesSettle(employerId, actor, {
+        period: period.trim(), month: monthNum, amount_kobo: amountKobo, bank_ref: bankRef.trim(),
+      });
+      setResult(r.settlement);
+      setStatus({
+        kind: 'ok',
+        text: `Settled ${naira(r.settlement.total_kobo)} — ${r.settlement.entries.length} WORM ledger ${r.settlement.entries.length === 1 ? 'entry' : 'entries'} posted (bank ref ${r.settlement.bank_ref}).`,
+      });
+      await onRefresh();
+    } catch (e) {
+      const err = parseApiErr(e);
+      if (err.status === 409 || err.code === 'ALREADY_SETTLED') {
+        setStatus({ kind: 'info', text: `Already settled: ${err.detail} — refreshing the outstanding figures.` });
+        await onRefresh().catch(() => undefined);
+      } else if (err.code === 'AMOUNT_MISMATCH') {
+        // Detail: "amount_kobo <entered> does not equal the outstanding total <expected> (full settlement only)"
+        const expected = /outstanding total (\d+)/.exec(err.detail);
+        setStatus({
+          kind: 'error',
+          text: expected
+            ? `Amount mismatch — the server expects ${naira(Number(expected[1]))} (full settlement only); you entered ${naira(amountKobo)}.`
+            : `Amount mismatch: ${err.detail}`,
+        });
+      } else if (err.status === 503 || err.code === 'SETTLEMENT_UNAVAILABLE') {
+        setStatus({ kind: 'error', text: 'Penalty settlement is unavailable: the durable ledger (DATABASE_URL) is not configured — no money can move. Contact the platform operator.' });
+      } else if (err.code === 'NO_OUTSTANDING_CHARGE') {
+        setStatus({ kind: 'info', text: `Nothing to settle: ${err.detail}.` });
+      } else {
+        setStatus({ kind: 'error', text: `${err.status || ''} ${err.detail}`.trim() });
+      }
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  const disabled = busy || running || !period.trim() || !(Number(amount) > 0) || !bankRef.trim();
+  return (
+    <div style={{ border: '1px solid #ccc', padding: 12, marginBottom: 16 }}>
+      <p style={{ marginTop: 0 }}>
+        Outstanding penalty figure:{' '}
+        {evidenceOutstanding !== undefined ? (
+          <><strong>{naira(evidenceOutstanding)}</strong> (selected evidence pack)</>
+        ) : (
+          <><strong>{naira(listOutstanding)}</strong> (PCC applications list — refresh an application for the live netting)</>
+        )}
+        {' '}
+        <button type="button" onClick={() => setAmount(String(evidenceOutstanding ?? listOutstanding))}>
+          Use as amount
+        </button>
+        . The server recomputes the true outstanding total from the ledger — a short amount is
+        rejected with the exact expected figure (full settlement only).
+      </p>
+      <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+        <input placeholder="Period YYYY-MM" value={period} onChange={e => setPeriod(e.target.value)} style={{ width: 110 }} />
+        <input placeholder="Month (optional)" type="number" min={1} max={120} value={month} onChange={e => setMonth(e.target.value)} style={{ width: 130 }} title="Leave blank to settle the whole period" />
+        <input placeholder="Amount (kobo)" type="number" min={1} value={amount} onChange={e => setAmount(e.target.value)} style={{ width: 140 }} />
+        <input placeholder="Bank payment ref" value={bankRef} onChange={e => setBankRef(e.target.value)} style={{ width: 200 }} />
+        <button disabled={disabled} onClick={() => void settle()}>Settle penalties</button>
+        {Number(amount) > 0 && <span>= {naira(Number(amount))}</span>}
+      </p>
+      {status && (
+        <p style={{ color: status.kind === 'error' ? 'crimson' : status.kind === 'ok' ? 'green' : '#8a6d00', whiteSpace: 'pre-wrap' }}>
+          {status.text}
+        </p>
+      )}
+      {result && (
+        <table style={{ width: '100%', borderCollapse: 'collapse' }} border={1} cellPadding={4}>
+          <thead>
+            <tr><th>Settle reference</th><th>Ledger entry</th><th>Amount</th></tr>
+          </thead>
+          <tbody>
+            {result.entries.map(en => (
+              <tr key={en.entry_id}>
+                <td>{en.reference}</td>
+                <td>{en.entry_id}</td>
+                <td>{naira(en.amount_kobo)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
   );
 }
 

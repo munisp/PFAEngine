@@ -41,6 +41,10 @@ const (
 	// (or fails) RSA PIN issuance (INT-01); complements rsa.opened.
 	TopicRSAPINIssued = "rsa.pin.issued"
 	TopicRSAPINFailed = "rsa.pin.failed"
+	// TopicRSAMerged fires when a duplicate RSA is terminally merged into
+	// its primary (Wave 14 RSA merge, PenCom multiple-PIN resolution);
+	// complements rsa.opened. Payload carries IDs and counts only.
+	TopicRSAMerged = "rsa.merged"
 )
 
 // Publisher is the minimal publish surface engines take via their SetBus

@@ -64,6 +64,58 @@ func (f *fakeRepo) LoadAll(_ context.Context, tenant string) ([]Batch, []MapRow,
 
 func row(ref, member string) MapRow { return MapRow{SourceRef: ref, MemberID: member} }
 
+// stubMerger is a MemberMerger fake recording call order and supporting
+// an injected failure (fail-closed ordering tests).
+type stubMerger struct {
+	log   *[]string // shared with stubMover to assert call ordering
+	calls int
+	err   error
+}
+
+func (s *stubMerger) MergeRSA(tenant, primary, duplicate string) error {
+	*s.log = append(*s.log, "merge:"+duplicate)
+	s.calls++
+	if s.err != nil {
+		return s.err
+	}
+	return nil
+}
+
+// stubMover is a LedgerMover fake honoring the ref-idempotency contract
+// (a replayed ref is not re-posted) and supporting an injected failure.
+type stubMover struct {
+	log    *[]string
+	posted map[string]bool
+	posts  int
+	err    error
+}
+
+func (s *stubMover) MoveBalance(tenant, primary, duplicate, ref string) (string, error) {
+	*s.log = append(*s.log, "move:"+ref)
+	if s.err != nil {
+		return "", s.err
+	}
+	if s.posted == nil {
+		s.posted = map[string]bool{}
+	}
+	if s.posted[ref] {
+		return ref, nil // idempotent replay — never double-post
+	}
+	s.posted[ref] = true
+	s.posts++
+	return ref, nil
+}
+
+// wiredSeams attaches fresh stub seams to e and returns them with the
+// shared call-order log.
+func wiredSeams(e *Engine) (*stubMover, *stubMerger, *[]string) {
+	log := &[]string{}
+	mv := &stubMover{log: log, posted: map[string]bool{}}
+	mg := &stubMerger{log: log}
+	e.SetExecutionSeams(mg, mv)
+	return mv, mg, log
+}
+
 func TestBatchLifecycle(t *testing.T) {
 	e := NewEngine()
 	b, err := e.CreateBatch("t1", "TRUSTFUND-LEGACY", "Q3 book", "alice", "")
@@ -160,6 +212,7 @@ func TestMappingLookup(t *testing.T) {
 
 func TestMergeLifecycle(t *testing.T) {
 	e := NewEngine()
+	mv, mg, _ := wiredSeams(e)
 	m, err := e.ProposeMerge("t1", "PEN100", "PEN100-DUP", "alice")
 	if err != nil {
 		t.Fatal(err)
@@ -198,10 +251,17 @@ func TestMergeLifecycle(t *testing.T) {
 		ins.PrimaryRSA != "PEN100" || ins.DuplicateRSA != "PEN100-DUP" {
 		t.Fatalf("instruction = %+v", ins)
 	}
-	// Replay is idempotent: same instruction back.
+	// Both seams fired exactly once for the real execution.
+	if mv.posts != 1 || mg.calls != 1 {
+		t.Fatalf("seam calls: mover posts = %d, merger calls = %d", mv.posts, mg.calls)
+	}
+	// Replay is idempotent: same instruction back, no seam re-firing.
 	_, ins2, err := e.ExecuteMerge("t1", m.ID)
 	if err != nil || ins2.Ref != wantRef {
 		t.Fatalf("replay = %+v, %v", ins2, err)
+	}
+	if mv.posts != 1 || mg.calls != 1 {
+		t.Fatalf("replay re-fired seams: mover posts = %d, merger calls = %d", mv.posts, mg.calls)
 	}
 	if n := len(e.ListInstructions("t1")); n != 1 {
 		t.Fatalf("instructions = %d", n)
@@ -228,6 +288,7 @@ func TestWriteThroughNeverFatalAndRestore(t *testing.T) {
 	repo := &fakeRepo{}
 	e1 := NewEngine()
 	e1.AttachRepo(repo)
+	wiredSeams(e1)
 
 	b, _ := e1.CreateBatch("t1", "TRUSTFUND-LEGACY", "Q3", "alice", "")
 	e1.AddRows("t1", b.ID, []MapRow{{SourceRef: "TF-1", MemberID: "m-1", RSAPIN: "PEN100"}})
@@ -288,5 +349,102 @@ func TestRestoreNilRepoNoop(t *testing.T) {
 	}
 	if e.Restored("t1") {
 		t.Fatal("nil repo restore must not mark restored")
+	}
+}
+
+// approveOne stages a PROPOSED->APPROVED merge for the Wave-14 execute
+// tests and returns its id.
+func approveOne(t *testing.T, e *Engine, primary, duplicate string) string {
+	t.Helper()
+	m, err := e.ProposeMerge("t1", primary, duplicate, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApproveMerge("t1", m.ID, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	return m.ID
+}
+
+// TestExecuteMergeFailClosedUnwired: an unwired seam pair rejects the
+// execution and the merge stays APPROVED — never a half-state.
+func TestExecuteMergeFailClosedUnwired(t *testing.T) {
+	e := NewEngine()
+	id := approveOne(t, e, "PEN100", "PEN100-DUP")
+	if _, _, err := e.ExecuteMerge("t1", id); !errors.Is(err, ErrMergeEngineUnwired) {
+		t.Fatalf("unwired execute err = %v", err)
+	}
+	m, _ := e.GetMerge("t1", id)
+	if m.Status != MergeApproved || m.LedgerRef != "" || m.ExecutedAt != nil {
+		t.Fatalf("half-state after unwired execute: %+v", m)
+	}
+	// One seam alone is still unwired (fail-closed on the pair).
+	e.SetExecutionSeams(&stubMerger{log: &[]string{}}, nil)
+	if _, _, err := e.ExecuteMerge("t1", id); !errors.Is(err, ErrMergeEngineUnwired) {
+		t.Fatalf("half-wired execute err = %v", err)
+	}
+	m, _ = e.GetMerge("t1", id)
+	if m.Status != MergeApproved {
+		t.Fatalf("half-wired half-state: %+v", m)
+	}
+}
+
+// TestExecuteMergeLedgerFirstOrdering: the ledger move posts BEFORE the
+// member-engine merge; a ledger failure leaves the merge APPROVED with
+// the member engine untouched; a member failure after a successful post
+// retries without double posting (ref idempotency).
+func TestExecuteMergeLedgerFirstOrdering(t *testing.T) {
+	e := NewEngine()
+	mv, mg, log := wiredSeams(e)
+	id := approveOne(t, e, "PEN100", "PEN100-DUP")
+
+	// Ledger failure: merge stays APPROVED, member merge never runs.
+	mv.err = errors.New("ledger down")
+	if _, _, err := e.ExecuteMerge("t1", id); err == nil {
+		t.Fatal("ledger failure must fail the execute")
+	}
+	if mg.calls != 0 {
+		t.Fatalf("member merge ran despite ledger failure: %d calls", mg.calls)
+	}
+	if m, _ := e.GetMerge("t1", id); m.Status != MergeApproved {
+		t.Fatalf("state after ledger failure = %+v", m)
+	}
+
+	// Member failure AFTER the post: merge stays APPROVED; the retry
+	// replays the ledger ref without a second posting.
+	mv.err = nil
+	mg.err = errors.New("cross-person merge")
+	if _, _, err := e.ExecuteMerge("t1", id); err == nil {
+		t.Fatal("member failure must fail the execute")
+	}
+	if m, _ := e.GetMerge("t1", id); m.Status != MergeApproved {
+		t.Fatalf("state after member failure = %+v", m)
+	}
+	if mv.posts != 1 {
+		t.Fatalf("ledger posts after member failure = %d, want 1", mv.posts)
+	}
+	mg.err = nil
+	got, ins, err := e.ExecuteMerge("t1", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != MergeExecuted || ins.Ref != "RSAMERGE:t1:"+id {
+		t.Fatalf("retried execute = %+v, %+v", got, ins)
+	}
+	if mv.posts != 1 {
+		t.Fatalf("retry double-posted: posts = %d", mv.posts)
+	}
+	// Ordering proof: within every attempt the ledger move precedes the
+	// member merge (attempt 1: ledger fails; attempt 2: member fails;
+	// attempt 3: both succeed).
+	move := "move:RSAMERGE:t1:" + id
+	want := []string{move, move, "merge:PEN100-DUP", move, "merge:PEN100-DUP"}
+	if len(*log) != len(want) {
+		t.Fatalf("call log = %v, want %v", *log, want)
+	}
+	for i := range want {
+		if (*log)[i] != want[i] {
+			t.Fatalf("call log = %v, want %v", *log, want)
+		}
 	}
 }

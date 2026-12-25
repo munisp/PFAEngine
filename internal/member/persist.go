@@ -233,11 +233,14 @@ func (r *Registry) Restore(ctx context.Context, tenantID string) error {
 			maxSuffix = n
 		}
 	}
-	// Rebuild the PIN index for the whole registry (ISSUED pins only) so
-	// rehydrated PINs keep rejecting duplicates exactly as before.
+	// Rebuild the PIN index for the whole registry: ISSUED PINs resolve
+	// live; MERGED duplicates (Wave 14) keep their PIN RESERVED in the
+	// index so AckPIN never recycles a retired PenCom PIN, while
+	// RSAByPIN still skips them (status guard) exactly as before the
+	// restart.
 	r.byPIN = make(map[string]string, len(r.rsas))
 	for id, rsa := range r.rsas {
-		if rsa.PINStatus != PINIssued || rsa.PIN == "" {
+		if rsa.PIN == "" || (rsa.PINStatus != PINIssued && rsa.Status != StatusMerged) {
 			continue
 		}
 		if owner, taken := r.byPIN[rsa.PIN]; taken && owner != id {

@@ -314,6 +314,9 @@ func (r *Registry) FailPIN(rsaID, reason string) error {
 	return nil
 }
 
+// RSAByPIN resolves a live RSA by its PenCom PIN. MERGED duplicates
+// (Wave 14) keep their PIN reserved in the index but never resolve —
+// self-service and staff PIN lookups only see surviving RSAs.
 func (r *Registry) RSAByPIN(pin string) (*RSA, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -322,7 +325,10 @@ func (r *Registry) RSAByPIN(pin string) (*RSA, bool) {
 		return nil, false
 	}
 	rsa := r.rsas[id]
-	return rsa, rsa != nil
+	if rsa == nil || rsa.Status == StatusMerged {
+		return nil, false
+	}
+	return rsa, true
 }
 
 func (r *Registry) GetRSA(id string) (*RSA, bool) {
@@ -332,8 +338,9 @@ func (r *Registry) GetRSA(id string) (*RSA, bool) {
 	return rsa, ok
 }
 
-// RSAByPerson returns the (first) RSA registered to a person, so HTTP
-// routes keyed on member/person IDs can resolve the account.
+// RSAByPerson returns the (first) live RSA registered to a person, so
+// HTTP routes keyed on member/person IDs can resolve the account.
+// MERGED duplicates (Wave 14) are skipped — only surviving RSAs resolve.
 func (r *Registry) RSAByPerson(personID string) (*RSA, bool) {
 	if r == nil {
 		return nil, false
@@ -341,7 +348,7 @@ func (r *Registry) RSAByPerson(personID string) (*RSA, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, rsa := range r.rsas {
-		if rsa.PersonID == personID {
+		if rsa.PersonID == personID && rsa.Status != StatusMerged {
 			return rsa, true
 		}
 	}

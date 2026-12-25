@@ -89,7 +89,10 @@ func (r *MemberRepo) SaveRSA(ctx context.Context, rsa member.RSA) error {
 
 // SaveNominee upserts one nominee row (member.Repo). The nominee carries
 // its registry-assigned ID (member.AddNominee), so re-saves are
-// idempotent.
+// idempotent. Wave 14 (RSA merge): the conflict update also re-keys
+// rsa_id, so re-saving a nominee against a different RSA MOVES the row —
+// that is exactly how member.Registry.MergeRSA re-homes the duplicate's
+// nominees onto the primary. Same-RSA re-saves are unchanged no-ops.
 func (r *MemberRepo) SaveNominee(ctx context.Context, tenantID, rsaID string, n member.Nominee) error {
 	if r == nil || r.db == nil {
 		return nil
@@ -99,6 +102,7 @@ func (r *MemberRepo) SaveNominee(ctx context.Context, tenantID, rsaID string, n 
 			INSERT INTO nominee (id, tenant_id, rsa_id, name, relationship, share_percent, evidence_ref)
 			VALUES ($1,$2,$3,$4,$5,$6,$7)
 			ON CONFLICT (id) DO UPDATE SET
+				rsa_id        = EXCLUDED.rsa_id,
 				name          = EXCLUDED.name,
 				relationship  = EXCLUDED.relationship,
 				share_percent = EXCLUDED.share_percent,
@@ -112,6 +116,9 @@ func (r *MemberRepo) SaveNominee(ctx context.Context, tenantID, rsaID string, n 
 // record carries its registry-assigned ID (member.AddEmployment), so
 // re-saves — e.g. setting to_date when the member changes employer — are
 // idempotent upserts. An empty To maps to NULL (current employment).
+// Wave 14 (RSA merge): the conflict update also re-keys rsa_id, so
+// re-saving a record against a different RSA MOVES the row — that is how
+// member.Registry.MergeRSA re-homes the duplicate's employment history.
 func (r *MemberRepo) SaveEmployment(ctx context.Context, tenantID, rsaID string, e member.Employment) error {
 	if r == nil || r.db == nil {
 		return nil
@@ -121,6 +128,7 @@ func (r *MemberRepo) SaveEmployment(ctx context.Context, tenantID, rsaID string,
 			INSERT INTO rsa_employment (id, tenant_id, rsa_id, employer_id, from_date, to_date)
 			VALUES ($1,$2,$3,$4,$5,$6)
 			ON CONFLICT (id) DO UPDATE SET
+				rsa_id      = EXCLUDED.rsa_id,
 				employer_id = EXCLUDED.employer_id,
 				from_date   = EXCLUDED.from_date,
 				to_date     = EXCLUDED.to_date`,

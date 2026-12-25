@@ -11,14 +11,26 @@
 // consolidated-view READ model, while this suite drives the actual book
 // cutover and reconciliation.
 //
-// MERGE DESIGN — mapping level, not engine level. An executed merge here
-// produces the authoritative, dual-controlled merge DECISION record plus
-// a deterministic ledger posting INSTRUCTION (LedgerRef
-// RSAMERGE:{tenant}:{id}). The actual balance move (debiting the
-// duplicate RSA and crediting the primary) is the job layer's to post
-// from that instruction; mutating member-engine state (retiring the
-// duplicate RSA inside internal/member) is a documented follow-up owned
-// by the member engine, never done implicitly by this package.
+// MERGE DESIGN — Wave 14 (Track A) closed the mapping-level follow-up:
+// executing an APPROVED merge now drives the REAL merge, not just the
+// decision record. ExecuteMerge orchestrates two injected seams in a
+// strict order:
+//
+//  1. LedgerMover.MoveBalance posts the duplicate->primary balance move
+//     FIRST (money safe) under the deterministic, idempotent reference
+//     RSAMERGE:{tenant}:{id}. A retry after a crash never double-posts:
+//     the ledger journal is the idempotency store for the reference.
+//  2. MemberMerger.MergeRSA then retires the duplicate RSA inside the
+//     member engine (same-person guard, association moves, terminal
+//     MERGED status — see internal/member merge.go).
+//
+// EXECUTED therefore means "engine merge done AND ledger move posted"
+// (the deeper terminal state, stamped with LedgerRef). Fail-closed: an
+// unwired seam pair makes execute return ErrMergeEngineUnwired and the
+// merge stays APPROVED — never a half-state. A seam failure likewise
+// leaves the merge APPROVED and safely re-executable (ledger-first
+// ordering + idempotent reference + idempotent member merge). Executing
+// an already-EXECUTED merge replays the recorded record/instruction.
 package migration
 
 import (
@@ -39,7 +51,33 @@ var (
 	// ErrActiveMergeExists mirrors the rsa_merge_active_duplicate partial
 	// unique index: one active merge per duplicate RSA per tenant.
 	ErrActiveMergeExists = errors.New("migration: an active merge already exists for the duplicate RSA")
+	// ErrMergeEngineUnwired rejects ExecuteMerge when the Wave-14
+	// execution seams (MemberMerger + LedgerMover) were never wired
+	// (SetExecutionSeams). Fail-closed: the merge stays APPROVED.
+	ErrMergeEngineUnwired = errors.New("migration: merge execution seams unwired (member engine + ledger)")
 )
+
+// MemberMerger is the Wave-14 seam into the member engine
+// (member.Registry.MergeRSA): it retires the duplicate RSA of the SAME
+// contributor into the primary — association moves, terminal MERGED
+// status. Implementations must be idempotent (re-merging an
+// already-merged duplicate is a no-op success) so a retried execution
+// never half-applies.
+type MemberMerger interface {
+	MergeRSA(tenant, primary, duplicate string) error
+}
+
+// LedgerMover is the Wave-14 seam into the ledger: it moves the full
+// duplicate-RSA balance to the primary RSA's account (Dr duplicate /
+// Cr primary) under the deterministic reference ref
+// (RSAMERGE:{tenant}:{mergeID}). Implementations must be idempotent on
+// ref — a replayed call returns the already-posted reference without
+// double posting. Account naming, balance reading and account opening
+// live behind this seam (the service adapter knows the chart of
+// accounts); this package only orchestrates the ordering.
+type LedgerMover interface {
+	MoveBalance(tenant, primary, duplicate, ref string) (postedRef string, err error)
+}
 
 // Batch lifecycle states (CHECK-constrained in 0030).
 type BatchStatus string
@@ -122,10 +160,10 @@ type RowError struct {
 }
 
 // Merge is the authoritative, dual-controlled RSA duplicate-merge
-// decision record (rsa_merge). The actual balance move is a ledger
-// posting instruction the job layer executes later (see the package
-// doc comment); Execute only records the decision and emits the
-// instruction reference.
+// decision record (rsa_merge). Wave 14: ExecuteMerge drives the real
+// merge through the injected seams (ledger move first, then the
+// member-engine merge) and stamps EXECUTED only when both completed —
+// LedgerRef is the idempotent ledger reference of the posted move.
 type Merge struct {
 	TenantID     string      `json:"tenant_id"`
 	ID           string      `json:"id"`
@@ -141,9 +179,11 @@ type Merge struct {
 }
 
 // LedgerInstruction is the posting instruction an executed merge emits.
-// It is a RECORD, not a posting: the job layer reads it (by LedgerRef)
-// and posts the actual duplicate->primary balance move to the WORM
-// ledger under dual-control evidence recorded on the Merge itself.
+// Wave 14: the execute path posts the move synchronously through the
+// LedgerMover seam BEFORE stamping EXECUTED, so the instruction is a
+// durable record of a posting that already happened (its Ref is the
+// ledger idempotency key), retained for reconciliation and any batch
+// re-derivation.
 type LedgerInstruction struct {
 	Ref          string    `json:"ref"` // RSAMERGE:{tenant}:{id} — deterministic idempotency key
 	TenantID     string    `json:"tenant_id"`
@@ -184,6 +224,10 @@ type Engine struct {
 	mergeSeq     map[string]int
 	restored     map[string]bool
 	repo         Repo
+	// Wave 14 (Track A): merge execution seams. nil = unwired;
+	// ExecuteMerge then fails closed with ErrMergeEngineUnwired.
+	memberMerger MemberMerger
+	ledgerMover  LedgerMover
 }
 
 // NewEngine returns an empty migration engine (in-memory until
@@ -197,6 +241,16 @@ func NewEngine() *Engine {
 		mergeSeq: map[string]int{},
 		restored: map[string]bool{},
 	}
+}
+
+// SetExecutionSeams wires the Wave-14 merge execution seams (member
+// engine + ledger mover). Either may be nil to detach; ExecuteMerge
+// fails closed with ErrMergeEngineUnwired until BOTH are wired.
+func (e *Engine) SetExecutionSeams(mm MemberMerger, lm LedgerMover) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.memberMerger = mm
+	e.ledgerMover = lm
 }
 
 // CreateBatch opens a book-migration batch for a source system
@@ -552,29 +606,84 @@ func (e *Engine) decideMerge(tenant, id, actor string, approve bool) (*Merge, er
 	return &cp, nil
 }
 
-// ExecuteMerge executes an APPROVED merge: the decision is stamped
-// EXECUTED and the deterministic ledger posting instruction
-// (RSAMERGE:{tenant}:{id}) is recorded and returned. The instruction is
-// a RECORD — the job layer posts the actual duplicate->primary balance
-// move from it (see the package doc comment for the mapping-level merge
-// design). Executing twice returns the recorded instruction unchanged
-// (idempotent replay).
+// ExecuteMerge executes an APPROVED merge — Wave 14: for real, through
+// the injected seams, in ledger-first order (see the package doc):
+//
+//  1. LedgerMover.MoveBalance posts the duplicate->primary balance move
+//     under the deterministic, idempotent reference
+//     RSAMERGE:{tenant}:{id} (money safe first);
+//  2. MemberMerger.MergeRSA retires the duplicate RSA in the member
+//     engine;
+//  3. only then is the decision stamped EXECUTED with LedgerRef and the
+//     instruction recorded.
+//
+// Fail-closed: unwired seams return ErrMergeEngineUnwired and any seam
+// failure returns its error — in both cases the merge stays APPROVED
+// (never a half-state) and is safely re-executable: the ledger
+// reference is idempotent (no double posting) and the member merge is
+// an idempotent replay. Executing an already-EXECUTED merge returns the
+// recorded record/instruction unchanged (idempotent replay, no seam
+// calls). Seam calls run OUTSIDE the engine lock; the final stamp
+// re-checks the state under the lock so a concurrent executor degrades
+// to the same idempotent replay.
 func (e *Engine) ExecuteMerge(tenant, id string) (*Merge, LedgerInstruction, error) {
+	ref := "RSAMERGE:" + tenant + ":" + id
+	replay := func() (*Merge, LedgerInstruction, bool) {
+		for _, ins := range e.instructions {
+			if ins.Ref == ref {
+				m := e.merges[tenant][id]
+				snap := *m
+				return &snap, ins, true
+			}
+		}
+		return nil, LedgerInstruction{}, false
+	}
 	e.mu.Lock()
 	m, ok := e.merges[tenant][id]
 	if !ok {
 		e.mu.Unlock()
 		return nil, LedgerInstruction{}, ErrNotFound
 	}
-	ref := "RSAMERGE:" + tenant + ":" + id
 	if m.Status == MergeExecuted && m.LedgerRef == ref {
 		// Idempotent replay: read back the recorded instruction.
-		for _, ins := range e.instructions {
-			if ins.Ref == ref {
-				snap := *m
-				e.mu.Unlock()
-				return &snap, ins, nil
-			}
+		if mm, ins, yes := replay(); yes {
+			e.mu.Unlock()
+			return mm, ins, nil
+		}
+	}
+	if m.Status != MergeApproved {
+		e.mu.Unlock()
+		return nil, LedgerInstruction{}, fmt.Errorf("%w: merge %s is %s (want APPROVED)", ErrBadState, id, m.Status)
+	}
+	mm, lm := e.memberMerger, e.ledgerMover
+	primary, duplicate := m.PrimaryRSA, m.DuplicateRSA
+	e.mu.Unlock()
+	if mm == nil || lm == nil {
+		return nil, LedgerInstruction{}, ErrMergeEngineUnwired
+	}
+	// (1) Ledger first — money safe. Idempotent on ref: a retried
+	// execution after a crash never double-posts.
+	if _, err := lm.MoveBalance(tenant, primary, duplicate, ref); err != nil {
+		return nil, LedgerInstruction{}, fmt.Errorf("migration: merge %s ledger move: %w", id, err)
+	}
+	// (2) Member-engine merge (idempotent replay on an already-merged
+	// duplicate). A failure here leaves the merge APPROVED; re-executing
+	// replays the ledger reference above without double posting.
+	if err := mm.MergeRSA(tenant, primary, duplicate); err != nil {
+		return nil, LedgerInstruction{}, fmt.Errorf("migration: merge %s member engine: %w", id, err)
+	}
+	// (3) Stamp the terminal EXECUTED state. A concurrent executor that
+	// already stamped degrades to the idempotent replay.
+	e.mu.Lock()
+	m = e.merges[tenant][id]
+	if m == nil {
+		e.mu.Unlock()
+		return nil, LedgerInstruction{}, ErrNotFound
+	}
+	if m.Status == MergeExecuted && m.LedgerRef == ref {
+		if mm2, ins, yes := replay(); yes {
+			e.mu.Unlock()
+			return mm2, ins, nil
 		}
 	}
 	if m.Status != MergeApproved {
@@ -588,7 +697,7 @@ func (e *Engine) ExecuteMerge(tenant, id string) (*Merge, LedgerInstruction, err
 	ins := LedgerInstruction{
 		Ref: ref, TenantID: tenant, MergeID: id,
 		PrimaryRSA: m.PrimaryRSA, DuplicateRSA: m.DuplicateRSA,
-		Memo:     "RSA merge " + id + ": move balance from duplicate RSA " + m.DuplicateRSA + " to primary RSA " + m.PrimaryRSA + " (dual-controlled decision record)",
+		Memo:     "RSA merge " + id + ": moved balance from duplicate RSA " + m.DuplicateRSA + " to primary RSA " + m.PrimaryRSA + " and merged the member-engine RSAs (dual-controlled decision record)",
 		IssuedAt: now,
 	}
 	e.instructions = append(e.instructions, ins)

@@ -1820,6 +1820,14 @@ paths:
       responses: { '200': { description: "{job, started_at, summary} with {schedules_due, paid, failed, failed_platform, skipped, auto_paused, runs}" }, '403': { description: Staff role required } }
   # --- end Wave 13 Track F: annuity + autopay ---
 
+  # --- Wave 14 Track B: e-sign expiry job ---
+  /v1/jobs/esign-expire:
+    post:
+      summary: "Scheduler job: daily e-sign OTP-session expiry sweep (cron SCHED_ESIGN_EXPIRE, 07:17) — PENDING signing sessions past otp_expires_at flip to EXPIRED (terminal) per tenant, each flip mirrored as esign.session_expired into the WORM audit chain; idempotent re-runs transition nothing twice"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary} with {expired_count, expired[], audit_mirrors}" }, '403': { description: Staff role required }, '503': { description: E-sign engine not configured } }
+  # --- end Wave 14 Track B: e-sign expiry job ---
+
   # --- Wave 13 Track E: migration + benefits SLA ---
   /v1/migration/batches:
     post:

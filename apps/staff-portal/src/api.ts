@@ -261,6 +261,16 @@ export class Api {
   groupLifeCoverage(employerId: string, actor: string) {
     return this.reqActor<GroupLifeCoverage>('GET', `/api/v1/employers/${employerId}/group-life/coverage`, actor);
   }
+  // Wave 14 Track D: PRA 2014 s.11 penalty settlement. Full settlement
+  // only — the server nets the employer's outstanding charges on the WORM
+  // ledger and 400 AMOUNT_MISMATCHs anything short; a double-settle is
+  // 409 ALREADY_SETTLED; without the durable ledger (DATABASE_URL) the
+  // route is 503 SETTLEMENT_UNAVAILABLE. There is no public GET for
+  // outstanding penalties: the amount comes from the PCC evidence pack
+  // (penalties_outstanding_kobo) or manual entry, guarded server-side.
+  penaltiesSettle(employerId: string, actor: string, body: PenaltySettleInput) {
+    return this.reqActor<PenaltySettleResult>('POST', `/api/v1/employers/${employerId}/penalties/settle`, actor, body);
+  }
 }
 
 // ---- Wave 13 Track G interfaces ----
@@ -298,6 +308,19 @@ export interface GroupLifeCoverage {
   employer_id: string; annual_emolument_kobo: number; required_kobo: number;
   covered: boolean; shortfall_kobo: number; data_gap: boolean;
   policy: GroupLifePolicy | null; compliance_state: string; emolument_source_error?: string;
+}
+// Wave 14 Track D: penalty settlement contract (POST
+// /api/v1/employers/{id}/penalties/settle). month is optional — omit or
+// send 0 to settle the whole period.
+export interface PenaltySettleInput {
+  period: string; month?: number; amount_kobo: number; bank_ref: string;
+}
+export interface PenaltySettleEntry { reference: string; entry_id: string; amount_kobo: number }
+export interface PenaltySettleResult {
+  settlement: {
+    employer_id: string; period: string; month: number;
+    total_kobo: number; bank_ref: string; entries: PenaltySettleEntry[];
+  };
 }
 
 export interface CaseComment { author: string; body: string; at: string }

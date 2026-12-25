@@ -330,6 +330,31 @@ func (a *Account) MarkWithdrawalPaid(id string, paidAt time.Time) (*Withdrawal, 
 	return nil, ErrWithdrawalNotFound
 }
 
+// RestoreWithdrawals replaces the account's contingent-withdrawal
+// register with the durable rows loaded from Postgres (Wave 14 Track B,
+// NFR-10 boot restore): the durable store is authoritative for the
+// 24-hour payout SLA evidence, DB-wins per account — a settled row
+// restores settled (paid_at + the latched breach flag survive the
+// restart; the repo's SaveWithdrawal guard already prevents a paid row
+// from flipping back). The replacement is wholesale so the
+// withdrawal-ID counter stays consistent: new withdrawals mint
+// cw-(len(Withdrawals)+1), so after a restore the next ID follows the
+// durable register with no collision. The 7-day cadence clock
+// (LastContingentWithdrawal) fast-forwards to the latest restored
+// request, so a withdrawal taken shortly before a restart still gates
+// the next one. Callers skip accounts with no durable rows, so an
+// empty rows slice is never applied over live in-memory-only registers
+// (e.g. write-through degraded mode).
+func (a *Account) RestoreWithdrawals(rows []Withdrawal) {
+	a.Withdrawals = make([]Withdrawal, 0, len(rows))
+	for _, w := range rows {
+		a.Withdrawals = append(a.Withdrawals, w)
+		if w.RequestedAt.After(a.LastContingentWithdrawal) {
+			a.LastContingentWithdrawal = w.RequestedAt
+		}
+	}
+}
+
 // Withdrawal returns a copy of one recorded withdrawal by ID.
 func (a *Account) Withdrawal(id string) (Withdrawal, bool) {
 	for _, w := range a.Withdrawals {

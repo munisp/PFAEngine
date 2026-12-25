@@ -7,9 +7,12 @@ package store
 // db/migrations/0021_apa_persistence.sql (table) and
 // 0023_apa_assessment_detail.sql (Wave 11: the volatile observation
 // detail — eligible base, contributors, mobilised/management-fee/bonus
-// kobo, gate flags — made durable so a restored assessment is complete).
-// The in-memory engine in internal/agents writes through (agents.Repo)
-// and rehydrates on boot (Engine.Restore, DB-wins).
+// kobo, gate flags — made durable so a restored assessment is complete),
+// and 0032_agent_bundle.sql (Wave 14: the APA insurance-bundle
+// attachment promoted from the Wave-13 ref-encoded stopgap to real
+// columns, with the ref-codec kept as the read fallback for pre-0032
+// rows). The in-memory engine in internal/agents writes through
+// (agents.Repo) and rehydrates on boot (Engine.Restore, DB-wins).
 //
 // Rates persist as integer per-mille of the unit (retention 70% = 700,
 // multiplier 1.25x = 1250), matching the migration's column contract;
@@ -46,38 +49,26 @@ func (r *AgentRepo) nilDB() bool { return r == nil || r.db == nil }
 
 // ---- activity log ---------------------------------------------------------
 
-// bundleRefSep is the separator of the ref-encoded bundle metadata
-// (Wave 13 Track G, C5). U+001F (unit separator) never appears in
-// caller-supplied idempotency refs, so the encoding is collision-free.
+// bundleRefSep is the separator of the legacy ref-encoded bundle
+// metadata (Wave 13 Track G, C5). U+001F (unit separator) never appears
+// in caller-supplied idempotency refs, so the encoding is collision-free.
+//
+// Wave 14 Track C (migration 0032_agent_bundle.sql) promoted the bundle
+// attachment to real columns (bundle_code, bundle_premium_kobo). New
+// writes store the plain caller ref plus the columns and NEVER encode;
+// the codec below remains only as the READ FALLBACK for rows written
+// before 0032 that were not (or could not be) backfilled.
 const bundleRefSep = "\x1f"
 
-// encodeActivityRef packs the Wave-13 insurance-bundle metadata into
-// agent_activity.ref — the table has no metadata column and no migration
-// is allowed this wave. Documented format:
+// decodeActivityRef reverses the Wave-13 ref encoding:
 //
 //	{callerRef}\x1fbundle:{code}:{premium_kobo}           (caller ref set)
 //	\x1fbundle:{code}:{premium_kobo}\x1f{activity id}     (no caller ref)
 //
-// The activity-id suffix keeps ref-less rows distinct under the
-// agent_activity_ref_uniq partial unique index (two bundle activities
-// with no caller ref must never dedupe each other). Activities without a
-// bundle store the caller ref unchanged, and the idempotency-by-ref
-// semantics are untouched: a repeated identical request encodes to the
-// identical stored ref.
-func encodeActivityRef(a agents.Activity) string {
-	if a.BundleCode == "" {
-		return a.Ref
-	}
-	meta := bundleRefSep + "bundle:" + a.BundleCode + ":" +
-		strconv.FormatInt(int64(a.BundlePremiumKobo), 10)
-	if a.Ref == "" {
-		return meta + bundleRefSep + a.ID
-	}
-	return a.Ref + meta
-}
-
-// decodeActivityRef reverses encodeActivityRef: a stored ref without the
-// separator is returned unchanged with no bundle metadata.
+// returning the plain caller ref and the bundle metadata. A stored ref
+// without the separator (every Wave-14 row) is returned unchanged with
+// no bundle metadata. The trailing activity-id suffix of the ref-less
+// encoding is discarded on decode.
 func decodeActivityRef(stored string) (ref, code string, premium money.Kobo) {
 	i := strings.Index(stored, bundleRefSep)
 	if i < 0 {
@@ -111,20 +102,25 @@ func parseBundleMeta(s string) (string, money.Kobo) {
 // SaveActivity appends one KPI activity row (agents.Repo). Idempotent by
 // (tenant, agent, ref) when Ref is set — a repeat write is a no-op — and
 // by (tenant, id) always. member_id is NULL when the row carries no
-// member link yet. Wave 13 bundle metadata rides inside the stored ref
-// (encodeActivityRef); the caller ref keeps its idempotency semantics.
+// member link yet. Since Wave 14 (0032_agent_bundle.sql) the bundle
+// attachment persists in the bundle_code/bundle_premium_kobo columns and
+// ref stores the plain caller ref — the Wave-13 ref encoding is gone.
+//
+// Ref-less rows store ref = ”: agent_activity_ref_uniq is a PARTIAL
+// unique index (WHERE ref <> ”), so ” rows are exempt from it and two
+// ref-less bundle activities never collapse each other — the Wave-13
+// synthetic activity-id ref suffix is no longer needed.
 func (r *AgentRepo) SaveActivity(ctx context.Context, a agents.Activity) error {
 	if r.nilDB() {
 		return nil
 	}
-	storedRef := encodeActivityRef(a)
 	return r.db.WithTenant(ctx, a.TenantID, func(tx *sql.Tx) error {
 		if a.Ref != "" {
 			var exists bool
 			if err := tx.QueryRowContext(ctx, `
 				SELECT EXISTS(SELECT 1 FROM agent_activity
 					WHERE tenant_id = $1 AND agent_id = $2 AND ref = $3)`,
-				a.TenantID, a.AgentID, storedRef).Scan(&exists); err != nil {
+				a.TenantID, a.AgentID, a.Ref).Scan(&exists); err != nil {
 				return err
 			}
 			if exists {
@@ -133,11 +129,12 @@ func (r *AgentRepo) SaveActivity(ctx context.Context, a agents.Activity) error {
 		}
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO agent_activity
-				(id, tenant_id, agent_id, member_id, activity_kind, amount_kobo, occurred_at, ref)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+				(id, tenant_id, agent_id, member_id, activity_kind, amount_kobo, occurred_at, ref,
+				 bundle_code, bundle_premium_kobo)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 			ON CONFLICT (tenant_id, id) DO NOTHING`,
 			a.ID, a.TenantID, a.AgentID, nullString(a.RSAID), string(a.Kind),
-			int64(a.Amount), a.At, storedRef)
+			int64(a.Amount), a.At, a.Ref, a.BundleCode, int64(a.BundlePremiumKobo))
 		return err
 	})
 }
@@ -151,7 +148,8 @@ func (r *AgentRepo) LoadActivities(ctx context.Context, tenantID, agentID, perio
 	}
 	var out []agents.Activity
 	err := r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
-		q := `SELECT id, tenant_id, agent_id, COALESCE(member_id,''), activity_kind, amount_kobo, occurred_at, ref
+		q := `SELECT id, tenant_id, agent_id, COALESCE(member_id,''), activity_kind, amount_kobo, occurred_at, ref,
+				bundle_code, bundle_premium_kobo
 			FROM agent_activity WHERE tenant_id = $1`
 		args := []any{tenantID}
 		if agentID != "" {
@@ -174,15 +172,19 @@ func (r *AgentRepo) LoadActivities(ctx context.Context, tenantID, agentID, perio
 		defer rows.Close()
 		for rows.Next() {
 			var a agents.Activity
-			var kind, storedRef string
+			var kind string
 			if err := rows.Scan(&a.ID, &a.TenantID, &a.AgentID, &a.RSAID,
-				&kind, (*int64)(&a.Amount), &a.At, &storedRef); err != nil {
+				&kind, (*int64)(&a.Amount), &a.At, &a.Ref,
+				&a.BundleCode, (*int64)(&a.BundlePremiumKobo)); err != nil {
 				return err
 			}
 			a.Kind = agents.ActivityKind(kind)
-			// Unpack the ref-encoded bundle metadata (Wave 13; rows
-			// without a bundle get their caller ref back unchanged).
-			a.Ref, a.BundleCode, a.BundlePremiumKobo = decodeActivityRef(storedRef)
+			if a.BundleCode == "" {
+				// Legacy fallback: rows written before migration 0032
+				// (and any malformed row the backfill deliberately
+				// skipped) still carry the bundle ref-encoded; decode it.
+				a.Ref, a.BundleCode, a.BundlePremiumKobo = decodeActivityRef(a.Ref)
+			}
 			out = append(out, a)
 		}
 		return rows.Err()
@@ -298,9 +300,10 @@ func (r *AgentRepo) LoadAssessments(ctx context.Context, tenantID, agentID, peri
 		// Close before the derived-mix queries: lib/pq cannot run a new
 		// statement on this tx while the result set is still open.
 		rows.Close()
-		// Wave 13 (C5): the bundle mix is derived state — recomputed
-		// from the activity log's ref-encoded bundle metadata so a
-		// restored assessment is complete without a schema change.
+		// Wave 13 (C5) / Wave 14 (0032): the bundle mix is derived
+		// state — recomputed from the activity log's bundle columns
+		// (with the ref-codec fallback for pre-0032 rows) so a restored
+		// assessment is complete.
 		for i := range out {
 			mix, err := agentBundleMix(ctx, tx, tenantID, out[i].AgentID, out[i].Period)
 			if err != nil {
@@ -314,19 +317,20 @@ func (r *AgentRepo) LoadAssessments(ctx context.Context, tenantID, agentID, peri
 }
 
 // agentBundleMix recomputes one (agent, period) bundle mix from the
-// ref-encoded bundle metadata in agent_activity (Wave 13 Track G, C5) —
-// the assessment row has no bundle column, so the mix is derived on read
-// exactly as the engine derives it on assess. Non-quarter periods carry
-// no window and yield nil.
+// bundle columns in agent_activity (Wave 14, 0032_agent_bundle.sql),
+// falling back to the ref-encoded metadata for rows written before 0032
+// (Wave 13 Track G, C5) — the assessment row has no bundle column, so
+// the mix is derived on read exactly as the engine derives it on assess.
+// Non-quarter periods carry no window and yield nil.
 func agentBundleMix(ctx context.Context, tx *sql.Tx, tenantID, agentID, period string) (map[string]agents.BundleStat, error) {
 	start, end, err := agentQuarterWindow(period)
 	if err != nil {
 		return nil, nil
 	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT ref FROM agent_activity
+		SELECT ref, bundle_code, bundle_premium_kobo FROM agent_activity
 		WHERE tenant_id = $1 AND agent_id = $2 AND occurred_at >= $3 AND occurred_at < $4
-		  AND position(($5 || 'bundle:') IN ref) > 0`,
+		  AND (bundle_code <> '' OR position(($5 || 'bundle:') IN ref) > 0)`,
 		tenantID, agentID, start, end, bundleRefSep)
 	if err != nil {
 		return nil, err
@@ -334,11 +338,15 @@ func agentBundleMix(ctx context.Context, tx *sql.Tx, tenantID, agentID, period s
 	defer rows.Close()
 	var mix map[string]agents.BundleStat
 	for rows.Next() {
-		var storedRef string
-		if err := rows.Scan(&storedRef); err != nil {
+		var storedRef, code string
+		var premium money.Kobo
+		if err := rows.Scan(&storedRef, &code, (*int64)(&premium)); err != nil {
 			return nil, err
 		}
-		_, code, premium := decodeActivityRef(storedRef)
+		if code == "" {
+			// Legacy pre-0032 row: decode the ref-encoded metadata.
+			_, code, premium = decodeActivityRef(storedRef)
+		}
 		if code == "" {
 			continue
 		}

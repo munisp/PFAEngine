@@ -167,3 +167,59 @@ func TestWithdrawalIDLocalWithoutOwner(t *testing.T) {
 		t.Fatalf("account-local ID: %s", a.Withdrawals[0].ID)
 	}
 }
+
+// Wave 14 (Track B): boot restore — the durable withdrawal register is
+// authoritative (DB-wins per account): a settled row restores settled,
+// an open row restores open (live breaches still compute on read), the
+// withdrawal-ID counter follows the restored register, and the 7-day
+// cadence clock fast-forwards to the latest restored request.
+func TestRestoreWithdrawalsDBWins(t *testing.T) {
+	t0 := time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+	paid := t0.Add(20 * time.Hour) // on time
+	durable := []Withdrawal{
+		{ID: "prs-1-cw-1", Amount: money.NGN(1000), RequestedAt: t0, DueAt: t0.Add(24 * time.Hour), PaidAt: &paid},
+		{ID: "prs-1-cw-2", Amount: money.NGN(500), RequestedAt: t0.Add(26 * time.Hour), DueAt: t0.Add(50 * time.Hour)},
+	}
+	a := Open(t0)
+	a.OwnerID = "prs-1"
+	// A stale in-memory register must be REPLACED (DB wins).
+	a.Withdrawals = []Withdrawal{{ID: "prs-1-cw-1", Amount: 1, RequestedAt: t0, DueAt: t0.Add(24 * time.Hour)}}
+	a.RestoreWithdrawals(durable)
+	if len(a.Withdrawals) != 2 {
+		t.Fatalf("restored register: %+v", a.Withdrawals)
+	}
+	settled, ok := a.Withdrawal("prs-1-cw-1")
+	if !ok || settled.PaidAt == nil || !settled.PaidAt.Equal(paid) || settled.Breach {
+		t.Fatalf("settled row must restore settled (on time): %+v", settled)
+	}
+	open, ok := a.Withdrawal("prs-1-cw-2")
+	if !ok || open.PaidAt != nil {
+		t.Fatalf("open row must restore open: %+v", open)
+	}
+	// Live breach view works off the restored register.
+	if reg := a.WithdrawalRegister(t0.Add(51 * time.Hour)); !reg[1].Breach {
+		t.Fatal("restored open row past due_at must surface as a live breach")
+	}
+	// The cadence clock fast-forwarded to the latest restored request.
+	if !a.LastContingentWithdrawal.Equal(t0.Add(26 * time.Hour)) {
+		t.Fatalf("cadence clock = %v", a.LastContingentWithdrawal)
+	}
+	// The ID counter follows the restored register (cw-<len+1>), and the
+	// cadence gate applies from the restored clock.
+	a.Contingent = money.NGN(10000)
+	next := t0.Add(26 * time.Hour).Add(WithdrawalCadence)
+	if err := a.WithdrawContingent(money.NGN(100), next.Add(-time.Second)); !errors.Is(err, ErrWithdrawalCadence) {
+		t.Fatalf("inside restored cadence = %v, want ErrWithdrawalCadence", err)
+	}
+	if err := a.WithdrawContingent(money.NGN(100), next); err != nil {
+		t.Fatal(err)
+	}
+	if id := a.Withdrawals[2].ID; id != "prs-1-cw-3" {
+		t.Fatalf("next ID after restore = %s, want prs-1-cw-3", id)
+	}
+	// A re-mark on the restored settled row is still rejected (payout
+	// evidence never rewrites after a restart either).
+	if _, err := a.MarkWithdrawalPaid("prs-1-cw-1", next); !errors.Is(err, ErrWithdrawalPaid) {
+		t.Fatalf("re-mark restored settled row = %v, want ErrWithdrawalPaid", err)
+	}
+}

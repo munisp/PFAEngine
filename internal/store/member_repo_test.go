@@ -292,3 +292,118 @@ func TestMemberRepoRestart(t *testing.T) {
 		t.Fatal("post-restart ack not durable")
 	}
 }
+
+// TestMemberRepoMergeRehome covers the Wave 14 (Track A) RSA-merge
+// durability path against the live DB: member.Registry.MergeRSA re-homes
+// the duplicate's nominee/employment rows onto the primary (the Save*
+// conflict updates re-key rsa_id) and persists the terminal MERGED
+// duplicate; a fresh registry Restore then rebuilds the exact post-merge
+// state. Unique IDs per run keep the global PKs collision-free.
+func TestMemberRepoMergeRehome(t *testing.T) {
+	repo, tenant := openMemberRepo(t)
+	ctx := context.Background()
+	suffix := tenant[len("mem-repo-"):]
+
+	p := member.Person{
+		ID: "w14a-prs-" + suffix, TenantID: tenant, FullName: "Adaeze Okafor",
+		DOB: "1980-04-12", Phone: "+234801", Email: "ada@example.com",
+		Category: member.CatActive, CreatedAt: time.Now().UTC().Truncate(time.Millisecond),
+	}
+	if err := repo.SavePerson(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	primary := member.RSA{
+		ID: "w14a-rsa-p-" + suffix, TenantID: tenant, PersonID: p.ID,
+		PIN: "W14AP" + suffix, PINStatus: member.PINIssued, FundID: "FUND1",
+		Status: "ACTIVE", OpenedAt: time.Now().UTC().Truncate(time.Millisecond),
+	}
+	dup := member.RSA{
+		ID: "w14a-rsa-d-" + suffix, TenantID: tenant, PersonID: p.ID,
+		PIN: "W14AD" + suffix, PINStatus: member.PINIssued, FundID: "FUND1",
+		Status: "ACTIVE", OpenedAt: time.Now().UTC().Truncate(time.Millisecond),
+	}
+	for _, rsa := range []member.RSA{primary, dup} {
+		if err := repo.SaveRSA(ctx, rsa); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nom := member.Nominee{ID: "w14a-nom-" + suffix, Name: "Child", Relationship: "CHILD", SharePercent: 40, EvidenceRef: "ev-1"}
+	emp := member.Employment{ID: "w14a-emp-" + suffix, EmployerID: "emp-1", From: "2020-01-01"}
+	if err := repo.SaveNominee(ctx, tenant, dup.ID, nom); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SaveEmployment(ctx, tenant, dup.ID, emp); err != nil {
+		t.Fatal(err)
+	}
+
+	// The merge write-through: re-home the rows onto the primary and
+	// persist the duplicate's terminal state (mirrors
+	// member.Registry.MergeRSA's repo calls).
+	if err := repo.SaveNominee(ctx, tenant, primary.ID, nom); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.SaveEmployment(ctx, tenant, primary.ID, emp); err != nil {
+		t.Fatal(err)
+	}
+	dup.Status = member.StatusMerged
+	dup.PINStatus = member.PINMerged
+	if err := repo.SaveRSA(ctx, dup); err != nil {
+		t.Fatal(err)
+	}
+
+	// Durable state: the rows moved (no duplicates left behind) and the
+	// duplicate is terminally MERGED.
+	noms, err := repo.LoadNominees(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(noms) != 1 || noms[0].RSAID != primary.ID {
+		t.Fatalf("nominees after move = %+v", noms)
+	}
+	emps, err := repo.LoadEmployments(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emps) != 1 || emps[0].RSAID != primary.ID {
+		t.Fatalf("employments after move = %+v", emps)
+	}
+	rsas, err := repo.LoadRSAs(ctx, tenant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotDup *member.RSA
+	for i := range rsas {
+		if rsas[i].ID == dup.ID {
+			gotDup = &rsas[i]
+		}
+	}
+	if gotDup == nil || gotDup.Status != member.StatusMerged || gotDup.PINStatus != member.PINMerged || gotDup.PIN != dup.PIN {
+		t.Fatalf("durable duplicate = %+v", gotDup)
+	}
+
+	// Full registry round-trip: Restore rebuilds the post-merge state —
+	// associations on the primary, merged duplicate out of the lookups,
+	// retired PIN still reserved.
+	reg := member.NewRegistry()
+	reg.SetRepo(repo)
+	if err := reg.Restore(ctx, tenant); err != nil {
+		t.Fatal(err)
+	}
+	gotPrimary, ok := reg.GetRSA(primary.ID)
+	if !ok || len(gotPrimary.Nominees) != 1 || len(gotPrimary.Employment) != 1 {
+		t.Fatalf("restored primary = %+v", gotPrimary)
+	}
+	if _, ok := reg.RSAByPIN(dup.PIN); ok {
+		t.Fatal("restored merged duplicate must not resolve by PIN")
+	}
+	if got, ok := reg.RSAByPIN(primary.PIN); !ok || got.ID != primary.ID {
+		t.Fatal("restored primary must resolve by PIN")
+	}
+	fresh, err := reg.OpenRSA(tenant, p.ID, "FUND1", "SCHEME1", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.AckPIN(fresh.ID, dup.PIN); !errors.Is(err, member.ErrDuplicatePIN) {
+		t.Fatalf("re-issue of merged PIN after restore = %v, want ErrDuplicatePIN", err)
+	}
+}
