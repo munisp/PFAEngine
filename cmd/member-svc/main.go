@@ -254,6 +254,7 @@ func main() {
 	var ledgerRepo *store.LedgerRepo
 	var ledgerAcctRepo *store.LedgerAccountRepo
 	var memberRepo *store.MemberRepo
+	var instantRepo *store.InstantRepo
 	var geoDB *store.DB
 	var authStore authn.AccountStore = authn.NewMemStore()
 	if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
@@ -285,6 +286,7 @@ func main() {
 		ledgerRepo = store.NewLedgerRepo(db)
 		ledgerAcctRepo = store.NewLedgerAccountRepo(db)
 		memberRepo = store.NewMemberRepo(db)
+		instantRepo = store.NewInstantRepo(db)
 		// Wave 6: audit hash chain writes through to the durable WORM
 		// audit_event table (fork-safe per-tenant serialization).
 		audit.OnError = func(err error) { log.Printf("member-svc: audit write-through: %v", err) }
@@ -482,6 +484,22 @@ func main() {
 			}
 			if err := d.agents.Restore(context.Background(), t); err != nil {
 				log.Printf("member-svc: agents KPI restore %s: %v", t, err)
+			}
+		}
+	}
+	// Wave 11 (Track A, NFR-10): the instant top-up idempotency store
+	// writes through to Postgres and rehydrates on boot (DB-wins per
+	// reference) — a rail settlement webhook for a top-up initiated
+	// before a restart now settles instead of failing closed with 404
+	// UNKNOWN_REFERENCE (db/migrations/0022_instant_topup.sql).
+	if instantRepo != nil {
+		instantTopups.AttachRepo(instantRepo)
+		for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+			if t = strings.TrimSpace(t); t == "" {
+				continue
+			}
+			if err := instantTopups.Restore(context.Background(), t); err != nil {
+				log.Printf("member-svc: instant top-up restore %s: %v", t, err)
 			}
 		}
 	}

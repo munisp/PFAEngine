@@ -1,16 +1,18 @@
 package store
 
-// Wave 10 APA KPI persistence: Postgres round trips for AgentRepo
+// Wave 10/11 APA KPI persistence: Postgres round trips for AgentRepo
 // (activity log with ref idempotency + period filter, assessments with
-// bps->per-mille conversion and gate-flag re-derivation, WORM commission
-// ledger with kind). Live-DB coverage is gated on TEST_DATABASE_URL with
-// db/migrations applied through 0021_apa_persistence.sql. All table keys
-// are tenant-scoped, so the unique per-run test tenant isolates the test
-// from any dirty state other tracks leave behind — no wipes needed (the
-// commission ledger is WORM anyway).
+// bps->per-mille conversion, durable observation detail (0023) and the
+// NULL gate-flag fallback for pre-0023 rows, WORM commission ledger with
+// kind). Live-DB coverage is gated on TEST_DATABASE_URL with
+// db/migrations applied through 0023_apa_assessment_detail.sql. All
+// table keys are tenant-scoped, so the unique per-run test tenant
+// isolates the test from any dirty state other tracks leave behind — no
+// wipes needed (the commission ledger is WORM anyway).
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"testing"
 	"time"
@@ -121,10 +123,12 @@ func TestAgentRepoAssessmentRoundTrip(t *testing.T) {
 	asm := agents.KPIAssessment{
 		ID: "agk-1", TenantID: tenant, AgentID: "agt-1", Period: "2026-Q4",
 		Observation: agents.KPIObservation{
-			Enrolments: 25, EligibleBase: 25, Contributors: 10,
+			Enrolments: 25, EligibleBase: 25, Contributors: 10, Withdrawals: 1,
 			ContributionRateBps: 4000, WithdrawalRateBps: 1001,
+			MobilisedKobo: money.NGN(250000),
 		},
 		Band: agents.BandB, MultiplierBps: agents.MultiplierBandB,
+		BonusGated:         true,
 		BonusPct:           agents.BonusPctBandB,
 		ManagementFeesKobo: money.NGN(100000), BonusKobo: money.NGN(20000),
 		AssessedAt: time.Now().UTC().Truncate(time.Millisecond),
@@ -161,6 +165,17 @@ func TestAgentRepoAssessmentRoundTrip(t *testing.T) {
 	if !g.BonusGated || g.HardGated {
 		t.Fatalf("gate flags = bonus %v hard %v", g.BonusGated, g.HardGated)
 	}
+	// Wave 11 (0023): the volatile observation detail is durable too — a
+	// restored assessment is complete (money integers round-trip exactly).
+	if g.Observation.EligibleBase != 25 || g.Observation.Contributors != 10 {
+		t.Fatalf("observation counters = %+v", g.Observation)
+	}
+	if g.Observation.MobilisedKobo != money.NGN(250000) {
+		t.Fatalf("mobilised = %d, want %d", g.Observation.MobilisedKobo, money.NGN(250000))
+	}
+	if g.ManagementFeesKobo != money.NGN(100000) || g.BonusKobo != money.NGN(20000) {
+		t.Fatalf("fee/bonus detail = %+v", g)
+	}
 	// Filters.
 	byPeriod, err := repo.LoadAssessments(ctx, tenant, "", "2026-Q4")
 	if err != nil || len(byPeriod) != 1 {
@@ -168,6 +183,55 @@ func TestAgentRepoAssessmentRoundTrip(t *testing.T) {
 	}
 	if none, err := repo.LoadAssessments(ctx, tenant, "agt-2", ""); err != nil || len(none) != 0 {
 		t.Fatalf("LoadAssessments agt-2 = %v, %v", none, err)
+	}
+}
+
+// TestAgentRepoAssessmentLegacyGateFallback covers rows written before
+// migration 0023: they carry NULL bonus_gated/hard_gated and zero detail,
+// so LoadAssessments must re-derive the gate flags from the stored
+// withdrawal rate (the pre-0023 behaviour) while the detail reloads as
+// zero and the WORM ledger stays the money truth.
+func TestAgentRepoAssessmentLegacyGateFallback(t *testing.T) {
+	repo, _, tenant := openAgentRepo(t)
+	ctx := context.Background()
+
+	// Insert a pre-0023-shaped row (explicit legacy column list only) so
+	// bonus_gated/hard_gated stay NULL.
+	legacyAt := time.Now().UTC().Truncate(time.Millisecond)
+	err := repo.db.WithTenant(ctx, tenant, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO agent_kpi_assessment
+				(id, tenant_id, agent_id, period, band, enrolments,
+				 retention_mille, withdrawal_rate_mille, commission_multiplier_mille,
+				 apa_bonus_pct, assessed_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+			"agk-legacy", tenant, "agt-1", "2026-Q3", agents.BandA, 120,
+			750, 210, 1250, 40, legacyAt)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := repo.LoadAssessments(ctx, tenant, "agt-1", "2026-Q3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("LoadAssessments = %d rows, want 1", len(got))
+	}
+	g := got[0]
+	// 210 per-mille -> 2100 bps > 20% hard gate: both flags re-derive.
+	if g.Observation.WithdrawalRateBps != 2100 {
+		t.Fatalf("withdrawal rate = %d, want 2100", g.Observation.WithdrawalRateBps)
+	}
+	if !g.BonusGated || !g.HardGated {
+		t.Fatalf("legacy gate fallback = bonus %v hard %v, want both true", g.BonusGated, g.HardGated)
+	}
+	// Pre-0023 rows have no detail: it reloads as zero.
+	if g.Observation.EligibleBase != 0 || g.Observation.Contributors != 0 ||
+		g.Observation.MobilisedKobo != 0 || g.ManagementFeesKobo != 0 || g.BonusKobo != 0 {
+		t.Fatalf("legacy detail = %+v, want zero", g)
 	}
 }
 

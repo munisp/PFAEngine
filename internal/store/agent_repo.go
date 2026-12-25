@@ -4,9 +4,12 @@ package store
 // the activity log (agent_activity), the per-(agent, period) KPI
 // assessments (agent_kpi_assessment) and the WORM commission ledger
 // (agent_commission, now with kind). See
-// db/migrations/0021_apa_persistence.sql. The in-memory engine in
-// internal/agents writes through (agents.Repo) and rehydrates on boot
-// (Engine.Restore, DB-wins).
+// db/migrations/0021_apa_persistence.sql (table) and
+// 0023_apa_assessment_detail.sql (Wave 11: the volatile observation
+// detail — eligible base, contributors, mobilised/management-fee/bonus
+// kobo, gate flags — made durable so a restored assessment is complete).
+// The in-memory engine in internal/agents writes through (agents.Repo)
+// and rehydrates on boot (Engine.Restore, DB-wins).
 //
 // Rates persist as integer per-mille of the unit (retention 70% = 700,
 // multiplier 1.25x = 1250), matching the migration's column contract;
@@ -133,24 +136,35 @@ func (r *AgentRepo) SaveAssessment(ctx context.Context, a agents.KPIAssessment) 
 			INSERT INTO agent_kpi_assessment
 				(id, tenant_id, agent_id, period, band, enrolments,
 				 retention_mille, withdrawal_rate_mille, commission_multiplier_mille,
-				 apa_bonus_pct, assessed_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+				 apa_bonus_pct, assessed_at,
+				 eligible_base, contributors, mobilised_kobo,
+				 management_fees_kobo, bonus_kobo, bonus_gated, hard_gated)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 			ON CONFLICT (tenant_id, agent_id, period) DO NOTHING`,
 			a.ID, a.TenantID, a.AgentID, a.Period, a.Band, a.Observation.Enrolments,
 			a.Observation.ContributionRateBps/10, (a.Observation.WithdrawalRateBps+9)/10,
-			a.MultiplierBps/10, a.BonusPct, a.AssessedAt)
+			a.MultiplierBps/10, a.BonusPct, a.AssessedAt,
+			a.Observation.EligibleBase, a.Observation.Contributors,
+			int64(a.Observation.MobilisedKobo),
+			int64(a.ManagementFeesKobo), int64(a.BonusKobo), a.BonusGated, a.HardGated)
 		return err
 	})
 }
 
 // LoadAssessments lists a tenant's KPI assessments, oldest first
 // (agents.Repo); agentID and period are optional filters. The stored
-// columns carry the assessed result (band, rates, multiplier, bonus pct);
-// volatile observation detail that is not part of the column contract
-// (eligible base, contributors, mobilised kobo, management fees, bonus
-// kobo) is not persisted and reloads as zero — the bonus money itself
-// stays in the WORM commission ledger (ListCommissions). The gate flags
-// re-derive from the stored withdrawal rate.
+// columns carry the assessed result (band, rates, multiplier, bonus pct)
+// and — since 0023_apa_assessment_detail.sql — the full observation
+// detail (eligible base, contributors, mobilised kobo, management-fee
+// kobo, bonus kobo, gate flags), so a restored assessment is complete.
+// The bonus money itself stays in the WORM commission ledger
+// (ListCommissions) — bonus_kobo here is observation detail, not a
+// payment record.
+//
+// Gate-flag fallback: rows written before migration 0023 carry NULL
+// bonus_gated/hard_gated; for those the flags re-derive from the stored
+// withdrawal rate (the pre-0023 behaviour). Post-0023 rows use the
+// stored flags.
 func (r *AgentRepo) LoadAssessments(ctx context.Context, tenantID, agentID, period string) ([]agents.KPIAssessment, error) {
 	if r.nilDB() {
 		return nil, nil
@@ -159,7 +173,9 @@ func (r *AgentRepo) LoadAssessments(ctx context.Context, tenantID, agentID, peri
 	err := r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
 		q := `SELECT id, tenant_id, agent_id, period, band, enrolments,
 				retention_mille, withdrawal_rate_mille, commission_multiplier_mille,
-				apa_bonus_pct, assessed_at
+				apa_bonus_pct, assessed_at,
+				eligible_base, contributors, mobilised_kobo,
+				management_fees_kobo, bonus_kobo, bonus_gated, hard_gated
 			FROM agent_kpi_assessment WHERE tenant_id = $1`
 		args := []any{tenantID}
 		if agentID != "" {
@@ -179,16 +195,30 @@ func (r *AgentRepo) LoadAssessments(ctx context.Context, tenantID, agentID, peri
 		for rows.Next() {
 			var a agents.KPIAssessment
 			var retention, withdrawal, multiplier int
+			var bonusGated, hardGated sql.NullBool
 			if err := rows.Scan(&a.ID, &a.TenantID, &a.AgentID, &a.Period, &a.Band,
 				&a.Observation.Enrolments, &retention, &withdrawal, &multiplier,
-				&a.BonusPct, &a.AssessedAt); err != nil {
+				&a.BonusPct, &a.AssessedAt,
+				&a.Observation.EligibleBase, &a.Observation.Contributors,
+				(*int64)(&a.Observation.MobilisedKobo),
+				(*int64)(&a.ManagementFeesKobo), (*int64)(&a.BonusKobo),
+				&bonusGated, &hardGated); err != nil {
 				return err
 			}
 			a.Observation.ContributionRateBps = int64(retention) * 10
 			a.Observation.WithdrawalRateBps = int64(withdrawal) * 10
 			a.MultiplierBps = int64(multiplier) * 10
-			a.BonusGated = a.Observation.WithdrawalRateBps > agents.BonusGateWithdrawalRateBps
-			a.HardGated = a.Observation.WithdrawalRateBps > agents.HardGateWithdrawalRateBps
+			if bonusGated.Valid {
+				a.BonusGated = bonusGated.Bool
+			} else {
+				// Pre-0023 fallback: re-derive from the stored rate.
+				a.BonusGated = a.Observation.WithdrawalRateBps > agents.BonusGateWithdrawalRateBps
+			}
+			if hardGated.Valid {
+				a.HardGated = hardGated.Bool
+			} else {
+				a.HardGated = a.Observation.WithdrawalRateBps > agents.HardGateWithdrawalRateBps
+			}
 			out = append(out, a)
 		}
 		return rows.Err()

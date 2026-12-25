@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/contribution"
+	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/vendors"
 )
 
@@ -146,5 +150,84 @@ func TestInstantRailWebhookUnconfiguredSecretFailsClosed(t *testing.T) {
 	code, _ := signedWebhook(t, h, "", settledBody("evt-1", "inst-x", 100), false)
 	if code != http.StatusServiceUnavailable {
 		t.Fatalf("unconfigured code = %d, want 503", code)
+	}
+}
+
+// TestInstantRailWebhookSettlesPreRestartTopup is the Wave-11 (Track A)
+// regression: a top-up initiated before a service restart settles via
+// the signed webhook afterwards. The "pre-restart" PENDING row is
+// pre-seeded directly into the durable repo; a FRESH InstantStore
+// (simulating the restarted process) rehydrates it via Restore; the
+// webhook then confirms it — 200 CONFIRMED and the member-RSA credit
+// posts (previously this was 404 UNKNOWN_REFERENCE and the money rode
+// the recon fallback). Live-DB: gated on TEST_DATABASE_URL.
+func TestInstantRailWebhookSettlesPreRestartTopup(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	db, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	repo := store.NewInstantRepo(db)
+	// Unique reference + idempotency key per run (nanosecond timestamp)
+	// — no cleanup needed.
+	suffix := time.Now().Format("20060102150405.000000000")
+	ref := "inst-prerestart-" + suffix
+
+	const secret = "test-webhook-secret"
+	stubWebhookSecret(t, secret)
+	memberID := "p-prerestart"
+	amount := money.NGN(1250)
+
+	// Pre-seed the "pre-restart" PENDING row (what Wave-9 initiation
+	// would have written through before the process died).
+	pre := contribution.InstantRecord{
+		Topup: contribution.InstantTopup{
+			Reference: ref, TenantID: "t1", MemberID: memberID,
+			Rail: "paystack", Amount: amount, Status: contribution.InstantPending,
+			InitiatedAt: time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC),
+		},
+		IdempotencyKey: "pre-restart-key-" + suffix,
+	}
+	if err := repo.Save(ctx, pre); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulated restart: swap in a FRESH store, attach the durable repo
+	// and rehydrate tenant t1 (the main.go boot path).
+	prevStore := instantTopups
+	instantTopups = contribution.NewInstantStore()
+	t.Cleanup(func() { instantTopups = prevStore })
+	instantTopups.AttachRepo(repo)
+	if err := instantTopups.Restore(ctx, "t1"); err != nil {
+		t.Fatal(err)
+	}
+
+	d := newTestDeps()
+	h := d.handler()
+
+	// The settlement webhook for the pre-restart top-up now applies:
+	// 200 CONFIRMED + the member-RSA credit posts.
+	evtID := "evt-pre-1-" + suffix
+	code, out := signedWebhook(t, h, secret, settledBody(evtID, ref, int64(amount)), true)
+	if code != http.StatusOK || out["status"] != "CONFIRMED" || out["ledger_posted"] != true {
+		t.Fatalf("pre-restart confirm: code=%d out=%v", code, out)
+	}
+	if got := d.ledger.Balance(rsaAccount(memberID)); int64(got) != int64(amount) {
+		t.Fatalf("member RSA balance = %d, want %d", got, amount)
+	}
+	// Terminal state durable: a replay after ANOTHER restart is a
+	// duplicate no-op (the event id restored as the replay anchor).
+	restarted := contribution.NewInstantStore()
+	restarted.AttachRepo(repo)
+	if err := restarted.Restore(ctx, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, res := restarted.Settle(evtID, ref, amount, contribution.InstantConfirmed, "", time.Now().UTC()); res != contribution.ConfirmDuplicate {
+		t.Fatalf("post-restore replay = %s", res)
 	}
 }

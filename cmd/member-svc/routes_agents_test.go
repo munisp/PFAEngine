@@ -135,6 +135,37 @@ func TestAgentsAssessRoute(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil || len(list.Assessments) != 1 {
 		t.Fatalf("list = %+v, %v", list, err)
 	}
+	// Wave 11: the listed assessment carries the full detail (management-
+	// fee base here; the observation detail persisted via 0023 on the
+	// repo path) — a restart-restore serves complete assessments.
+	if got := list.Assessments[0]; got.ManagementFeesKobo != money.NGN(1000000) ||
+		got.Band != agents.BandC || got.Period != "2026-Q4" {
+		t.Fatalf("listed assessment = %+v", got)
+	}
+	// Additive JSON contract: the observation detail keys are present in
+	// the payload (no renames/removals against the Wave-10 shape).
+	var raw struct {
+		Assessments []map[string]any `json:"assessments"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &raw); err != nil || len(raw.Assessments) != 1 {
+		t.Fatalf("raw list = %v, %v", raw, err)
+	}
+	obs, ok := raw.Assessments[0]["observation"].(map[string]any)
+	if !ok {
+		t.Fatalf("observation missing: %v", raw.Assessments[0])
+	}
+	for _, k := range []string{"eligible_base", "contributors", "mobilised_kobo"} {
+		if _, ok := obs[k]; !ok {
+			t.Fatalf("observation.%s missing: %v", k, obs)
+		}
+	}
+	// bonus_gated/hard_gated stay omitempty (Wave-10 contract): they are
+	// absent here because this assessment is not gated.
+	for _, k := range []string{"management_fees_kobo", "bonus_kobo"} {
+		if _, ok := raw.Assessments[0][k]; !ok {
+			t.Fatalf("assessment.%s missing: %v", k, raw.Assessments[0])
+		}
+	}
 	rr = agentsReq(t, h, http.MethodGet, "/api/v1/agents/assessments?period=2027-Q1", "t1", "", "STAFF")
 	if err := json.Unmarshal(rr.Body.Bytes(), &list); err != nil || len(list.Assessments) != 0 {
 		t.Fatalf("period filter = %+v, %v", list, err)
