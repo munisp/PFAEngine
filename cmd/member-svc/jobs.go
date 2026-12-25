@@ -33,6 +33,9 @@ import (
 	"github.com/munisp/pfaengine/internal/grouplife"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/investment"
+	// --- Wave 15 Track C: ISPO ---
+	"github.com/munisp/pfaengine/internal/ispo"
+	// --- end Wave 15 Track C: ISPO ---
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/notify"
@@ -1975,3 +1978,80 @@ func (d *deps) jobESignExpire(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- end Wave 14 Track B: e-sign expiry sweep ---
+
+// # --- Wave 15 Track C: ISPO deduction generation ---
+// ISPO (Irrevocable Standing Payment Order, internal/ispo +
+// db/migrations/0035_ispo.sql): an employer — typically a state
+// government such as Ondo State under its amended pension law — signs an
+// irrevocable standing order instructing deduction of pension
+// contributions AT SOURCE from its allocations (e.g. FAAC), paid
+// directly to the pension infrastructure. This job generates the monthly
+// EXPECTED deduction rows for every ACTIVE instrument for the period
+// (cron SCHED_ISPO_DEDUCTIONS, daily 07:31, generating for the current
+// YYYY-MM). No money moves here: FIXED_AMOUNT rows carry the standing
+// order amount; SCHEDULE_LINKED rows derive the expected amount from the
+// payroll schedule gross via the store-backed PayrollSource — an unwired
+// source (no DATABASE_URL) or a payroll miss records expected_kobo=0 with
+// a data_gap reason (fail-closed, mirroring the group-life coverage
+// honesty rule). Executions (cash at source) post Dr
+// faac-clearing:{employer} / Cr contribution-suspense:{employer} via the
+// execute route; SHORTFALL rows are the ISPO-provenance arrears flag —
+// the actual PRA s.11 penalty accrual stays in jobPenaltiesAccrue over
+// recon defaults (the handoff documented in internal/ispo).
+// Idempotent: existing rows are never regenerated, so a re-run reports
+// skipped_existing and generates nothing twice.
+// ---------------------------------------------------------------------------
+
+// jobISPOGenerate handles POST /api/v1/jobs/ispo-generate?period=YYYY-MM
+// — the daily generation of EXPECTED ISPO deductions for the tenant's
+// ACTIVE instruments (period defaults to the current YYYY-MM).
+func (d *deps) jobISPOGenerate(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	if d.ispo == nil {
+		httpsrv.WriteError(w, http.StatusServiceUnavailable, "ISPO_UNCONFIGURED",
+			errors.New("ISPO engine not configured"))
+		return
+	}
+	tenant := httpsrv.TenantOf(r)
+	started := time.Now().UTC()
+	period := strings.TrimSpace(r.URL.Query().Get("period"))
+	if period == "" {
+		period = started.Format("2006-01")
+	}
+	ispoEnsureRestored(r.Context(), d.ispo, tenant)
+	if d.ledger != nil {
+		d.ispo.SetLedger(d.ledger) // idempotent wiring (tests build deps directly)
+	}
+	res, err := d.ispo.GeneratePeriod(r.Context(), tenant, period)
+	if err != nil {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_PERIOD", err)
+		return
+	}
+	d.writeJob(w, tenant, "ispo-generate", started, map[string]any{
+		"period":           res.Period,
+		"instruments":      res.Instruments,
+		"generated":        res.Generated,
+		"skipped_existing": res.SkippedExisting,
+		"data_gaps":        res.DataGaps,
+		"deductions":       res.Deductions,
+	})
+}
+
+// ispoEnsureRestored lazily rehydrates a tenant's ISPO register into the
+// engine (idempotent per tenant — ispo.Engine.Restore tracks the
+// per-tenant flag; a restore failure retries on the next call, fail-loud
+// in the logs, never silently skipped). Tenants in the boot list are
+// restored at startup (main.go Wave 15 Track C block); this covers the
+// rest on first touch.
+func ispoEnsureRestored(ctx context.Context, eng *ispo.Engine, tenant string) {
+	if eng.Restored(tenant) {
+		return
+	}
+	if err := eng.Restore(ctx, tenant); err != nil {
+		log.Printf("member-svc: ispo restore %s: %v", tenant, err)
+	}
+}
+
+// --- end Wave 15 Track C: ISPO deduction generation ---

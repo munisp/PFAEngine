@@ -56,6 +56,9 @@ import (
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/i18n"
 	"github.com/munisp/pfaengine/internal/invmandate"
+	// --- Wave 15 Track C: ISPO ---
+	"github.com/munisp/pfaengine/internal/ispo"
+	// --- end Wave 15 Track C: ISPO ---
 	"github.com/munisp/pfaengine/internal/kyb"
 	"github.com/munisp/pfaengine/internal/kyc"
 	"github.com/munisp/pfaengine/internal/ledger"
@@ -140,6 +143,16 @@ type deps struct {
 	// (FSD Africa $750m platform use case).
 	invmandate     *invmandate.Engine
 	invmandateRepo *store.InvMandateRepo
+	// --- Wave 15 Track C: ISPO ---
+	// ispo is the Irrevocable Standing Payment Order register + monthly
+	// deduction schedule (internal/ispo): staff-registered standing
+	// orders (one ACTIVE per employer), the daily generation job,
+	// ledger-posted executions, shortfall flagging and the dual-
+	// controlled waiver. ispoRepo is its Postgres write-through AND the
+	// SCHEDULE_LINKED PayrollSource (nil unless DATABASE_URL is set).
+	ispo     *ispo.Engine
+	ispoRepo *store.ISPORepo
+	// --- end Wave 15 Track C: ISPO ---
 	// Tranche 17: 15-innovation engines (in-memory cores; persisted
 	// domains write through to innovateRepo when DATABASE_URL is set).
 	escalation *escalation.Engine
@@ -599,6 +612,48 @@ func main() {
 		}
 	}
 	// --- end Wave 13 Track A: e-sign ---
+
+	// --- Wave 15 Track C: ISPO ---
+	// Irrevocable Standing Payment Order register + monthly deduction
+	// schedule (internal/ispo, db/migrations/0035_ispo.sql). The wiring
+	// is self-contained (Wave-12/13 pattern): the engine posts executed
+	// deductions through d.ledger (Dr faac-clearing:{employer} / Cr
+	// contribution-suspense:{employer}, idempotent refs), persistence
+	// uses its own store.Open pool with a DB-wins per-tenant restore on
+	// boot (plus lazy per-tenant restore in the handlers for tenants
+	// outside the boot list), and the SCHEDULE_LINKED PayrollSource is
+	// the same durable repo reading the contribution payroll tables —
+	// unset without DATABASE_URL, so schedule-linked generation then
+	// fails closed with data_gap deductions (expected_kobo=0), never a
+	// vacuous amount.
+	{
+		d.ispo = ispo.NewEngine()
+		if d.ledger != nil {
+			d.ispo.SetLedger(d.ledger)
+		}
+		if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
+			if idb, err := store.Open(context.Background(), dsn); err != nil {
+				log.Printf("member-svc: ispo store open failed: %v — ISPO runs in-memory", err)
+			} else {
+				defer idb.Close()
+				d.ispoRepo = store.NewISPORepo(idb)
+				d.ispo.AttachRepo(d.ispoRepo)
+				d.ispo.SetPayroll(d.ispoRepo)
+				for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+					if t = strings.TrimSpace(t); t == "" {
+						continue
+					}
+					if err := d.ispo.Restore(context.Background(), t); err != nil {
+						log.Printf("member-svc: ispo restore %s: %v", t, err)
+					}
+				}
+				log.Printf("member-svc: ISPO register + deduction schedule persist to Postgres (ispo_instrument, ispo_deduction)")
+			}
+		} else {
+			log.Printf("member-svc: DATABASE_URL unset — ISPO runs in-memory only (SCHEDULE_LINKED generation fails closed with data_gap)")
+		}
+	}
+	// --- end Wave 15 Track C: ISPO ---
 
 	// --- Wave 14 Track B: PPP withdrawal SLA boot restore ---
 	// The PPP accounts are in-memory (balances re-materialise on member
@@ -1335,6 +1390,56 @@ var apiRoutes = []routeEntry{
 	// cmd/scheduler — daily 07:17).
 	{"POST", "/api/v1/jobs/esign-expire", func(d *deps) http.HandlerFunc { return d.jobESignExpire }},
 	// --- end Wave 14 Track B: e-sign expiry job ---
+	// --- Wave 15 Track A: RBBRFA ---
+	// Retirement Benefits Bond Redemption Fund Account (routes_rbbrfa.go):
+	// one bond fund per employer, allocations in (idempotent by ref),
+	// redemptions out paying accrued-rights grants (fail-closed on
+	// insufficient balance), funded-ratio reporting vs the outstanding
+	// accrued liability (LiabilitySource seam — null + "unverified" until
+	// Track B wires internal/accrued) and the PenCom-style quarterly
+	// report. All routes are staff-only.
+	{"POST", "/api/v1/bond-funds", func(d *deps) http.HandlerFunc { return d.bondFundOpen }},
+	{"GET", "/api/v1/bond-funds", func(d *deps) http.HandlerFunc { return d.bondFundList }},
+	{"GET", "/api/v1/bond-funds/{employerId}", func(d *deps) http.HandlerFunc { return d.bondFundStatus }},
+	{"POST", "/api/v1/bond-funds/{employerId}/allocations", func(d *deps) http.HandlerFunc { return d.bondFundAllocate }},
+	{"POST", "/api/v1/bond-funds/{employerId}/redemptions", func(d *deps) http.HandlerFunc { return d.bondFundRedeem }},
+	{"GET", "/api/v1/bond-funds/{employerId}/report", func(d *deps) http.HandlerFunc { return d.bondFundReport }},
+	// --- end Wave 15 Track A: RBBRFA ---
+	// --- Wave 15 Track B: accrued rights ---
+	// Accrued-rights actuarial valuation (staff; routes_accrued.go):
+	// parametric ASSUMED-MODEL present-value runs over explicit member
+	// batches (fed by the legacy ingestion books), dual-control
+	// COMPUTED->REVIEWED->SUBMITTED lifecycle (reviewer != computer),
+	// redemption hook netting the RBBRFA Outstanding liability seam down,
+	// and the bond-documentation CSV export. Every response carries
+	// actuarial_review_required=true.
+	{"POST", "/api/v1/accrued/valuations", func(d *deps) http.HandlerFunc { return d.accruedValuationCreate }},
+	{"GET", "/api/v1/accrued/valuations", func(d *deps) http.HandlerFunc { return d.accruedValuationList }},
+	{"GET", "/api/v1/accrued/valuations/{id}", func(d *deps) http.HandlerFunc { return d.accruedValuationGet }},
+	{"POST", "/api/v1/accrued/valuations/{id}/review", func(d *deps) http.HandlerFunc { return d.accruedValuationReview }},
+	{"POST", "/api/v1/accrued/valuations/{id}/submit", func(d *deps) http.HandlerFunc { return d.accruedValuationSubmit }},
+	{"POST", "/api/v1/accrued/valuations/{id}/redeem", func(d *deps) http.HandlerFunc { return d.accruedValuationRedeem }},
+	{"GET", "/api/v1/accrued/valuations/{id}/export", func(d *deps) http.HandlerFunc { return d.accruedValuationExport }},
+	{"GET", "/api/v1/accrued/outstanding", func(d *deps) http.HandlerFunc { return d.accruedOutstanding }},
+	// --- end Wave 15 Track B: accrued rights ---
+	// --- Wave 15 Track C: ISPO ---
+	// Irrevocable Standing Payment Order surface (routes_ispo.go): the
+	// staff instrument register (one ACTIVE per employer — registration
+	// supersedes/revokes the prior), suspend/revoke lifecycle, deduction
+	// execution (ledger-posted, idempotent refs), the dual-controlled
+	// waiver (waver != registrar, reason required), the employer
+	// compliance report, and the daily generation-job trigger (staff-
+	// gated; see the Wave 15 Track C block in jobs.go and
+	// SCHED_ISPO_DEDUCTIONS in cmd/scheduler — daily 07:31).
+	{"POST", "/api/v1/ispo/instruments", func(d *deps) http.HandlerFunc { return d.ispoRegisterInstrument }},
+	{"GET", "/api/v1/ispo/instruments", func(d *deps) http.HandlerFunc { return d.ispoListInstruments }},
+	{"POST", "/api/v1/ispo/instruments/{id}/suspend", func(d *deps) http.HandlerFunc { return d.ispoSuspendInstrument }},
+	{"POST", "/api/v1/ispo/instruments/{id}/revoke", func(d *deps) http.HandlerFunc { return d.ispoRevokeInstrument }},
+	{"POST", "/api/v1/ispo/deductions/{instrumentId}/{period}/execute", func(d *deps) http.HandlerFunc { return d.ispoExecuteDeduction }},
+	{"POST", "/api/v1/ispo/deductions/{instrumentId}/{period}/waive", func(d *deps) http.HandlerFunc { return d.ispoWaiveDeduction }},
+	{"GET", "/api/v1/ispo/compliance", func(d *deps) http.HandlerFunc { return d.ispoComplianceReport }},
+	{"POST", "/api/v1/jobs/ispo-generate", func(d *deps) http.HandlerFunc { return d.jobISPOGenerate }},
+	// --- end Wave 15 Track C: ISPO ---
 }
 
 // Routes returns the registered route table as "METHOD /path" strings for
