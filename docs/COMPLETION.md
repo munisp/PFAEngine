@@ -435,8 +435,9 @@ penalty N40,000, ESG grade A); restart durability on persisted domains
   internal/falkor (raw-RESP FalkorDB graph client), internal/ollama
   (PII-stripping LLM rephrase, fail-closed); ml/pfa_ml/kgqa.py (EPR-style
   evidence-pattern QA), ml/cocoindex_flow.py (incremental indexing sidecar).
-- **Compose**: ml-serve, mlflow, ml-train (continuous), falkordb, ollama
-  services + ml-serve.Dockerfile.
+- **Compose**: ml-serve, mlflow, ml-trainer (continuous; renamed from
+  ml-train in Wave 17 — env-driven PG_DSN + ML_TRAIN_INTERVAL),
+  falkordb, ollama services + ml-serve.Dockerfile.
 - **Docs**: T18-AIML.md (tool analysis + infra audit + gap closure),
   T18-READINESS.md (per-feature scorecard, overall 84/100).
 - **Tests**: 22 Python tests OK; Go mlscore/ollama/falkor tests OK;

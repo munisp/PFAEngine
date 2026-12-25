@@ -11,6 +11,10 @@ Distributions are shaped from public-domain knowledge of the Nigerian CPS:
       A3 geo-jump (logins from distant states within an hour)
       A4 agent bust-out (field agent farms many new RSAs then drains)
       A5 account takeover (channel flip + beneficiary change + withdrawal)
+  - Hard negatives (H1-H5): LEGIT patterns that resemble fraud (salary-day
+    bulk remittances, dormant-then-small reactivation, family device
+    sharing, agent enrolment farming, near-threshold top-ups). They keep
+    label 0 and force honest model separation instead of a vacuous 1.0 AUC.
 
 Labels are ground truth for training. Amounts are integer kobo throughout.
 """
@@ -88,6 +92,12 @@ class Generator:
     n_members: int = 2000
     n_months: int = 18
     fraud_rate: float = 0.02
+    # Fraction of members that receive HARD-NEGATIVE events: legit
+    # behaviour that superficially resembles a fraud archetype (label stays
+    # 0 — ground truth). Without these the synthetic classes are trivially
+    # separable and validation AUC saturates at 1.0, which hides real model
+    # weakness. See _inject_hard_negatives for the patterns.
+    hard_negative_rate: float = 1.0
     rng: random.Random = field(init=False)
 
     def __post_init__(self):
@@ -95,6 +105,7 @@ class Generator:
         self.members: list[Member] = []
         self.txns: list[Txn] = []
         self._txn_n = 0
+        self._hn_ids: set[str] = set()
 
     # ---------- population ----------
     def _gen_members(self) -> None:
@@ -125,11 +136,15 @@ class Generator:
         return f"txn-{self._txn_n:08d}"
 
     # ---------- normal behaviour ----------
-    def _normal_flow(self, dormant_after: dict[str, int] | None = None) -> None:
+    def _normal_flow(self, dormant_after: dict[str, int] | None = None,
+                     hn_windows: dict[str, tuple[int, int]] | None = None
+                     ) -> None:
         r = self.rng
         dormant_after = dormant_after or {}
+        hn_windows = hn_windows or {}
         for m in self.members:
             stop = dormant_after.get(m.member_id)
+            window = hn_windows.get(m.member_id)
             last_day = -10_000
             for month in range(self.n_months):
                 if m.micro_pension and r.random() < 0.45:
@@ -137,6 +152,8 @@ class Generator:
                 pay_day = month * 30 + r.randint(1, 7)
                 if stop is not None and pay_day >= stop:
                     continue  # member has gone dormant (A1 precursor)
+                if window is not None and window[0] <= pay_day < window[1]:
+                    continue  # temporary contribution gap (H2 hard negative)
                 amt = m.salary_monthly_kobo * (8 + 10) // 100 if not m.micro_pension \
                     else r.randint(2_000, 30_000) * 100
                 self.txns.append(Txn(self._next_txn_id(), m.member_id,
@@ -145,12 +162,19 @@ class Generator:
                                      m.state, pay_day, r.randint(480, 1020),
                                      m.device_id))
                 last_day = pay_day
+                # device churn: ~2%/month a member replaces their phone and
+                # keeps transacting from the new handset (novel device is
+                # NOT inherently suspicious — fraud rings share devices,
+                # individuals replace them).
+                if r.random() < 0.04:
+                    m.device_id = f"{m.device_id}-r{month}"
                 # occasional withdrawals (retirees / 25% mortgage equity)
-                if r.random() < 0.015:
+                if r.random() < 0.06:
                     wamt = int(m.salary_monthly_kobo * r.uniform(0.5, 6.0))
                     self.txns.append(Txn(self._next_txn_id(), m.member_id,
                                          "withdrawal", wamt,
-                                         r.choice(["branch", "web"]),
+                                         r.choice(["branch", "web", "ussd",
+                                                   "mobile"]),
                                          m.state, pay_day + r.randint(3, 25),
                                          r.randint(540, 960), m.device_id))
                 if r.random() < 0.10:
@@ -185,21 +209,29 @@ class Generator:
             # fraud rings reuse devices across victims (bust-out / ATO rings)
             ring_dev = f"dev-ring-{vi // 3:04d}"
             if kind == "A1":  # dormant-then-large
-                big = int(m.salary_monthly_kobo * r.uniform(4, 9))
+                big = int(m.salary_monthly_kobo * r.uniform(3.5, 9))
+                # 30% of A1 fraud runs on the victim's own (or a previously
+                # seen) device — phishing/SIM-swap is not the only path —
+                # so "own device" is not a free pass for the model.
+                dev = ring_dev if r.random() < 0.6 else m.device_id
                 self.txns.append(Txn(self._next_txn_id(), m.member_id,
                                      "withdrawal", big, "ussd",
                                      m.state, day, r.randint(0, 1439),
-                                     ring_dev, 1, "A1"))
+                                     dev, 1, "A1"))
             elif kind == "A2":  # velocity spike
-                base_min = r.randint(0, 1400)
-                for k in range(r.randint(5, 9)):
+                base_min = r.randint(0, 1380)
+                for k in range(r.randint(4, 8)):
                     self.txns.append(Txn(self._next_txn_id(), m.member_id,
                                          r.choice(["withdrawal", "transfer"]),
                                          int(m.salary_monthly_kobo * 0.3),
                                          "mobile", m.state, day,
-                                         base_min + k * 2, m.device_id, 1, "A2"))
+                                         min(base_min + k * r.randint(2, 8),
+                                             1439), m.device_id, 1, "A2"))
             elif kind == "A3":  # geo-jump
-                far = max(NG_STATES, key=lambda s: _haversine_km(m.state, s))
+                far_opts = [s for s in NG_STATES
+                            if _haversine_km(m.state, s) > 700]
+                far = r.choice(far_opts) if far_opts else max(
+                    NG_STATES, key=lambda s: _haversine_km(m.state, s))
                 self.txns.append(Txn(self._next_txn_id(), m.member_id,
                                      "inquiry", 0, "mobile", m.state, day,
                                      700, m.device_id, 0))
@@ -215,21 +247,208 @@ class Generator:
                                      m.state, day, 600,
                                      f"dev-agent-{m.agent_id}", 1, "A4"))
             else:  # A5 account takeover
+                dev = ring_dev if r.random() < 0.6 else m.device_id
                 self.txns.append(Txn(self._next_txn_id(), m.member_id,
                                      "beneficiary_change", 0, "web",
-                                     m.state, day, 200, ring_dev, 1, "A5"))
+                                     m.state, day, 200, dev, 1, "A5"))
                 self.txns.append(Txn(self._next_txn_id(), m.member_id,
                                      "withdrawal",
                                      int(m.salary_monthly_kobo * 3.0), "web",
-                                     m.state, day, 260, ring_dev, 1, "A5"))
+                                     m.state, day, 260, dev, 1, "A5"))
+
+    # ---------- hard negatives (legit, fraud-looking) ----------
+    def _assign_hard_negatives(self, fraud_victims: set[str]
+                               ) -> tuple[list[tuple], dict[str, tuple[int, int]]]:
+        """Pick non-victim members for hard-negative events. H2 patterns
+        need a temporary contribution gap, returned as `hn_windows` so the
+        normal flow can honour it."""
+        r = self.rng
+        pool = [m for m in self.members if m.member_id not in fraud_victims]
+        n_hn = min(len(pool), int(self.n_members * self.hard_negative_rate))
+        chosen = r.sample(pool, n_hn)
+        # H2c/H6/H9 are deep-overlap variants: on every per-transaction
+        # feature they are indistinguishable from A1/A5 — only the graph
+        # context (device not part of a fraud ring) separates them. They
+        # are what keeps validation AUC honest.
+        kinds = ["H1", "H2a", "H2b", "H2c", "H3", "H4", "H5",
+                 "H6", "H7", "H8", "H9", "H2c", "H6",
+                 "H2c", "H6", "H9", "H2c", "H6"]
+        assigns, windows = [], {}
+        for i, m in enumerate(chosen):
+            kind = kinds[i % len(kinds)]
+            day = r.randint(self.n_months * 30 // 4,
+                            self.n_months * 30 - 2)
+            if kind in ("H2a", "H2b", "H2c") or (
+                    kind == "H6" and r.random() < 0.6):
+                gap = r.randint(90, 220)
+                start = max(0, day - gap)
+                windows[m.member_id] = (start, day)
+            assigns.append((i, m, kind, day))
+        return assigns, windows
+
+    def _inject_hard_negatives(self, assigns: list[tuple]) -> None:
+        """Legit events (is_fraud=0, no archetype) that resemble fraud:
+
+          H1 salary-day bulk spike: one employer remits a catch-up batch —
+             several RSAs of the same employer receive 2-3 months of
+             contributions in a single branch-desk posting on one day.
+             Looks like an amount spike / coordinated burst.
+          H2a dormant-then-small reactivation: after a 3-7 month gap the
+             member resumes with a SMALL voluntary contribution over ussd
+             (A1's channel) — dormancy without the large drain.
+          H2b dormant-then-modest-withdrawal: retiree takes a legitimate
+             partial (25%-equity-style) withdrawal after a contribution
+             gap — A1-shaped but on the member's own device.
+          H3 family device sharing (rare): two related members share one
+             handset for a few inquiries/contributions — device is novel
+             to each account yet perfectly legitimate.
+          H4 agent farming legit enrolments: a field agent's device touches
+             many RSAs for enrolment inquiries and first small
+             contributions — A4's footprint without the drain.
+          H5 near-threshold top-ups: voluntary contributions of 1.5-3.5x
+             monthly salary — large-but-legit amounts near the fraud
+             magnitude range.
+          H2c dormant-then-large-LEGIT: a retiree/inheritor empties part of
+             an RSA (3-6x salary) after a long gap — the exact A1 shape,
+             but on the member's own device via branch/ussd.
+          H6 new-device withdrawal: member replaced a lost phone and makes
+             a legitimate withdrawal on the NEW device — novel device +
+             withdrawal, the A1/A5 surface, with clean ownership.
+          H7 travel: member legitimately transacts (inquiry + withdrawal)
+             from a far state while travelling on their own device —
+             A3's geo-jump shape without the takeover.
+          H8 payday burst: 3-6 small legit transactions (balance checks,
+             airtime transfers, contribution) inside an hour on payday —
+             throttled A2 velocity shape.
+        """
+        r = self.rng
+        family_dev: dict[str, str] = {}
+
+        def add(**kw) -> None:
+            t = Txn(self._next_txn_id(), **kw)
+            self._hn_ids.add(t.txn_id)
+            self.txns.append(t)
+
+        for i, m, kind, day in assigns:
+            if kind == "H1":
+                # bulk catch-up remittance: 2-3 months in one posting
+                months_caught = r.randint(2, 3)
+                amt = (m.salary_monthly_kobo * (8 + 10) // 100) * months_caught \
+                    if not m.micro_pension else r.randint(60_000, 200_000) * 100
+                add(member_id=m.member_id, kind="contribution",
+                    amount_kobo=amt, channel="branch", state=m.state,
+                    day=day, minute_of_day=r.randint(480, 1020),
+                    device_id=m.device_id)
+            elif kind == "H2a":
+                amt = int(m.salary_monthly_kobo * r.uniform(0.10, 0.40))
+                add(member_id=m.member_id, kind="contribution",
+                    amount_kobo=max(amt, 100), channel="ussd", state=m.state,
+                    day=day, minute_of_day=r.randint(0, 1439),
+                    device_id=m.device_id)
+            elif kind == "H2b":
+                amt = int(m.salary_monthly_kobo * r.uniform(0.8, 2.2))
+                add(member_id=m.member_id, kind="withdrawal",
+                    amount_kobo=amt, channel="ussd", state=m.state,
+                    day=day, minute_of_day=r.randint(0, 1439),
+                    device_id=m.device_id)
+            elif kind == "H2c":
+                # big legit withdrawal after a gap (retiree 25% lump sum);
+                # half the time the phone was also replaced during the
+                # gap; some retirees draw twice (school fees + lump sum)
+                for rep in range(2):
+                    amt = int(m.salary_monthly_kobo * r.uniform(3.0, 9.0))
+                    dev = (f"dev-m{m.member_id[4:]}-new{rep or ''}"
+                           if r.random() < 0.5 else m.device_id)
+                    add(member_id=m.member_id, kind="withdrawal",
+                        amount_kobo=amt,
+                        channel=r.choice(["ussd", "branch"]), state=m.state,
+                        day=min(day + rep * r.randint(1, 10),
+                                self.n_months * 30 - 1),
+                        minute_of_day=r.randint(0, 1439), device_id=dev)
+            elif kind == "H6":
+                # phone replaced (often during a dormant gap): legit
+                # withdrawal on a brand-new device — A1's exact shape
+                for rep in range(2):
+                    new_dev = f"dev-m{m.member_id[4:]}-new{rep or ''}"
+                    amt = int(m.salary_monthly_kobo * r.uniform(0.5, 6.0))
+                    add(member_id=m.member_id, kind="withdrawal",
+                        amount_kobo=amt,
+                        channel=r.choice(["mobile", "ussd"]), state=m.state,
+                        day=min(day + rep * r.randint(1, 10),
+                                self.n_months * 30 - 1),
+                        minute_of_day=r.randint(0, 1439), device_id=new_dev)
+            elif kind == "H9":
+                # legit beneficiary update after moving banks, then a
+                # withdrawal — A5's sequence without the takeover
+                new_dev = f"dev-m{m.member_id[4:]}-new"
+                add(member_id=m.member_id, kind="beneficiary_change",
+                    amount_kobo=0, channel="web", state=m.state, day=day,
+                    minute_of_day=200, device_id=new_dev)
+                amt = int(m.salary_monthly_kobo * r.uniform(1.0, 4.0))
+                add(member_id=m.member_id, kind="withdrawal",
+                    amount_kobo=amt, channel="web", state=m.state, day=day,
+                    minute_of_day=260, device_id=new_dev)
+            elif kind == "H7":
+                # travel: legit activity from a far state, own device
+                far_opts = [s for s in NG_STATES
+                            if _haversine_km(m.state, s) > 700]
+                far = r.choice(far_opts) if far_opts else max(
+                    NG_STATES, key=lambda s: _haversine_km(m.state, s))
+                add(member_id=m.member_id, kind="inquiry", amount_kobo=0,
+                    channel="mobile", state=m.state, day=day,
+                    minute_of_day=700, device_id=m.device_id)
+                amt = int(m.salary_monthly_kobo * r.uniform(0.5, 2.0))
+                add(member_id=m.member_id, kind="withdrawal",
+                    amount_kobo=amt, channel="mobile", state=far, day=day,
+                    minute_of_day=745, device_id=m.device_id)
+            elif kind == "H8":
+                # payday burst: several small txns inside ~an hour
+                base_min = r.randint(0, 1400)
+                for k in range(r.randint(3, 6)):
+                    add(member_id=m.member_id,
+                        kind=r.choice(["inquiry", "transfer", "contribution"]),
+                        amount_kobo=int(m.salary_monthly_kobo * 0.3)
+                        if k % 3 else 0,
+                        channel="mobile", state=m.state, day=day,
+                        minute_of_day=min(base_min + k * r.randint(3, 15),
+                                          1439),
+                        device_id=m.device_id)
+            elif kind == "H3":
+                dev = family_dev.setdefault(
+                    m.member_id, f"dev-family-{i // 2:05d}")
+                for k in range(r.randint(1, 3)):
+                    add(member_id=m.member_id,
+                        kind=r.choice(["inquiry", "contribution"]),
+                        amount_kobo=r.randint(5_000, 80_000) * 100 if k else 0,
+                        channel=r.choice(["mobile", "ussd"]), state=m.state,
+                        day=day + k * r.randint(0, 3),
+                        minute_of_day=r.randint(0, 1439), device_id=dev)
+            elif kind == "H4":
+                dev = f"dev-agent-{m.agent_id}"
+                add(member_id=m.member_id, kind="inquiry", amount_kobo=0,
+                    channel="agent", state=m.state, day=day,
+                    minute_of_day=r.randint(480, 1020), device_id=dev)
+                add(member_id=m.member_id, kind="contribution",
+                    amount_kobo=r.randint(2_000, 50_000) * 100,
+                    channel="agent", state=m.state, day=day,
+                    minute_of_day=r.randint(480, 1020), device_id=dev)
+            else:  # H5 near-threshold voluntary top-up
+                amt = int(m.salary_monthly_kobo * r.uniform(1.5, 3.5))
+                add(member_id=m.member_id, kind="contribution",
+                    amount_kobo=amt, channel=r.choice(["mobile", "web"]),
+                    state=m.state, day=day, minute_of_day=r.randint(0, 1439),
+                    device_id=m.device_id)
 
     # ---------- run ----------
     def run(self, out: Path) -> dict:
         out.mkdir(parents=True, exist_ok=True)
         self._gen_members()
         assigns, dormant_after = self._assign_fraud()
-        self._normal_flow(dormant_after)
+        fraud_victims = {m.member_id for _, m, _, _ in assigns}
+        hn_assigns, hn_windows = self._assign_hard_negatives(fraud_victims)
+        self._normal_flow(dormant_after, hn_windows)
         self._inject_fraud(assigns)
+        self._inject_hard_negatives(hn_assigns)
         self.txns.sort(key=lambda t: (t.day, t.minute_of_day))
         members_p = out / "members.jsonl"
         txns_p = out / "transactions.jsonl"
@@ -246,6 +465,9 @@ class Generator:
         manifest = {"seed": self.seed, "members": len(self.members),
                     "transactions": len(self.txns),
                     "fraud_txns": sum(t.is_fraud for t in self.txns),
+                    "hard_negative_txns": sum(
+                        1 for t in self.txns
+                        if not t.is_fraud and t.txn_id in self._hn_ids),
                     "dataset_sha256": h.hexdigest()}
         (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
         return manifest

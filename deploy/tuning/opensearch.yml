@@ -1,0 +1,55 @@
+# =====================================================================
+# PFAEngine — OpenSearch small-cluster profile (Wave 17,
+# deploy/tuning/). Pairs with opensearch-jvm.options for heap.
+#
+# ASSUMPTIONS
+#   - OpenSearch 2.x (deploy/docker-compose.yml `opensearch` service).
+#   - Small cluster: 1 node in dev, 3 dedicated nodes in prod.
+#   - Workload: log/audit search over service logs and domain events —
+#     high ingest, tolerant of near-real-time visibility, few heavy
+#     aggregations. NOT on the money path.
+#   - Heap: 50% of RAM, hard-capped at 32G (see opensearch-jvm.options);
+#     the other 50% is left to Lucene's off-heap page cache, which does
+#     the real search IO work.
+# =====================================================================
+
+# ---- Cluster topology ----
+# Dev (matches docker-compose): single node, no quorum needed.
+discovery.type: single-node
+# Prod (3 nodes): REMOVE single-node and use zen-style discovery instead:
+#   cluster.name: pfaengine-audit
+#   node.name: os-1                       # unique per node
+#   discovery.seed_hosts: ["os-1", "os-2", "os-3"]
+#   cluster.initial_cluster_manager_nodes: ["os-1", "os-2", "os-3"]
+
+# ---- Index behaviour for log/audit workloads ----
+# Refresh every 30s instead of the 1s default: logs/audit don't need
+# sub-second visibility and each refresh creates a segment. Set per
+# index template (this can't be set cluster-wide in opensearch.yml):
+#   PUT _index_template/logs_template
+#   { "index_patterns": ["logs-*", "audit-*"],
+#     "template": { "settings": {
+#       "index.refresh_interval": "30s",
+#       "index.number_of_shards": 2,
+#       "index.number_of_replicas": 1,       # 0 in dev/single-node
+#       "index.codec": "best_compression" } } }
+# Force-merge older daily indices to 1 segment; ILM/ISM rollover at
+# ~30-50GB per shard.
+
+# ---- Shard strategy (rules of thumb) ----
+#   * Target shard size 30-50 GB for log data; smaller (10-20 GB) if
+#     heap is tight.
+#   * Keep total shards < 20 per GB of heap (e.g. <= 640 shards at 32G
+#     heap); prefer fewer, larger shards over many small ones.
+#   * One primary shard per node per daily index is a good default at
+#     this cluster size; add primaries for ingest parallelism only when
+#     the shard size rule still holds.
+#   * 1 replica in prod (survives a node loss), 0 in dev.
+
+# ---- Buffers / caches (defaults are already sane; pinned for docs) ----
+indices.memory.index_buffer_size: 10%   # share of heap for ingest buffer
+indices.queries.cache.size: 10%         # filter/query cache
+
+# ---- Security ----
+# Dev compose runs with DISABLE_SECURITY_PLUGIN=true. Prod must enable
+# the security plugin + TLS; never expose 9200 to the app network.

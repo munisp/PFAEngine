@@ -1,0 +1,30 @@
+# =====================================================================
+# PFAEngine — OpenSearch JVM options (Wave 17, deploy/tuning/).
+# Pairs with opensearch.yml.
+#
+# ASSUMPTIONS: nodes up to 64 GB RAM. Heap = 50% of RAM, HARD-CAPPED at
+# 32G: beyond ~30.5 GB the JVM loses compressed ordinary-object-pointers
+# and each heap byte buys less than a byte of Lucene page cache. The
+# other 50% of RAM belongs to the OS page cache (Lucene mmap IO).
+# Xms MUST equal Xmx (no resize pauses).
+#
+# Examples below are for a 32 GB node; scale Xms/Xmx with the node,
+# never above 32G. The dev docker-compose service sets
+# OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m which OVERRIDES this file.
+# =====================================================================
+
+-Xms16g
+-Xmx16g
+
+# G1GC is the supported collector for OpenSearch 2.x.
+-XX:+UseG1GC
+-XX:G1ReservePercent=25
+-XX:InitiatingHeapOccupancyPercent=30
+
+# Crash diagnostics — heap dumps on OOM go to the data/log volume so
+# they survive container restarts.
+-XX:+HeapDumpOnOutOfMemoryError
+-XX:HeapDumpPath=/usr/share/opensearch/data
+
+# Keep the JVM off swap (also enforced by bootstrap.memory_lock in
+# opensearch.yml when ulimits allow it).

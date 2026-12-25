@@ -86,6 +86,7 @@ import (
 	"github.com/munisp/pfaengine/internal/payroll"
 	"github.com/munisp/pfaengine/internal/pencare"
 	"github.com/munisp/pfaengine/internal/pencomrails"
+	"github.com/munisp/pfaengine/internal/permify"
 	"github.com/munisp/pfaengine/internal/persist"
 	"github.com/munisp/pfaengine/internal/prefs"
 	"github.com/munisp/pfaengine/internal/pricing"
@@ -126,10 +127,18 @@ type deps struct {
 	// devMode is the AUTH_DEV_MODE bridge: when true, requests without a
 	// bearer token get claims reified from the legacy identity headers
 	// (local dev/tests/e2e only; strict mode is the default).
-	devMode  bool
-	retirees *retiree.Register
-	prefs    *prefs.PersistentStore
-	alive    *aliveTracker
+	devMode bool
+	// authz is the staff-authorization seam (Wave: Permify adoption,
+	// internal/permify, docs/PERMIFY.md). authzMode is one of
+	// "inprocess" (PERMIFY_URL unset: current behavior, middleware is a
+	// passthrough), "shadow" (decisions computed and logged, never
+	// enforced), "enforce" (decisions live; approval/settle/move-money
+	// classes fail CLOSED when the policy plane is unreachable).
+	authz     permify.Authorizer
+	authzMode string
+	retirees  *retiree.Register
+	prefs     *prefs.PersistentStore
+	alive     *aliveTracker
 	// onb is the unified onboarding case store (FR-520); onbPayloads holds
 	// the per-case submission payloads the step handlers and activation
 	// hooks need, and micro holds the micro-pension accounts opened for
@@ -1052,6 +1061,16 @@ func main() {
 	caseEngine.SetRoster(casemgmt.QueueBenefits, []string{"benefits-1"})
 	caseEngine.SetRoster(casemgmt.QueueCompliance, []string{"compliance-1"})
 	caseEngine.SetRoster(casemgmt.QueueOperations, []string{"ops-1"})
+
+	// Staff authorization seam (Wave: Permify adoption, docs/PERMIFY.md).
+	// PERMIFY_URL unset -> in-process authorizer and the middleware is a
+	// passthrough (zero behavior change). PERMIFY_URL set -> shadow by
+	// default (decisions logged, never enforced); PERMIFY_MODE=enforce
+	// turns decisions live with fail-closed approval/settle/move-money.
+	d.authz, d.authzMode = permify.NewAuthorizerFromEnv()
+	log.Printf("member-svc: authorizer: %s (PERMIFY_URL=%q PERMIFY_MODE=%q)",
+		d.authzMode, httpsrv.Getenv("PERMIFY_URL", ""), httpsrv.Getenv("PERMIFY_MODE", ""))
+
 	srv := httpsrv.New("member-svc", ":"+httpsrv.Getenv("PORT", "8096"), d.handler())
 	log.Fatal(srv.Run())
 }
@@ -1528,12 +1547,114 @@ func (d *deps) handler() http.Handler {
 		mux.HandleFunc(e.method+" "+e.pattern, e.handler(d))
 	}
 	var h http.Handler = mux
+	h = d.authzMiddleware(h) // no-op passthrough unless Permify is configured
 	h = httpsrv.Tenant(h)
 	h = httpsrv.RequireAuth(d.authn, d.devMode, memberPublicPath)(h)
 	h = httpsrv.MaxBody(15 << 20)(h) // Gap-7: 10MB decoded upload cap + ~4/3 base64 inflation headroom (10MB decodes from ~13.3MB on the wire)
 	h = httpsrv.RateLimit(100, 200)(h)
 	h = httpsrv.SecurityHeaders(h)
 	return h
+}
+
+// authzMiddleware is the single Permify choke point for STAFF
+// authorization (Wave: Permify adoption, docs/PERMIFY.md). It is a
+// passthrough unless PERMIFY_URL is set, so the default deployment and
+// every existing test are byte-for-byte unchanged. In shadow mode it
+// evaluates Permify alongside the in-process decision and logs
+// divergences only; in enforce mode Permify's verdict is live with the
+// class failure policy (reads fail open to in-process RBAC;
+// approve/settle/move-money fail CLOSED on policy-plane errors).
+// Member self-service routes are never classified here — they keep
+// claim-based OwnsRSA checks.
+func (d *deps) authzMiddleware(next http.Handler) http.Handler {
+	if d.authz == nil || d.authzMode == "" || d.authzMode == permify.ModeInProcess {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		perm, ent, class, ok := permifyRoute(r.Method, r.URL.Path)
+		if !ok {
+			next.ServeHTTP(w, r)
+			return
+		}
+		claims := authn.ClaimsOf(r)
+		if claims == nil { // public path; RequireAuth already applied
+			next.ServeHTTP(w, r)
+			return
+		}
+		dec := d.authz.Authorize(r.Context(), claims, perm, ent, class, nil)
+		if d.authzMode == permify.ModeShadow {
+			inproc := permify.InProcessAuthorizer{}.Authorize(r.Context(), claims, perm, ent, class, nil)
+			if dec.Allowed != inproc.Allowed || dec.Err != nil {
+				log.Printf("member-svc: authz shadow %s %s (%s#%s %s): permify=%t source=%s inprocess=%t err=%v",
+					r.Method, r.URL.Path, ent.Type, ent.ID, perm, dec.Allowed, dec.Source, inproc.Allowed, dec.Err)
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		// enforce
+		if !dec.Allowed {
+			if dec.Err != nil && class.FailClosed() {
+				httpsrv.WriteError(w, http.StatusServiceUnavailable, "AUTHZ_UNAVAILABLE",
+					errors.New("authorization policy plane unreachable; this endpoint class is fail-closed"))
+				return
+			}
+			httpsrv.WriteError(w, http.StatusForbidden, "FORBIDDEN",
+				fmt.Errorf("permify: %s on %s:%s denied", perm, ent.Type, ent.ID))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// permifyRoute classifies the curated staff route families into a Permify
+// permission, resource entity, and failure class. Everything else
+// returns ok=false and keeps its existing in-handler checks — the
+// middleware deliberately does NOT widen coverage silently (see the
+// permission map in docs/PERMIFY.md).
+func permifyRoute(method, path string) (perm string, ent permify.EntityRef, class permify.Class, ok bool) {
+	switch {
+	// Onboarding/KYC approval: maker-checker class.
+	case method == http.MethodPost && strings.HasPrefix(path, "/api/v1/onboarding/") && strings.HasSuffix(path, "/approve"):
+		id := strings.TrimSuffix(strings.TrimPrefix(path, "/api/v1/onboarding/"), "/approve")
+		return "approve", permify.EntityRef{Type: "kyc_case", ID: id}, permify.ClassApprove, true
+	// eKYC session decide/override (casemgmt KYC_REVIEW queue).
+	case method == http.MethodPost && strings.HasPrefix(path, "/api/v1/ekyc/sessions/") && strings.HasSuffix(path, "/decide"):
+		return "approve", permify.EntityRef{Type: "kyc_case", ID: pathID(path, "/api/v1/ekyc/sessions/", "/decide")}, permify.ClassApprove, true
+	case method == http.MethodPost && strings.HasPrefix(path, "/api/v1/ekyc/sessions/") && strings.HasSuffix(path, "/override"):
+		return "override", permify.EntityRef{Type: "kyc_case", ID: pathID(path, "/api/v1/ekyc/sessions/", "/override")}, permify.ClassApprove, true
+	// Audit export: dual-control in code (primary), Permify gates the
+	// role plane; treated as approval class (fail-closed).
+	case method == http.MethodGet && path == "/api/v1/audit/export":
+		return "export", permify.EntityRef{Type: "ledger_journal", ID: "journal"}, permify.ClassApprove, true
+	// Payroll mutations move money; payroll reads fail open.
+	case method == http.MethodPost && strings.HasPrefix(path, "/api/v1/payroll/"):
+		id := "payroll"
+		if strings.HasPrefix(path, "/api/v1/payroll/schedules/") && strings.HasSuffix(path, "/push") {
+			id = pathID(path, "/api/v1/payroll/schedules/", "/push")
+		}
+		return "post", permify.EntityRef{Type: "payroll_batch", ID: id}, permify.ClassMoveMoney, true
+	case method == http.MethodGet && strings.HasPrefix(path, "/api/v1/payroll/"):
+		return "read", permify.EntityRef{Type: "payroll_batch", ID: "payroll"}, permify.ClassRead, true
+	// Benefit claims: completing a claimsfast pack pays out (move-money);
+	// pack create/list are review/read.
+	case method == http.MethodPost && path == "/api/v1/claimsfast/complete":
+		return "payout", permify.EntityRef{Type: "benefit_claim", ID: "claimsfast"}, permify.ClassMoveMoney, true
+	case method == http.MethodPost && path == "/api/v1/claimsfast/packs":
+		return "review", permify.EntityRef{Type: "benefit_claim", ID: "claimsfast"}, permify.ClassRead, true
+	case method == http.MethodGet && path == "/api/v1/claimsfast/packs":
+		return "read", permify.EntityRef{Type: "benefit_claim", ID: "claimsfast"}, permify.ClassRead, true
+	}
+	return "", permify.EntityRef{}, permify.ClassRead, false
+}
+
+// pathID extracts the id segment between prefix and suffix; falls back
+// to a family-level ID when the shape doesn't match.
+func pathID(path, prefix, suffix string) string {
+	id := strings.TrimSuffix(strings.TrimPrefix(path, prefix), suffix)
+	if id == "" || id == path || strings.Contains(id, "/") {
+		return strings.Trim(strings.TrimSuffix(strings.TrimPrefix(prefix, "/api/v1/"), "/"), "/")
+	}
+	return id
 }
 
 // createMember onboards a member: NIN verification (mandatory, FR-101) and

@@ -1,0 +1,225 @@
+# APISIX API plane for k8s (docs/APISIX.md): standalone file-driven data
+# plane behind the Caddy edge (deploy/k8s/caddy.yaml). ClusterIP only —
+# Caddy is the sole published ingress; the Service is never exposed
+# externally.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: apisix-config
+  namespace: pfaengine
+  labels: { app: apisix }
+data:
+  # Node config — merges over the image's config-default.yaml. See
+  # deploy/apisix/config.yaml for the annotated source of truth; keep the
+  # two in sync.
+  config.yaml: |
+    apisix:
+      node_listen: 9080
+      enable_admin: true
+    deployment:
+      role: data_plane
+      role_data_plane:
+        config_provider: yaml
+      admin:
+        admin_listen:
+          ip: 0.0.0.0
+          port: 9180
+        # ip-restriction on the admin surface: pod/LAN only + X-API-KEY.
+        allow_admin: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+        admin_key:
+          # APISIX_ADMIN_KEY comes from the pfaengine-secrets Secret
+          # (external-secrets.yaml) — never committed.
+          - name: admin
+            key: ${{APISIX_ADMIN_KEY}}
+            role: admin
+    plugin_attr:
+      prometheus:
+        export_uri: /apisix/prometheus/metrics
+        export_addr: { ip: 0.0.0.0, port: 9091 }
+    #END
+  # Route table — identical semantics to deploy/apisix/apisix.yaml (upstream
+  # names resolve in-namespace). Hot-reloaded every second; must end in #END.
+  # APISIX picks up ConfigMap updates automatically once kubelet re-syncs the
+  # projected volume (~1 min lag; restart the Deployment for immediate apply).
+  apisix.yaml: |
+    upstreams:
+      - id: api-gateway
+        type: roundrobin
+        nodes: { "api-gateway:8080": 1 }
+        retries: 1
+        timeout: { connect: 5, send: 10, read: 60 }
+      - id: member-svc
+        type: roundrobin
+        nodes: { "member-svc:8096": 1 }
+        retries: 1
+        timeout: { connect: 5, send: 10, read: 30 }
+    routes:
+      - id: webhook-instant-rails
+        uris: [/api/v1/webhooks/instant-rails]
+        methods: [POST]
+        upstream_id: member-svc
+        plugins:
+          limit-req: { rate: 0.5, burst: 5, rejected_code: 429 }
+          request-id: { header_name: X-Request-Id, include_in_response: true }
+          real-ip:
+            source: http_x_forwarded_for
+            trusted_addresses: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+          proxy-rewrite: { host: member-svc }
+          response-rewrite:
+            vars: [["status", ">=", "500"]]
+            body: '{"error":"upstream_unavailable","route":"webhook-instant-rails","status":$status}'
+            headers: { Content-Type: application/json }
+      - id: ussd-callback
+        uris: [/api/v1/ussd/callback]
+        methods: [POST]
+        upstream_id: member-svc
+        plugins:
+          limit-req: { rate: 5, burst: 10, rejected_code: 429 }
+          request-id: { header_name: X-Request-Id, include_in_response: true }
+          real-ip:
+            source: http_x_forwarded_for
+            trusted_addresses: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+          proxy-rewrite: { host: member-svc }
+          response-rewrite:
+            vars: [["status", ">=", "500"]]
+            body: '{"error":"upstream_unavailable","route":"ussd-callback","status":$status}'
+            headers: { Content-Type: application/json }
+      - id: partner-payroll-webhooks
+        uris: [/api/v1/webhooks/payroll/*]
+        methods: [POST]
+        upstream_id: member-svc
+        plugins:
+          key-auth: {}
+          limit-req: { rate: 1, burst: 5, rejected_code: 429 }
+          request-id: { header_name: X-Request-Id, include_in_response: true }
+          real-ip:
+            source: http_x_forwarded_for
+            trusted_addresses: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+          proxy-rewrite: { host: member-svc }
+      - id: api-via-gateway
+        uris: [/api/*]
+        upstream_id: api-gateway
+        plugins:
+          limit-req: { rate: 1.5, burst: 3, rejected_code: 429 }
+          request-id: { header_name: X-Request-Id, include_in_response: true }
+          real-ip:
+            source: http_x_forwarded_for
+            trusted_addresses: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+          proxy-rewrite: { host: api-gateway }
+          response-rewrite:
+            vars: [["status", ">=", "500"]]
+            body: '{"error":"upstream_unavailable","route":"api-via-gateway","status":$status}'
+            headers: { Content-Type: application/json }
+    consumers:
+      - username: pencom-rails
+        desc: PenCom rails callback partner (PENCAP/RTS/PSSP)
+        plugins:
+          key-auth: { key: $ENV://PENCOM_RAILS_CONSUMER_KEY }
+      - username: payroll-partner
+        desc: Employer payroll provider webhooks
+        plugins:
+          key-auth: { key: $ENV://PAYROLL_PARTNER_CONSUMER_KEY }
+    global_rules:
+      - id: 1
+        plugins:
+          prometheus: {}
+    #END
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apisix
+  namespace: pfaengine
+spec:
+  replicas: 2 # NFR-01: API plane must survive a pod loss
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels: { app: apisix }
+  template:
+    metadata:
+      labels: { app: apisix }
+    spec:
+      containers:
+        - name: apisix
+          image: apache/apisix:3.11.0-debian # pinned stable
+          env:
+            # From the pfaengine-secrets Secret (external-secrets.yaml);
+            # add keys there when ESO is live. Values never committed.
+            - name: APISIX_ADMIN_KEY
+              valueFrom:
+                secretKeyRef: { name: pfaengine-secrets, key: APISIX_ADMIN_KEY, optional: true }
+            - name: PENCOM_RAILS_CONSUMER_KEY
+              valueFrom:
+                secretKeyRef: { name: pfaengine-secrets, key: PENCOM_RAILS_CONSUMER_KEY, optional: true }
+            - name: PAYROLL_PARTNER_CONSUMER_KEY
+              valueFrom:
+                secretKeyRef: { name: pfaengine-secrets, key: PAYROLL_PARTNER_CONSUMER_KEY, optional: true }
+          ports:
+            - { name: http, containerPort: 9080 }      # data plane
+            - { name: admin, containerPort: 9180 }     # Admin API (internal)
+            - { name: metrics, containerPort: 9091 }   # prometheus export
+          securityContext:
+            # DEVIATION from base.yaml's runAsNonRoot: the OpenResty master
+            # process requires root to manage workers and write /usr/local/
+            # apisix/logs (workers drop to nobody). Mitigations below; if a
+            # hardened runtime is required, use the apache/apisix *-redhat
+            # image (rootless) instead.
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          resources:
+            requests: { cpu: 200m, memory: 256Mi }
+            limits: { cpu: "1", memory: 1Gi }
+          # Metrics export needs no admin key — good readiness signal that
+          # the data plane loaded apisix.yaml.
+          readinessProbe:
+            httpGet: { path: /apisix/prometheus/metrics, port: metrics }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 15
+          volumeMounts:
+            - { name: apisix-config, mountPath: /usr/local/apisix/conf/config.yaml, subPath: config.yaml, readOnly: true }
+            - { name: apisix-config, mountPath: /usr/local/apisix/conf/apisix.yaml, subPath: apisix.yaml, readOnly: true }
+      volumes:
+        - name: apisix-config
+          configMap: { name: apisix-config }
+---
+# ClusterIP only — Caddy is the sole published ingress (docs/APISIX.md).
+apiVersion: v1
+kind: Service
+metadata:
+  name: apisix
+  namespace: pfaengine
+  labels: { app: apisix }
+spec:
+  type: ClusterIP
+  selector: { app: apisix }
+  ports:
+    - { name: http, port: 9080, targetPort: 9080 }
+    - { name: admin, port: 9180, targetPort: 9180 }
+    - { name: metrics, port: 9091, targetPort: 9091 }
+---
+# HPA: linear scale-out (NFR-03). Standalone mode means every replica reads
+# the same ConfigMap — no control-plane drift; per-replica limit-req
+# counters are local, so effective global limits scale with replica count
+# (move to etcd-backed traditional mode for strict global limits —
+# docs/APISIX.md §ops).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: apisix
+  namespace: pfaengine
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: apisix
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }

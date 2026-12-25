@@ -26,8 +26,32 @@ that retrains from platform data.
 - `pfa_ml/abtest.py` — deterministic hash-split A/B + two-proportion z-test
 - `pfa_ml/raydist.py` — Ray data-parallel training when ray is installed,
   single-process fallback otherwise
-- `pfa_ml/continuous.py` — extract -> train -> evaluate -> promote-if-better
+- `pfa_ml/continuous.py` — extract -> poison-guard -> train -> same-window
+  champion gate -> promote-if-better -> adversarial report
+- `pfa_ml/adversarial.py` — evasion suite (per-archetype mutations),
+  poisoning guard for incoming labeled data, JSON report writer
 - `tests/` — unittest suite (no GPU, no network, no PG required)
+
+## Champion status (Wave 17)
+
+**Champion: fraudfusion v2** (`models/fraudfusion/v2/`, promoted by the
+continuous.py gate). v1's recorded `fusion_val_auc=1.0` was an artifact of
+an over-separable synthetic generator (no hard negatives). Wave 17 added
+hard negatives (H1-H5+deep variants: salary bulk spikes, dormant-then-small
+reactivation, family device sharing, agent enrolment farming, near-threshold
+top-ups, legit new-device/travel withdrawals) plus device churn, and the
+promotion gate now scores the incumbent champion **on the same validation
+window** as the challenger instead of trusting stale recorded metrics:
+
+| version | recorded fusion_val_auc | same-window auc (hard data) | stage |
+|---------|-------------------------|------------------------------|-------|
+| v1      | 1.0 (inflated)          | 0.9607                       | archived |
+| v2      | 0.9783 (honest)         | 0.9783                       | champion |
+
+v2 won the gate by +0.0176 ≥ 0.005 min_gain. Its per-archetype recall and
+adversarial evasion rates are in `models/fraudfusion/v2/meta.json` and
+`models/adversarial_report.json`; the promotion decision is in
+`models/continuous_log.jsonl`.
 
 ## Quick start
 

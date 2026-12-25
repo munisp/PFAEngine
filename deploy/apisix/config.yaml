@@ -1,0 +1,44 @@
+# APISIX node config — STANDALONE (file-driven data plane, no etcd).
+#
+# APISIX merges this file over its built-in config-default.yaml, so only
+# overrides live here. Route/upstream/consumer config is in apisix.yaml,
+# which APISIX hot-reloads every second when the file ends with #END.
+#
+# etcd upgrade path (docs/APISIX.md §ops): switch role to traditional,
+# role_traditional.config_provider to etcd, and point deployment.etcd.host
+# at an etcd cluster when multi-node dynamic config is required.
+apisix:
+  node_listen: 9080          # data plane — internal only; Caddy is the only ingress
+  enable_admin: true         # read-only-ish Admin API for debugging; see below
+
+deployment:
+  role: data_plane
+  role_data_plane:
+    config_provider: yaml
+  admin:
+    admin_listen:
+      ip: 0.0.0.0            # pod/compose network only — NEVER published (no
+      port: 9180             # host port in compose, ClusterIP-internal in k8s)
+    # ip-restriction on the admin surface: only loopback and pod/LAN ranges
+    # (Caddy, operators). The Admin API additionally requires X-API-KEY.
+    allow_admin:
+      - 127.0.0.1
+      - 10.0.0.0/8
+      - 172.16.0.0/12
+      - 192.168.0.0/16
+      - fd00::/8
+    admin_key:
+      # ${{VAR}} is interpolated from the container env at start; never
+      # commit a real key (compose reads APISIX_ADMIN_KEY from .env).
+      - name: admin
+        key: ${{APISIX_ADMIN_KEY}}
+        role: admin
+
+plugin_attr:
+  prometheus:
+    # Dedicated metrics listener (no Admin API needed to scrape).
+    export_uri: /apisix/prometheus/metrics
+    export_addr:
+      ip: 0.0.0.0            # pod/compose network only, never published
+      port: 9091
+#END

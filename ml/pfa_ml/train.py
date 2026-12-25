@@ -23,7 +23,8 @@ import numpy as np
 import torch
 from torch import nn
 
-from pfa_ml.features import batch_encode, feature_version_hash
+from pfa_ml.features import (batch_encode, encode_tabular,
+                             encode_sequence, feature_version_hash)
 from pfa_ml.graph import FraudGraph
 from pfa_ml.models.fraud_fusion import FraudFusion
 from pfa_ml.models.gnn import GraphSAGEFraud
@@ -147,7 +148,7 @@ def train_fusion(samples, member_emb: dict[str, np.ndarray],
             print(f"  fusion epoch {ep}: loss={tot:.3f} val_auc={a:.4f}")
     if best_state:
         model.load_state_dict(best_state)
-    return model, best_auc, pv, vy
+    return model, best_auc, pv, vy, (Vtab, Vseq, Vemb)
 
 
 def out_of_fold_embeddings(g: FraudGraph, epochs: int, folds: int = 5,
@@ -175,6 +176,28 @@ def out_of_fold_embeddings(g: FraudGraph, epochs: int, folds: int = 5,
     return {mid: emb[i] for mid, i in g.member_idx.items()}
 
 
+def per_archetype_recall(model: FraudFusion, samples,
+                         member_emb: dict[str, np.ndarray],
+                         threshold: float) -> dict:
+    """Recall at `threshold` per fraud archetype on the chronological
+    validation window (last 20% of days), scored with the member's real
+    out-of-fold GNN embedding — the honest model-quality breakdown."""
+    max_day = max(t["day"] for t, _ in samples)
+    cut = int(max_day * 0.8)
+    stats: dict[str, list[int]] = {}
+    for t, h in samples:
+        if t["day"] < cut or not t.get("is_fraud"):
+            continue
+        arch = t.get("archetype") or "unknown"
+        emb = member_emb.get(t["member_id"], np.zeros(32, np.float32))
+        s = model.score(encode_tabular(t, h), encode_sequence(h), emb)
+        st = stats.setdefault(arch, [0, 0])
+        st[1] += 1
+        st[0] += int(s >= threshold)
+    return {a: {"support": n, "recall": round(hits / n, 4)}
+            for a, (hits, n) in sorted(stats.items())}
+
+
 def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
                  registry: Registry | None = None) -> dict:
     data_dir = Path(data_dir)
@@ -191,17 +214,24 @@ def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
                                         verbose=verbose)
 
     _, _, samples = load_samples(data_dir)
-    fusion, fusion_auc, val_probs, val_labels = train_fusion(
+    fusion, fusion_auc, val_probs, val_labels, val_arrays = train_fusion(
         samples, member_emb, epochs=epochs, verbose=verbose)
 
     mcmc = ThresholdMCMC()
     cal = mcmc.sample(val_probs, val_labels)
+
+    arch_recall = per_archetype_recall(fusion, samples, member_emb,
+                                       cal["threshold_mean"])
+    arch_vals = [v["recall"] for v in arch_recall.values()]
 
     metrics = {"gnn_val_auc": round(gnn_auc, 4),
                "fusion_val_auc": round(fusion_auc, 4),
                "mcmc_threshold": round(cal["threshold_mean"], 4),
                "precision": round(cal["precision"], 4),
                "recall": round(cal["recall"], 4),
+               "per_archetype_recall": arch_recall,
+               "min_archetype_recall": (round(min(arch_vals), 4)
+                                        if arch_vals else None),
                "train_seconds": round(time.time() - t0, 1)}
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -220,7 +250,13 @@ def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
                                      "dataset": manifest["dataset_sha256"]})
     if verbose:
         print(f"[train] registered fraudfusion v{version}: {metrics}")
-    return {"version": version, "metrics": metrics, "threshold": cal}
+    # `val` carries the in-process validation arrays (never serialised):
+    # continuous.py scores the incumbent champion on the SAME window so
+    # the promotion gate compares like with like.
+    Vtab, Vseq, Vemb = val_arrays
+    return {"version": version, "metrics": metrics, "threshold": cal,
+            "val": {"tab": Vtab, "seq": Vseq, "emb": Vemb,
+                    "y": val_labels}}
 
 
 def main():

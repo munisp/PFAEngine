@@ -1,0 +1,179 @@
+# APISIX standalone route table — PFAEngine API plane (docs/APISIX.md).
+#
+# Topology parity with the previous edge fan-out (deploy/k8s/ingress.yaml,
+# deploy/caddy/Caddyfile):
+#   /api/*                             -> api-gateway:8080 (authn + identity)
+#   /api/v1/webhooks/instant-rails     -> member-svc:8096  (vendor HMAC, app-side)
+#   /api/v1/ussd/callback              -> member-svc:8096  (vendor HMAC, app-side)
+# SPAs are NOT here on purpose: static file serving stays at the Caddy edge
+# (file_server on mounted dist/) — proxying static assets through an API
+# gateway adds a hop and a failure domain for zero API-mgmt value.
+#
+# APISIX is internal only: Caddy is the sole published ingress and forwards
+# ALL /api/* traffic to apisix:9080, so every API call gets API-plane
+# observability (request-id, prometheus, per-route limits).
+#
+# Hot reload: APISIX re-reads this file every second; changes apply only
+# when the file ends with #END.
+
+upstreams:
+  - id: api-gateway
+    type: roundrobin
+    nodes:
+      "api-gateway:8080": 1
+    retries: 1
+    timeout:
+      connect: 5
+      send: 10
+      read: 60
+  - id: member-svc
+    type: roundrobin
+    nodes:
+      "member-svc:8096": 1
+    retries: 1
+    timeout:
+      connect: 5
+      send: 10
+      read: 30
+
+routes:
+  # ---- Vendor webhooks (bypass the gateway — HMAC verified app-side) ------
+  # Exact-URI routes win over the /api/* prefix below (radixtree longest
+  # match). proxy-rewrite pins the upstream Host header because these
+  # upstreams are addressed by compose/k8s service name, not by the public
+  # Host the vendor sent.
+  - id: webhook-instant-rails
+    uris:
+      - /api/v1/webhooks/instant-rails
+    methods: [POST]
+    upstream_id: member-svc
+    plugins:
+      limit-req:
+        # Vendors retry; keep a small bucket. Stricter than the Caddy edge
+        # zone (100/min/IP) — this is the per-route service protection.
+        rate: 0.5
+        burst: 5
+        rejected_code: 429
+        rejected_msg: '{"error":"rate_limited","route":"webhook-instant-rails"}'
+      request-id:
+        header_name: X-Request-Id
+        include_in_response: true
+      real-ip:
+        # Trust the X-Forwarded-For chain only from Caddy's addresses
+        # (pod/LAN) — PenCom audit: honest client IP end-to-end.
+        source: http_x_forwarded_for
+        trusted_addresses: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+      proxy-rewrite:
+        host: member-svc
+      response-rewrite:
+        # Consistent error envelope for upstream 5xx (APISIX-native 401/429
+        # bodies come from the rejecting plugin and keep their own JSON).
+        vars: [["status", ">=", "500"]]
+        body: '{"error":"upstream_unavailable","route":"webhook-instant-rails","status":$status}'
+        headers:
+          Content-Type: application/json
+  - id: ussd-callback
+    uris:
+      - /api/v1/ussd/callback
+    methods: [POST]
+    upstream_id: member-svc
+    plugins:
+      limit-req:
+        # Telco retries + member session traffic are burstier than webhooks.
+        rate: 5
+        burst: 10
+        rejected_code: 429
+        rejected_msg: '{"error":"rate_limited","route":"ussd-callback"}'
+      request-id:
+        header_name: X-Request-Id
+        include_in_response: true
+      real-ip:
+        source: http_x_forwarded_for
+        trusted_addresses: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+      proxy-rewrite:
+        host: member-svc
+      response-rewrite:
+        vars: [["status", ">=", "500"]]
+        body: '{"error":"upstream_unavailable","route":"ussd-callback","status":$status}'
+        headers:
+          Content-Type: application/json
+
+  # ---- Partner seam example (server-to-server, key-auth) -------------------
+  # Example consumer route for payroll/PenCom-rails partners that SHOULD
+  # authenticate at the API plane (unlike the public vendor webhooks above,
+  # which are HMAC-verified app-side). key-auth requires an `apikey` header
+  # from a registered consumer (below; keys come from $ENV, never committed).
+  # Enable per partner integration; member-svc currently 404s unknown paths.
+  - id: partner-payroll-webhooks
+    uris:
+      - /api/v1/webhooks/payroll/*
+    methods: [POST]
+    upstream_id: member-svc
+    plugins:
+      key-auth: {}
+      limit-req:
+        rate: 1
+        burst: 5
+        rejected_code: 429
+      request-id:
+        header_name: X-Request-Id
+        include_in_response: true
+      real-ip:
+        source: http_x_forwarded_for
+        trusted_addresses: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+      proxy-rewrite:
+        host: member-svc
+
+  # ---- Everything else API -> api-gateway (authn + identity rewrite) -------
+  - id: api-via-gateway
+    uris:
+      - /api/*
+    upstream_id: api-gateway
+    plugins:
+      limit-req:
+        # Stricter than the Caddy edge zone (100 req/min/IP = ~1.67 r/s):
+        # leaky bucket at 1.5 r/s sustained, small burst. Tighten only after
+        # watching real traffic in the APISIX prometheus metrics.
+        rate: 1.5
+        burst: 3
+        rejected_code: 429
+        rejected_msg: '{"error":"rate_limited","route":"api-via-gateway"}'
+      request-id:
+        # PenCom audit: every API call carries a correlation ID end-to-end
+        # (generated here; Caddy does not mint one today).
+        header_name: X-Request-Id
+        include_in_response: true
+      real-ip:
+        source: http_x_forwarded_for
+        trusted_addresses: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+      proxy-rewrite:
+        host: api-gateway
+      response-rewrite:
+        vars: [["status", ">=", "500"]]
+        body: '{"error":"upstream_unavailable","route":"api-via-gateway","status":$status}'
+        headers:
+          Content-Type: application/json
+
+# ---- Consumers (server-to-server partners) ---------------------------------
+# Keys are secret references resolved from container env at load time
+# ($ENV://VAR) — never committed. If the env var is unset APISIX uses the
+# literal reference string as the key, which no client can guess (documented
+# fail-closed behaviour; check the error log for resolve failures).
+consumers:
+  - username: pencom-rails
+    desc: PenCom rails callback partner (PENCAP/RTS/PSSP — docs/PENCOM-RAILS.md)
+    plugins:
+      key-auth:
+        key: $ENV://PENCOM_RAILS_CONSUMER_KEY
+  - username: payroll-partner
+    desc: Employer payroll provider webhooks (docs/PAYROLL-PSSP.md)
+    plugins:
+      key-auth:
+        key: $ENV://PAYROLL_PARTNER_CONSUMER_KEY
+
+# ---- Global rules: every route gets Prometheus metrics ---------------------
+global_rules:
+  - id: 1
+    plugins:
+      prometheus: {}
+#END

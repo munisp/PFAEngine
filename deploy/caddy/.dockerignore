@@ -1,0 +1,4 @@
+# Build context is deploy/caddy only; the image needs nothing but the
+# Dockerfile (the Caddyfile is bind-mounted at runtime, not baked in).
+*
+!Dockerfile

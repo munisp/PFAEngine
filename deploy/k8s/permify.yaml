@@ -1,0 +1,138 @@
+# Permify staff-authorization policy plane for k8s (docs/PERMIFY.md).
+# ClusterIP only — the Go services reach it in-cluster at
+# http://permify:3476 (PERMIFY_URL); never published externally.
+# Schema model lives in deploy/permify/schema.perm; keep the ConfigMap
+# below in sync with it (and load it via the REST API per the runbook —
+# Permify does not auto-load schema files).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: permify-schema
+  namespace: pfaengine
+  labels: { app: permify }
+data:
+  # Source of truth: deploy/permify/schema.perm — mirror any change here
+  # (or generate this ConfigMap from the file in CI).
+  schema.perm: |
+    entity user {}
+
+    entity organization {
+        relation pfa_admin  @user
+        relation ops        @user
+        relation compliance @user
+        relation support    @user
+        relation readonly   @user
+        permission staff = pfa_admin or ops or compliance or support or readonly
+    }
+
+    entity rsa_account {
+        relation org @organization
+        permission view   = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly
+        permission adjust = org.pfa_admin or org.ops
+    }
+
+    entity employer {
+        relation org @organization
+        permission read   = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly
+        permission manage = org.pfa_admin or org.ops
+    }
+
+    entity ledger_journal {
+        relation org @organization
+        permission read   = org.pfa_admin or org.ops or org.compliance or org.readonly
+        permission post   = org.pfa_admin or org.ops
+        permission export = org.pfa_admin or org.compliance
+    }
+
+    entity payroll_batch {
+        relation org @organization
+        attribute is_creator boolean
+        permission read   = org.pfa_admin or org.ops or org.compliance or org.readonly
+        permission create = org.pfa_admin or org.ops
+        permission post   = (org.pfa_admin or org.ops) and not is_creator
+    }
+
+    entity benefit_claim {
+        relation org @organization
+        attribute is_creator boolean
+        permission read    = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly
+        permission review  = org.pfa_admin or org.ops or org.compliance
+        permission approve = (org.pfa_admin or org.ops) and not is_creator
+        permission payout  = (org.pfa_admin or org.ops) and not is_creator
+    }
+
+    entity kyc_case {
+        relation org    @organization
+        relation agent  @user
+        attribute is_creator boolean
+        permission read     = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly or agent
+        permission review   = org.pfa_admin or org.ops or org.compliance or agent
+        permission approve  = (org.pfa_admin or org.compliance) and not is_creator
+        permission override = org.pfa_admin
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: permify
+  namespace: pfaengine
+  labels: { app: permify }
+spec:
+  replicas: 2 # Permify is stateless; state lives in Postgres
+  selector:
+    matchLabels: { app: permify }
+  template:
+    metadata:
+      labels: { app: permify }
+    spec:
+      containers:
+        - name: permify
+          image: permify/permify:v1.7.2
+          args: ["serve"]
+          ports:
+            - { name: http, containerPort: 3476 }
+            - { name: grpc, containerPort: 3478 }
+          env:
+            - name: PERMIFY_DATABASE_ENGINE
+              value: postgres
+            # Operator-managed Postgres (CloudNativePG rw Service in
+            # prod). The permify database is provisioned by the operator
+            # bootstrap job; credentials come from the platform Secret.
+            - name: PERMIFY_DATABASE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: pfaengine-secrets
+                  key: PERMIFY_DATABASE_URI
+            - name: PERMIFY_DATABASE_MAX_OPEN_CONNECTIONS
+              value: "20"
+          volumeMounts:
+            - name: schema
+              mountPath: /etc/permify
+              readOnly: true
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 512Mi }
+      volumes:
+        - name: schema
+          configMap: { name: permify-schema }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: permify
+  namespace: pfaengine
+  labels: { app: permify }
+spec:
+  type: ClusterIP
+  selector: { app: permify }
+  ports:
+    - { name: http, port: 3476, targetPort: http }
+    - { name: grpc, port: 3478, targetPort: grpc }

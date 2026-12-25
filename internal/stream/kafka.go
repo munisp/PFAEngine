@@ -1,11 +1,19 @@
 // Package stream binds the event backbone to Kafka (AR-01). Falls back to
 // the in-process bus when KAFKA_BROKERS is unset (dev/tests).
+//
+// Producer tuning (Wave 17): each per-topic kafka.Writer batches up to
+// KAFKA_PRODUCER_BATCH_SIZE messages (default 100) or KAFKA_PRODUCER_BATCH_TIMEOUT_MS
+// (default 10ms), compresses batches with lz4, and requires acks from all
+// in-sync replicas (KAFKA_PRODUCER_REQUIRED_ACKS, default -1 = all). Broker-
+// side knobs live in deploy/tuning/kafka.properties.
 package stream
 
 import (
 	"context"
 	"encoding/json"
 	"log"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,14 +22,67 @@ import (
 	"github.com/munisp/pfaengine/internal/events"
 )
 
+// Producer tuning env knobs. Malformed values are fail-closed: the
+// default is kept and a warning is logged (never panic on operator
+// typos — a mis-set env must not take down the event path).
+const (
+	// envBatchSize (KAFKA_PRODUCER_BATCH_SIZE) caps messages per batch.
+	// Batching amortizes per-request broker round-trips; keys are
+	// tenant:aggregate so the Hash balancer keeps per-aggregate order
+	// inside a batch.
+	envBatchSize = "KAFKA_PRODUCER_BATCH_SIZE"
+	// envBatchTimeoutMS (KAFKA_PRODUCER_BATCH_TIMEOUT_MS) bounds how
+	// long a partial batch waits before flushing (linger).
+	envBatchTimeoutMS = "KAFKA_PRODUCER_BATCH_TIMEOUT_MS"
+	// envRequiredAcks (KAFKA_PRODUCER_REQUIRED_ACKS) mirrors kafka-go:
+	// -1 = all ISR (ledger-grade durability, default), 1 = leader only,
+	// 0 = none. Lower durability should only ever be set for
+	// replayable, non-ledger topics.
+	envRequiredAcks = "KAFKA_PRODUCER_REQUIRED_ACKS"
+)
+
+// Producer defaults. RequiredAcks=-1 pairs with broker-side
+// min.insync.replicas=2 / replication.factor=3 in prod (see
+// deploy/tuning/kafka.properties).
+const (
+	defaultBatchSize      = 100
+	defaultBatchTimeoutMS = 10
+	defaultRequiredAcks   = int(kafka.RequireAll) // -1
+)
+
+// envIntOr returns the env var parsed as an int, or def when the var
+// is unset, malformed, or outside [min, max] — fail-closed with a
+// logged warning so operator typos never crash the service.
+func envIntOr(name string, def, min, max int) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < min || v > max {
+		log.Printf("[stream] %s=%q invalid (want %d..%d); using default %d", name, raw, min, max, def)
+		return def
+	}
+	return v
+}
+
 // Publisher publishes envelopes to Kafka topics.
 type Publisher struct {
-	writers map[string]*kafka.Writer
-	brokers []string
+	writers      map[string]*kafka.Writer
+	brokers      []string
+	batchSize    int
+	batchTimeout time.Duration
+	requiredAcks kafka.RequiredAcks
 }
 
 func NewPublisher(brokersCSV string) *Publisher {
-	return &Publisher{writers: map[string]*kafka.Writer{}, brokers: strings.Split(brokersCSV, ",")}
+	return &Publisher{
+		writers:      map[string]*kafka.Writer{},
+		brokers:      strings.Split(brokersCSV, ","),
+		batchSize:    envIntOr(envBatchSize, defaultBatchSize, 1, 100000),
+		batchTimeout: time.Duration(envIntOr(envBatchTimeoutMS, defaultBatchTimeoutMS, 1, 60000)) * time.Millisecond,
+		requiredAcks: kafka.RequiredAcks(envIntOr(envRequiredAcks, defaultRequiredAcks, -1, 1)),
+	}
 }
 
 func (p *Publisher) writerFor(topic string) *kafka.Writer {
@@ -32,13 +93,22 @@ func (p *Publisher) writerFor(topic string) *kafka.Writer {
 		Addr:         kafka.TCP(p.brokers...),
 		Topic:        topic,
 		Balancer:     &kafka.Hash{}, // key-partitioned: per-aggregate ordering
-		BatchTimeout: 10 * time.Millisecond,
-		RequiredAcks: kafka.RequireAll, // ledger-grade durability
+		BatchSize:    p.batchSize,
+		BatchTimeout: p.batchTimeout,
+		Compression:  kafka.Lz4, // cheap CPU, big win on JSON envelopes
+		RequiredAcks: p.requiredAcks,
 	}
 	p.writers[topic] = w
 	return w
 }
 
+// Publish writes one envelope. Backpressure: WriteMessages is
+// synchronous (Async=false) — it blocks until the batch containing the
+// message is acknowledged or ctx expires, so a slow broker slows the
+// caller rather than growing memory. Callers that must never block (the
+// in-process engine bus) go through BusAdapter, which bounds the wait
+// at 5s and drops+logs on timeout; the engine state and the Postgres
+// journal remain authoritative and the event log replays on recovery.
 func (p *Publisher) Publish(ctx context.Context, e events.Envelope) error {
 	body, err := json.Marshal(e)
 	if err != nil {

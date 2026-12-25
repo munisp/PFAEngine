@@ -1,0 +1,144 @@
+{
+  "generated_at": 1798232780,
+  "degraded": false,
+  "scoring": "zero GNN embedding (production /score cold-start path)",
+  "model": "fraudfusion:v2",
+  "threshold": 0.37134014378632213,
+  "evasion": {
+    "A1": {
+      "samples": 3,
+      "mutations": {
+        "amount_split": {
+          "evaded": 3,
+          "evasion_rate": 1.0
+        },
+        "device_reuse": {
+          "evaded": 3,
+          "evasion_rate": 1.0
+        },
+        "channel_flip": {
+          "evaded": 3,
+          "evasion_rate": 1.0
+        },
+        "combined": {
+          "evaded": 3,
+          "evasion_rate": 1.0
+        }
+      },
+      "best_evasion_rate": 1.0
+    },
+    "A2": {
+      "samples": 18,
+      "mutations": {
+        "throttle": {
+          "evaded": 6,
+          "evasion_rate": 0.3333
+        },
+        "amount_scale": {
+          "evaded": 5,
+          "evasion_rate": 0.2778
+        },
+        "combined": {
+          "evaded": 6,
+          "evasion_rate": 0.3333
+        }
+      },
+      "best_evasion_rate": 0.3333
+    },
+    "A3": {
+      "samples": 5,
+      "mutations": {
+        "geo_mask": {
+          "evaded": 4,
+          "evasion_rate": 0.8
+        },
+        "timing_jitter": {
+          "evaded": 3,
+          "evasion_rate": 0.6
+        },
+        "combined": {
+          "evaded": 5,
+          "evasion_rate": 1.0
+        }
+      },
+      "best_evasion_rate": 1.0
+    },
+    "A4": {
+      "samples": 1,
+      "mutations": {
+        "device_reuse": {
+          "evaded": 0,
+          "evasion_rate": 0.0
+        },
+        "channel_flip": {
+          "evaded": 1,
+          "evasion_rate": 1.0
+        },
+        "amount_scale": {
+          "evaded": 0,
+          "evasion_rate": 0.0
+        },
+        "combined": {
+          "evaded": 1,
+          "evasion_rate": 1.0
+        }
+      },
+      "best_evasion_rate": 1.0
+    },
+    "A5": {
+      "samples": 8,
+      "mutations": {
+        "channel_flip": {
+          "evaded": 7,
+          "evasion_rate": 0.875
+        },
+        "device_reuse": {
+          "evaded": 7,
+          "evasion_rate": 0.875
+        },
+        "amount_scale": {
+          "evaded": 8,
+          "evasion_rate": 1.0
+        },
+        "combined": {
+          "evaded": 8,
+          "evasion_rate": 1.0
+        }
+      },
+      "best_evasion_rate": 1.0
+    },
+    "overall": {
+      "samples": 35,
+      "best_evasion_rate": 0.6571,
+      "mean_archetype_evasion_rate": 0.8667
+    }
+  },
+  "per_archetype_recall": {
+    "A1": {
+      "support": 3,
+      "recall": 0.0
+    },
+    "A2": {
+      "support": 18,
+      "recall": 0.7222
+    },
+    "A3": {
+      "support": 5,
+      "recall": 1.0
+    },
+    "A4": {
+      "support": 1,
+      "recall": 1.0
+    },
+    "A5": {
+      "support": 8,
+      "recall": 0.0
+    }
+  },
+  "dataset": {
+    "members": 800,
+    "months": 10,
+    "seed": 4242,
+    "note": "fresh synthetic attack set; ground truth labels from synthgen"
+  }
+}

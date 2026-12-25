@@ -1,0 +1,158 @@
+# PFAEngine edge — Caddy (auto-TLS, rate-limit, WAF/OIDC seams).
+# See docs/CADDY.md for the full architecture and operations guide.
+#
+# Env vars (compose injects them; k8s ConfigMap bakes them):
+#   DOMAIN    — public FQDN for automatic HTTPS (Let's Encrypt). Default
+#               "localhost" makes Caddy use its internal CA (dev only).
+#   TLS_EMAIL — ACME account email (global options below).
+{
+	# ACME account email. The default is a placeholder; set TLS_EMAIL in .env
+	# for real Let's Encrypt registration. Ignored when DOMAIN=localhost
+	# (internal CA).
+	email {$TLS_EMAIL:tls-admin@pfaengine.example.com}
+
+	# Trust X-Forwarded-For only from the pod/LAN edge in front of us so
+	# {http.request.remote.host} / client_ip resolve to the REAL client IP.
+	# PenCom digitalisation circular: audit trails need honest source IP —
+	# X-Forwarded-For / X-Real-IP are preserved, never stripped (see the
+	# reverse_proxy header_up blocks below).
+	servers {
+		trusted_proxies static private_ranges
+	}
+
+	# Prometheus metrics on the admin endpoint (:2019/metrics).
+	metrics
+}
+
+# Single public site: member PWA at /, staff portal at /staff/, APIs at /api/*.
+{$DOMAIN:localhost} {
+	# ---- PenCom audit: honest client-IP forwarding --------------------------
+	# Caddy's reverse_proxy appends to X-Forwarded-For by default (and, with
+	# trusted_proxies above, honours a spoof-free chain from our own LB).
+	# X-Real-IP is set explicitly from the trusted remote for services that
+	# read it directly. NEITHER header is ever deleted.
+
+	# ---- Request body cap ---------------------------------------------------
+	# 15 MiB = 15728640 bytes — matches the platform MaxBody middleware
+	# (internal/httpsrv/middleware.go). Oversized uploads are rejected at the
+	# edge with 413 before they reach an app service.
+	request_body {
+		max_size 15728640
+	}
+
+	# ---- Defense in depth: client-supplied identity headers ----------------
+	# The api-gateway already strips/rewrites the HMAC identity headers
+	# (cmd/api-gateway/edge.go: X-Tenant-ID, X-Actor, X-Actor-Role,
+	# X-Approver-1, X-Approver-2). We strip them at the edge too so a forged
+	# header can never ride through to member-svc on the direct webhook
+	# routes below, which bypass the gateway.
+	request_header -X-Tenant-ID
+	request_header -X-Actor
+	request_header -X-Actor-Role
+	request_header -X-Approver-1
+	request_header -X-Approver-2
+
+	# ---- Security headers ---------------------------------------------------
+	header {
+		# HSTS 1y. `preload` is deliberately omitted until every subdomain of
+		# the apex is HTTPS-only — see docs/CADDY.md before opting in.
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+		# Pragmatic SPA CSP. style-src keeps 'unsafe-inline' because the Vite
+		# builds inject inline styles; tighten (nonce/hash) once the bundles
+		# are audited — see docs/CADDY.md.
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		# Don't advertise the server version.
+		-Server
+	}
+
+	# ---- Edge rate limiting (github.com/mholt/caddy-ratelimit) -------------
+	# Sliding-window zones keyed by client IP. State survives config reloads.
+	# Public API: 100 req/min per IP (~burst 200 over a 2-min window under the
+	# sliding window; tune to real traffic). Staff zone is 6x higher because
+	# the portal is interactive behind office NATs.
+	# Requires the custom build in deploy/caddy/Dockerfile.
+
+	# ALL API traffic (including the vendor webhook routes that bypass the
+	# gateway) flows through APISIX (apisix:9080, standalone data plane —
+	# deploy/apisix/, docs/APISIX.md). Rationale: one API-management plane
+	# gives every API call request-id, prometheus metrics and per-route
+	# limits; APISIX re-fans the webhook routes out to member-svc:8096,
+	# preserving the gateway-bypass topology (HMAC is verified app-side,
+	# fail-closed). Identity headers already stripped above.
+	handle /api/* {
+		rate_limit {
+			zone api_public {
+				key {http.request.remote.host}
+				events 100
+				window 1m
+				ipv6_prefix 64 # one bucket per /64 so IPv6 rotation can't evade
+			}
+			log_key
+		}
+		reverse_proxy apisix:9080 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	# Staff portal SPA (built Vite bundle).
+	# ASSUMPTION: compose has no staff-portal container, so we serve the built
+	# dist/ bind-mounted read-only at /srv/staff-portal. Build with Vite
+	# base=/staff/ (asset URLs are emitted relative to that base).
+	# When a staff-portal container exists, replace the file_server with:
+	#   reverse_proxy staff-portal:80
+	handle /staff/* {
+		# forward_auth seam — staff SSO via Keycloak OIDC (oauth2-proxy or
+		# caddy-security). DISABLED until the realm exists; enablement steps in
+		# docs/CADDY.md §Keycloak. In-house authn stays primary for APIs.
+		#
+		# forward_auth oauth2-proxy:4180 {
+		# 	uri /oauth2/auth
+		# 	copy_headers X-Auth-Request-User X-Auth-Request-Email X-Auth-Request-Groups
+		# }
+		rate_limit {
+			zone staff_ui {
+				key {http.request.remote.host}
+				events 600
+				window 1m
+			}
+		}
+		uri strip_prefix /staff
+		root * /srv/staff-portal
+		try_files {path} /index.html # SPA history-mode fallback
+		file_server
+	}
+
+	# Member PWA SPA at / (same mounted-dist assumption as staff-portal).
+	# When a member-pwa container exists, replace with:
+	#   reverse_proxy member-pwa:80
+	handle {
+		rate_limit {
+			zone member_ui {
+				key {http.request.remote.host}
+				events 300
+				window 1m
+			}
+		}
+		root * /srv/member-pwa
+		try_files {path} /index.html
+		file_server
+	}
+
+	# ---- open-appsec WAF (community module github.com/580132/caddy-openappsec)
+	# Enable with a WITH_OPENAPPSEC=true build (deploy/caddy/Dockerfile) plus an
+	# open-appsec agent sidecar (ghcr.io/openappsec/agent, shared IPC/shm).
+	# fail_open true initially: an unreachable engine never blocks members;
+	# flip to false only after a learn/detect bake-in (docs/CADDY.md §WAF).
+	#
+	# openappsec {
+	# 	engine {
+	# 		transport shm
+	# 		family_name caddy
+	# 	}
+	# 	mode prevent
+	# 	fail_open true
+	# }
+}

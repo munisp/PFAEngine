@@ -22,7 +22,9 @@ DEFAULT_ROOT = Path(__file__).resolve().parent.parent / "models"
 
 class Registry:
     def __init__(self, root: str | Path | None = None):
-        env_root = os.getenv("ML_REGISTRY_ROOT")
+        # MODEL_DIR is the docker-compose contract name; ML_REGISTRY_ROOT
+        # is the historical one. Both point at the versioned artifact root.
+        env_root = os.getenv("ML_REGISTRY_ROOT") or os.getenv("MODEL_DIR")
         self.root = Path(root or env_root or DEFAULT_ROOT)
         self.root.mkdir(parents=True, exist_ok=True)
         self.idx_p = self.root / "registry.json"

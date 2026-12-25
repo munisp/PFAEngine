@@ -1,0 +1,204 @@
+# Caddy edge for k8s (docs/CADDY.md): auto-TLS, rate-limit, WAF/OIDC seams.
+# Mirrors deploy/caddy/Caddyfile; upstreams resolve in-namespace
+# (api-gateway:8080, member-svc:8096). Replaces ingress.yaml when adopted —
+# see the migration path in docs/CADDY.md.
+#
+# The image is the custom build from deploy/caddy/Dockerfile (stock caddy
+# lacks the rate_limit directive). Tag pinned, never :latest.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: caddy-caddyfile
+  namespace: pfaengine
+  labels: { app: caddy }
+data:
+  Caddyfile: |
+    {
+    	email {$TLS_EMAIL:tls-admin@pfaengine.example.com}
+    	servers {
+    		trusted_proxies static private_ranges
+    	}
+    	metrics
+    }
+
+    {$DOMAIN:localhost} {
+    	request_body {
+    		max_size 15728640 # 15 MiB — matches internal/httpsrv MaxBody
+    	}
+
+    	# Defense in depth: strip client-supplied identity headers
+    	# (api-gateway re-derives them; see cmd/api-gateway/edge.go).
+    	request_header -X-Tenant-ID
+    	request_header -X-Actor
+    	request_header -X-Actor-Role
+    	request_header -X-Approver-1
+    	request_header -X-Approver-2
+
+    	header {
+    		Strict-Transport-Security "max-age=31536000" # preload off — docs/CADDY.md
+    		X-Content-Type-Options nosniff
+    		X-Frame-Options DENY
+    		Referrer-Policy strict-origin-when-cross-origin
+    		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    		-Server
+    	}
+
+    	# ALL API traffic flows through the APISIX API plane (apisix:9080 —
+    	# deploy/k8s/apisix.yaml, docs/APISIX.md), including the vendor
+    	# webhook routes that bypass the gateway: APISIX re-fans them to
+    	# member-svc:8096, preserving topology while adding request-id,
+    	# metrics and per-route limits to every API call.
+    	handle /api/* {
+    		rate_limit {
+    			zone api_public {
+    				key {http.request.remote.host}
+    				events 100
+    				window 1m
+    				ipv6_prefix 64
+    			}
+    			log_key
+    		}
+    		reverse_proxy apisix:9080 {
+    			header_up X-Real-IP {remote_host}
+    		}
+    	}
+
+    	# SPAs: served from mounted dist/ (same assumption as compose). Ship
+    	# the bundles via an initContainer/CSI volume or bake them into the
+    	# image; swap to `reverse_proxy <frontend-svc>` when frontend
+    	# Deployments exist (docs/CADDY.md).
+    	handle /staff/* {
+    		rate_limit {
+    			zone staff_ui {
+    				key {http.request.remote.host}
+    				events 600
+    				window 1m
+    			}
+    		}
+    		uri strip_prefix /staff
+    		root * /srv/staff-portal
+    		try_files {path} /index.html
+    		file_server
+    	}
+    	handle {
+    		rate_limit {
+    			zone member_ui {
+    				key {http.request.remote.host}
+    				events 300
+    				window 1m
+    			}
+    		}
+    		root * /srv/member-pwa
+    		try_files {path} /index.html
+    		file_server
+    	}
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: caddy
+  namespace: pfaengine
+spec:
+  replicas: 2 # NFR-01: edge must survive a pod loss
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } # never drop the edge
+  selector:
+    matchLabels: { app: caddy }
+  template:
+    metadata:
+      labels: { app: caddy }
+    spec:
+      containers:
+        - name: caddy
+          image: ghcr.io/munisp/pfaengine/caddy:v1.0.0 # built from deploy/caddy/Dockerfile
+          args: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+          env:
+            # PLACEHOLDER — set the real FQDN before applying; the ACME
+            # challenge needs this Service's LoadBalancer IP in DNS.
+            - { name: DOMAIN, value: "api.pfaengine.example.com" }
+            - { name: TLS_EMAIL, value: "tls-admin@pfaengine.example.com" }
+          ports:
+            - { name: http, containerPort: 80 }
+            - { name: https, containerPort: 443 }
+          securityContext:
+            # Non-root (matches base.yaml conventions): the official caddy
+            # binary carries cap_net_bind_service as a FILE capability, so a
+            # non-root process can still bind 80/443. If your runtime strips
+            # file capabilities, switch to 8080/8443 and remap in the
+            # Service below — do NOT run privileged.
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 512Mi }
+          # Admin API is localhost-only; wget ships in the alpine image.
+          readinessProbe:
+            exec: { command: ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"] }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: https }
+            periodSeconds: 15
+          volumeMounts:
+            - { name: caddyfile, mountPath: /etc/caddy, readOnly: true }
+            # readOnlyRootFilesystem: Caddy still needs writable state dirs.
+            - { name: caddy-data, mountPath: /data }   # ACME certs (see note)
+            - { name: caddy-config, mountPath: /config }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: caddyfile
+          configMap: { name: caddy-caddyfile }
+        # NOTE: emptyDir loses ACME state on pod reschedule, which can hit
+        # Let's Encrypt duplicate-certificate rate limits under churn. Swap
+        # to a shared RWX volume (or Caddy storage module) for production.
+        - name: caddy-data
+          emptyDir: {}
+        - name: caddy-config
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+---
+# Public entrypoint. On cloud LBs this replaces the Ingress; on-prem point
+# MetalLB/keepalived at it. Preserve client source IP (PenCom audit) —
+# externalTrafficPolicy: Local keeps X-Forwarded-For honest end-to-end.
+apiVersion: v1
+kind: Service
+metadata:
+  name: caddy
+  namespace: pfaengine
+  labels: { app: caddy }
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: { app: caddy }
+  ports:
+    - { name: http, port: 80, targetPort: 80 }
+    - { name: https, port: 443, targetPort: 443 }
+---
+# HPA: linear scale-out (NFR-03). Rate-limit zones are per-pod; the
+# per-IP limits in the Caddyfile therefore scale with replica count —
+# switch the zones to the module's distributed mode (shared storage) if
+# strict global limits are required (docs/CADDY.md).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: caddy
+  namespace: pfaengine
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: caddy
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }

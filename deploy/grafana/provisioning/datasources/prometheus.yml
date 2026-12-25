@@ -1,0 +1,13 @@
+# Grafana datasource-as-code: Prometheus scraping ml-serve /metrics.
+# Env-driven like postgres.yml (NFR-11). Set PROMETHEUS_URL on the
+# grafana service when a Prometheus server is deployed (compose does not
+# ship one yet; the ml-monitoring dashboard binds this uid).
+apiVersion: 1
+
+datasources:
+  - name: PFAEngine Metrics
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: ${PROMETHEUS_URL:-http://prometheus:9090}
+    editable: false

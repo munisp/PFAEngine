@@ -1,0 +1,55 @@
+# =====================================================================
+# PFAEngine — Temporal dynamic config (Wave 17, deploy/tuning/).
+#
+# ASSUMPTIONS
+#   - temporalio/auto-setup 1.25 (deploy/docker-compose.yml `temporal`).
+#   - Workflows orchestrate long-running ops (scheduling, benefit
+#     processing, employer-default chases — docs/SCHEDULER-WORKFLOWS.md).
+#   - The Postgres journal remains authoritative for money; Temporal is
+#     the orchestration layer, so these knobs are CONSERVATIVE: we
+#     raise throughput modestly and prefer backpressure over load.
+#   - Apply via `temporal operator dynamic-config` / the
+#     TEMPORAL_DYNAMIC_CONFIG_FILE mount; values below are dev-safe.
+# Prod values in comments.
+# =====================================================================
+
+# ---- Matching throughput ----
+# Task-queue partition ownership transfer rate. Higher = faster
+# rebalancing of task queues across matching nodes (better burst
+# absorption), at the cost of more DB churn.
+matching.numTaskqueueWritePartitions:
+  - value: 4            # dev; prod: 8+ for hot task queues
+matching.numTaskqueueReadPartitions:
+  - value: 4            # keep read == write partitions
+
+# Rate of task dispatch per task queue. Default is high; capping
+# protects the DB from a runaway worker fleet.
+matching.maxTaskQueueDispatchRate:
+  - value: 1000.0       # tasks/sec per queue; prod: 5000+ measured
+
+# ---- History throughput ----
+# In-flight history events buffered before flush. Higher batches more
+# per write (throughput up, memory up, tail latency up).
+history.cacheMaxSize:
+  - value: 8192         # dev; prod: 32768+
+# Max concurrent transfer/timer task executions per shard.
+history.transferTaskMaxConcurrency:
+  - value: 100          # dev; prod: 500-1000
+history.timerTaskMaxConcurrency:
+  - value: 100
+
+# ---- Backpressure / safety ----
+# Reject new workflow starts when persistence latency degrades rather
+# than queueing unboundedly — the API surfaces a retryable error
+# instead of a wedged cluster.
+history.persistenceMaxQPS:
+  - value: 3000         # cluster-wide DB guardrail; tune to PG headroom
+# Bounded retries against the DB: never infinite.
+history.persistenceGlobalMaxQPS:
+  - value: 4500
+
+# ---- Workflow retention ----
+# Keep closed workflow history long enough for PenCom audit pulls but
+# bounded so the visibility store (Postgres/OpenSearch) stays lean.
+history.maxWorkflowRetention:
+  - value: "720h"       # 30 days; align with audit topic retention

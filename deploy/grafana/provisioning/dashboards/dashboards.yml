@@ -14,3 +14,17 @@ providers:
     options:
       path: /etc/grafana/provisioning/dashboards
       foldersFromFilesStructure: false
+
+  # ML monitoring dashboards live in deploy/grafana/dashboards/ (mounted
+  # at /var/lib/grafana/dashboards by docker-compose).
+  - name: pfaengine-ml
+    orgId: 1
+    folder: PFAEngine
+    folderUid: pfaengine
+    type: file
+    disableDeletion: false
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

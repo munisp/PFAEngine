@@ -1,0 +1,51 @@
+{
+  "feature_version": "2ce7709e1120",
+  "dataset_sha256": "c8e5799705b274025bafbc6754b98d44fdb0b4c8eac62bc18323e8dd4378fb88",
+  "threshold": 0.37134014378632213,
+  "threshold_ci": [
+    0.08656171187792654,
+    0.6887770784967246
+  ],
+  "metrics": {
+    "gnn_val_auc": 0.5124,
+    "fusion_val_auc": 0.9783,
+    "mcmc_threshold": 0.3713,
+    "precision": 0.1682,
+    "recall": 0.5625,
+    "per_archetype_recall": {
+      "A1": {
+        "support": 2,
+        "recall": 0.0
+      },
+      "A2": {
+        "support": 13,
+        "recall": 0.9231
+      },
+      "A3": {
+        "support": 4,
+        "recall": 1.0
+      },
+      "A4": {
+        "support": 3,
+        "recall": 0.6667
+      },
+      "A5": {
+        "support": 10,
+        "recall": 0.0
+      }
+    },
+    "min_archetype_recall": 0.0,
+    "train_seconds": 8.1,
+    "adversarial_evasion_rate": 0.6571
+  },
+  "evasion_by_archetype": {
+    "A1": 1.0,
+    "A2": 0.3333,
+    "A3": 1.0,
+    "A4": 1.0,
+    "A5": 1.0,
+    "overall": 0.6571
+  },
+  "data_source": "synthetic-fallback",
+  "data_source_reason": "postgres unreachable at localhost:55432 (connection refused) \u2014 synthetic generator fallback, labels are ground truth"
+}

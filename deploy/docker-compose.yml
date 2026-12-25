@@ -478,12 +478,25 @@ services:
       context: ..
       dockerfile: deploy/ml-serve.Dockerfile
     environment:
+      # MODEL_DIR is the contract name pfa_ml.registry also honours.
+      MODEL_DIR: /models
       ML_REGISTRY_ROOT: /models
+      MLFLOW_TRACKING_URI: http://mlflow:5050
       # Wave 3 — bearer auth on /score, /reload, /registry (docs/TLS.md):
       ML_SERVICE_TOKEN: ${ML_SERVICE_TOKEN:?set ML_SERVICE_TOKEN in .env}
       # ML_AUTH_REQUIRED: "true"  # or ENV=production — fail-closed without token
     volumes: ["mlmodels:/models"]
-    ports: ["8077:8077"]
+    # Internal only: reachable as http://ml-serve:8077 on the compose
+    # network (member-svc ML_SCORE_URL); not published to the host.
+    expose: ["8077"]
+    healthcheck:
+      # python:3.12-slim has no curl/wget — use urllib against /healthz.
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8077/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
   mlflow:
     # Model tracking server; MLFLOW_TRACKING_URI=http://mlflow:5050 switches
@@ -496,13 +509,20 @@ services:
     ports: ["5050:5050"]
     volumes: ["mlflowartifacts:/artifacts", "mlflowdata:/mlflowdata"]
 
-  ml-train:
-    # Continuous training driver: extract -> train -> evaluate -> promote
+  ml-trainer:
+    # Continuous training driver: extract -> poison-guard -> train ->
+    # same-window champion gate -> promote -> adversarial report.
+    # Loop interval comes from ML_TRAIN_INTERVAL (seconds, default 86400);
+    # PG_DSN feeds production extraction (synthetic fallback when the
+    # extract is unreachable or near-empty — tagged honestly in meta).
     build:
       context: ..
       dockerfile: deploy/ml-serve.Dockerfile
-    command: ["python", "-m", "pfa_ml.continuous", "--dsn", "postgres://postgres:pfaengine@postgres:5432/pfaengine", "--tenant", "dev", "--interval", "3600"]
+    command: ["python", "-m", "pfa_ml.continuous", "--tenant", "dev"]
     environment:
+      PG_DSN: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/pfaengine?sslmode=disable
+      ML_TRAIN_INTERVAL: ${ML_TRAIN_INTERVAL:-86400}
+      MODEL_DIR: /models
       ML_REGISTRY_ROOT: /models
       MLFLOW_TRACKING_URI: http://mlflow:5050
     volumes: ["mlmodels:/models"]
@@ -590,6 +610,9 @@ services:
     ports: ["3001:3000"]
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      # ML monitoring dashboard (deploy/grafana/dashboards/) — picked up
+      # by the second file provider in provisioning/dashboards.
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafanadata:/var/lib/grafana
     depends_on:
       postgres:
@@ -729,6 +752,108 @@ services:
     healthcheck:
       disable: true # no HTTP listener; the baked-in image healthcheck does not apply
 
+  # ---- Edge: Caddy auto-TLS reverse proxy (deploy/caddy/, docs/CADDY.md) ----
+  caddy:
+    build:
+      context: ./caddy
+      args:
+        # Optional open-appsec WAF module — set CADDY_WITH_OPENAPPSEC=true in
+        # .env AND run an open-appsec agent before enabling the Caddyfile block.
+        WITH_OPENAPPSEC: ${CADDY_WITH_OPENAPPSEC:-false}
+    environment:
+      # Public FQDN for automatic HTTPS. Default "localhost" uses Caddy's
+      # internal CA (dev). Production: DOMAIN=api.<your-domain> in .env.
+      DOMAIN: ${DOMAIN:-localhost}
+      TLS_EMAIL: ${TLS_EMAIL:-}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # SPA bundles served by file_server (compose runs no frontend
+      # containers — docs/CADDY.md). Build apps/staff-portal with Vite
+      # base=/staff/ and apps/member-pwa (`npm run build` -> dist/).
+      - ../apps/staff-portal/dist:/srv/staff-portal:ro
+      - ../apps/member-pwa/dist:/srv/member-pwa:ro
+      - caddy_data:/data     # ACME certs + account — back up with the host
+      - caddy_config:/config # autosave
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+      member-svc:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      # Admin API is bound to localhost inside the container; a 200 on
+      # /config/ proves the process is up and the config adapted.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  # ---- API plane: APISIX standalone behind the Caddy edge (docs/APISIX.md) ----
+  apisix:
+    image: apache/apisix:3.11.0-debian # pinned stable — never :latest
+    environment:
+      # Admin API key (config.yaml ${{APISIX_ADMIN_KEY}}). Fail fast like
+      # the other token-gated services: no silent default credential.
+      APISIX_ADMIN_KEY: ${APISIX_ADMIN_KEY:?set APISIX_ADMIN_KEY in .env}
+      # Consumer keys resolved by $ENV:// in apisix.yaml (docs/APISIX.md).
+      # Optional until the partner integrations land.
+      PENCOM_RAILS_CONSUMER_KEY: ${PENCOM_RAILS_CONSUMER_KEY:-}
+      PAYROLL_PARTNER_CONSUMER_KEY: ${PAYROLL_PARTNER_CONSUMER_KEY:-}
+    volumes:
+      - ./apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      # apisix.yaml is ro for the container but hot-reloaded every second —
+      # edit the file on the host and APISIX picks it up (must end in #END).
+      - ./apisix/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+    # NO published ports on purpose: Caddy is the only ingress. Reach the
+    # data plane (9080), Admin API (9180) and metrics (9091) via the compose
+    # network only (e.g. docker compose exec caddy wget ...).
+    expose: ["9080", "9180", "9091"]
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+      member-svc:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      # Prometheus export server (9091) needs no Admin API key.
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:9091/apisix/prometheus/metrics"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 15s
+
+  # ---- Permify: staff-authorization policy plane (docs/PERMIFY.md) ----
+  permify:
+    # Pinned real tag (v1.7.2; v1.7.x line current as of 2026 — verify
+    # the latest patch at hub.docker.com/r/permify/permify/tags before
+    # prod). REST v1 API on 3476, gRPC on 3478.
+    image: permify/permify:v1.7.2
+    command: serve
+    environment:
+      PERMIFY_DATABASE_ENGINE: postgres
+      # Reuses the compose postgres. Permify runs its own migrations on
+      # the `permify` database but does NOT create it — one-time:
+      #   docker compose exec postgres psql -U postgres -c "CREATE DATABASE permify"
+      PERMIFY_DATABASE_URI: postgres://postgres:${POSTGRES_PASSWORD:-pfaengine}@postgres:5432/permify?sslmode=disable
+      PERMIFY_DATABASE_MAX_OPEN_CONNECTIONS: "20"
+    # Schema model for reference/bootstrap (loaded via the REST API by
+    # the seed runbook in docs/PERMIFY.md — Permify does not auto-load).
+    volumes: ["./permify/schema.perm:/etc/permify/schema.perm:ro"]
+    # Internal-only: no host port mapping; member-svc reaches it on the
+    # compose network as http://permify:3476 (PERMIFY_URL).
+    expose: ["3476", "3478"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3476/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   pgdata:
   miniodata:
@@ -744,3 +869,5 @@ volumes:
   grafanadata:
   storage-data:
   backupdata:
+  caddy_data:
+  caddy_config:

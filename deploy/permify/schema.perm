@@ -1,0 +1,108 @@
+// =====================================================================
+// PFAEngine Permify authorization model (deploy/permify/schema.perm).
+//
+// Scope: STAFF actions only. Member self-service stays claim-based
+// (authn.Claims.OwnsRSA) and is deliberately NOT modelled here.
+//
+// Model notes:
+//   - `organization` is the tenant (member-of-tenant is expressed by
+//     granting the user one of the role relations on the org).
+//   - Roles mirror internal/authn: pfa_admin (TENANT_ADMIN), ops (OPS),
+//     compliance (COMPLIANCE), support (STAFF alias), readonly
+//     (AUDITOR). Plus `agent` = assigned-agent for case work.
+//   - Maker-checker is expressed with the `is_creator` ABAC attribute
+//     (supplied in the check context): approve/settle requires the role
+//     AND not being the creator. In-code dual control remains PRIMARY
+//     for these invariants (see docs/PERMIFY.md honest note).
+//   - Load with: POST /v1/tenants/{t}/schemas/write (see
+//     docs/PERMIFY.md bootstrap; scripts skeleton provided there).
+// =====================================================================
+
+entity user {}
+
+// organization = tenant. Staff membership is a role relation on the org;
+// resource permissions reference these relations transitively.
+entity organization {
+
+    relation pfa_admin  @user                    // TENANT_ADMIN
+    relation ops        @user                    // OPS
+    relation compliance @user                    // COMPLIANCE
+    relation support    @user                    // STAFF (legacy alias)
+    relation readonly   @user                    // AUDITOR
+
+    // any staff role: the HasStaffRole() equivalent
+    permission staff = pfa_admin or ops or compliance or support or readonly
+}
+
+// rsa_account — member Retirement Savings Account (FR-101..).
+entity rsa_account {
+
+    relation org @organization
+
+    permission view   = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly
+    permission adjust = org.pfa_admin or org.ops   // maintenance/corrections
+}
+
+// employer — employer records, employer-code issuance (PenCom rails).
+entity employer {
+
+    relation org @organization
+
+    permission read   = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly
+    permission manage = org.pfa_admin or org.ops   // create/update, employer-code ops
+}
+
+// ledger_journal — the WORM journal (db/migrations/0013). Export is the
+// sensitive one: dual control stays enforced in code
+// (dualControlApprovers); Permify gates the role plane.
+entity ledger_journal {
+
+    relation org @organization
+
+    permission read   = org.pfa_admin or org.ops or org.compliance or org.readonly
+    permission post   = org.pfa_admin or org.ops
+    permission export = org.pfa_admin or org.compliance
+}
+
+// payroll_batch — contribution payroll runs (schedules, PSSP import,
+// retiree payroll run). `post` moves money: maker-checker attribute.
+entity payroll_batch {
+
+    relation org @organization
+
+    attribute is_creator boolean
+
+    permission read   = org.pfa_admin or org.ops or org.compliance or org.readonly
+    permission create = org.pfa_admin or org.ops
+    permission post   = (org.pfa_admin or org.ops) and not is_creator
+}
+
+// benefit_claim — retirement/benefit claims (claimsfast packs, payout).
+// approve mirrors POST /claimsfast/complete + claims approve routes:
+// ops/admin AND not the creator (maker-checker attr).
+entity benefit_claim {
+
+    relation org @organization
+
+    attribute is_creator boolean
+
+    permission read    = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly
+    permission review  = org.pfa_admin or org.ops or org.compliance
+    permission approve = (org.pfa_admin or org.ops) and not is_creator
+    permission payout  = (org.pfa_admin or org.ops) and not is_creator   // move-money
+}
+
+// kyc_case — eKYC/casemgmt review (KYC_REVIEW queue, decide/override).
+// `agent` is the assigned-agent relationship for case ownership.
+entity kyc_case {
+
+    relation org    @organization
+    relation agent  @user
+
+    attribute is_creator boolean
+
+    permission read     = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly or agent
+    permission review   = org.pfa_admin or org.ops or org.compliance or agent
+    permission approve  = (org.pfa_admin or org.compliance) and not is_creator
+    permission override = org.pfa_admin
+}
