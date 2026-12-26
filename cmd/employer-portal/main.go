@@ -23,6 +23,7 @@ import (
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/onboarding"
 	"github.com/munisp/pfaengine/internal/pcc"
+	"github.com/munisp/pfaengine/internal/permify"
 	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/vendors"
 )
@@ -288,7 +289,15 @@ func main() {
 	registerPenaltySettle(mux)
 	// --- end Wave 13 Track G ---
 
-	appx.Serve("employer-portal", appx.Env("PORT", "8091"), appx.TenantMiddleware(mux))
+	// Wave 21 (Permify completion): staff-authorization choke point over
+	// the penalty-settle / PCC-review / group-life-verify approval
+	// families (authz.go). Passthrough unless PERMIFY_URL is set; shadow
+	// by default, PERMIFY_MODE=enforce turns decisions live.
+	authz, authzMode := permify.NewAuthorizerFromEnv()
+	log.Printf("employer-portal: authorizer: %s", authzMode)
+
+	appx.Serve("employer-portal", appx.Env("PORT", "8091"),
+		appx.TenantMiddleware(authzMiddleware(authz, authzMode, mux)))
 }
 
 func lookupEmployer(id string) (*Employer, string, bool) {

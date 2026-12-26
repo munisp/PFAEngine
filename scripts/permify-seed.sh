@@ -37,7 +37,7 @@ for t in $tenants; do
         tuples:[{entity:{type:"organization",id:$t},
                  relation:$rel,
                  subject:{type:"user",id:$u}}]}' \
-      | curl -sf -X POST "$PERMIFY_URL/v1/tenants/$t/data/relationships/write" \
+      | curl -sf -X POST "$PERMIFY_URL/v1/tenants/$t/relationships/write" \
           -H 'Content-Type: application/json' -d @- >/dev/null
   done
 done

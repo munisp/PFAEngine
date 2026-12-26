@@ -141,9 +141,13 @@ type deps struct {
 	// classes fail CLOSED when the policy plane is unreachable).
 	authz     permify.Authorizer
 	authzMode string
-	retirees  *retiree.Register
-	prefs     *prefs.PersistentStore
-	alive     *aliveTracker
+	// syncer performs the Wave 21 live relationship writes: the
+	// maker-checker `creator` relation at approval-resource creation
+	// (best-effort-with-audit; nil/no-op when PERMIFY_URL is unset).
+	syncer   *permify.Syncer
+	retirees *retiree.Register
+	prefs    *prefs.PersistentStore
+	alive    *aliveTracker
 	// onb is the unified onboarding case store (FR-520); onbPayloads holds
 	// the per-case submission payloads the step handlers and activation
 	// hooks need, and micro holds the micro-pension accounts opened for
@@ -1193,6 +1197,22 @@ func main() {
 	log.Printf("member-svc: authorizer: %s (PERMIFY_URL=%q PERMIFY_MODE=%q)",
 		d.authzMode, httpsrv.Getenv("PERMIFY_URL", ""), httpsrv.Getenv("PERMIFY_MODE", ""))
 
+	// Wave 21 (Permify completion): record the maker-checker `creator`
+	// relation when approval resources are created (best-effort-with-
+	// audit; never fails a request; no-op when PERMIFY_URL is unset).
+	d.syncer = permify.NewSyncerFromEnv()
+	d.syncer.SetAudit(func(ev permify.SyncEvent) {
+		after := map[string]any{}
+		if ev.Entity != nil {
+			after["entity"] = ev.Entity.Type + ":" + ev.Entity.ID
+		}
+		if ev.Err != nil {
+			after["error"] = ev.Err.Error()
+		}
+		d.audit.Append(audit.Record{TenantID: ev.Tenant, Actor: ev.Subject, Action: ev.Action,
+			EntityType: "permify_relation", EntityID: ev.Subject, After: after})
+	})
+
 	srv := httpsrv.New("member-svc", ":"+httpsrv.Getenv("PORT", "8096"), d.handler())
 	log.Fatal(srv.Run())
 }
@@ -1784,6 +1804,20 @@ func (d *deps) authzMiddleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// grantCreator best-effort records the Permify maker-checker creator
+// relation (ent#creator@user:{actor}) when an approval resource is
+// created (Wave 21). Never fails the request: the Syncer logs + audits
+// failures and is a no-op when PERMIFY_URL is unset.
+func (d *deps) grantCreator(r *http.Request, ent permify.EntityRef, actor string) {
+	if d.syncer == nil {
+		return
+	}
+	if err := d.syncer.GrantCreator(r.Context(), httpsrv.TenantOf(r), ent, actor); err != nil {
+		log.Printf("member-svc: permify creator grant %s:%s for %s failed (best-effort, audited): %v",
+			ent.Type, ent.ID, actor, err)
+	}
 }
 
 // permifyRoute classifies the curated staff route families into a Permify

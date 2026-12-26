@@ -11,8 +11,12 @@ Components:
 | Piece | Where |
 |---|---|
 | Authorization model (DSL) | `deploy/permify/schema.perm` |
-| Zero-dep REST client + Authorizer seam | `internal/permify/` |
+| Zero-dep REST client + Authorizer seam | `internal/permify/` (`permify.go`, `authorizer.go`) |
+| Staff-role Syncer (live relationship writes) | `internal/permify/syncer.go` (Wave 21) |
 | Choke-point middleware + wiring | `cmd/member-svc/main.go` (`authzMiddleware`, `permifyRoute`) |
+| Choke-point middleware (Wave 21 coverage) | `cmd/employer-portal/authz.go`, `cmd/benefit/authz.go` |
+| Staff-role mutation wiring | `cmd/identity/main.go` (`SyncStaffRoles` on both account-creation paths) |
+| Maker-checker `creator` writes | `cmd/member-svc/{onboarding,ekyc,innovate2,rails}.go` (`grantCreator`) |
 | Compose service | `deploy/docker-compose.yml` (`permify`) |
 | K8s manifests | `deploy/k8s/permify.yaml` |
 | Seed script | `scripts/permify-seed.sh` |
@@ -32,15 +36,38 @@ casemgmt auto-assignment.
 | Route family | Permission | Roles (Permify relations) | Failure class |
 |---|---|---|---|
 | `GET /api/v1/payroll/*` (PSSP export etc.) | `payroll_batch#read` | pfa_admin, ops, compliance, readonly | read (fail-open) |
-| `POST /api/v1/payroll/*` (ERPNext sync, schedule push, PSSP import) | `payroll_batch#post` | (pfa_admin or ops) and not is_creator | move-money (**fail-closed**) |
+| `POST /api/v1/payroll/*` (ERPNext sync, schedule push, PSSP import) | `payroll_batch#post` | (pfa_admin or ops) not creator | move-money (**fail-closed**) |
 | `GET /api/v1/claimsfast/packs` | `benefit_claim#read` | all staff roles | read |
 | `POST /api/v1/claimsfast/packs` | `benefit_claim#review` | pfa_admin, ops, compliance | read-class |
-| `POST /api/v1/claimsfast/complete` (payout) | `benefit_claim#payout` | (pfa_admin or ops) and not is_creator | move-money (**fail-closed**) |
-| `POST /api/v1/onboarding/{id}/approve` | `kyc_case#approve` | (pfa_admin or compliance) and not is_creator | approve (**fail-closed**) |
-| `POST /api/v1/ekyc/sessions/{id}/decide` | `kyc_case#approve` | (pfa_admin or compliance) and not is_creator | approve (**fail-closed**) |
+| `POST /api/v1/claimsfast/complete` (payout) | `benefit_claim#payout` | (pfa_admin or ops) not creator | move-money (**fail-closed**) |
+| `POST /api/v1/onboarding/{id}/approve` | `kyc_case#approve` | (pfa_admin or compliance) not creator | approve (**fail-closed**) |
+| `POST /api/v1/ekyc/sessions/{id}/decide` | `kyc_case#approve` | (pfa_admin or compliance) not creator | approve (**fail-closed**) |
 | `POST /api/v1/ekyc/sessions/{id}/override` | `kyc_case#override` | pfa_admin | approve (**fail-closed**) |
 | `GET /api/v1/audit/export` | `ledger_journal#export` | pfa_admin, compliance | approve (**fail-closed**) |
 | RSA reads/adjustments, employer manage | `rsa_account#view/adjust`, `employer#read/manage` | per schema | not yet middleware-mapped (in-handler checks remain) |
+
+Wave 21 extended the same choke point to two more services
+(`cmd/employer-portal/authz.go`, `cmd/benefit/authz.go`):
+
+| Service | Route | Permission | Roles (Permify relations) | Failure class |
+|---|---|---|---|---|
+| employer-portal | `POST /v1/employers/{id}/penalties/settle` | `ledger_journal#post` | pfa_admin, ops | settle (**fail-closed**) |
+| employer-portal | `POST /v1/employers/{id}/pcc/applications/{appId}/review` | `employer#manage` | pfa_admin, ops | approve (**fail-closed**) |
+| employer-portal | `POST /v1/employers/{id}/group-life/{policyId}/verify` | `employer#manage` | pfa_admin, ops | approve (**fail-closed**) |
+| benefit | `POST /v1/claims` | `benefit_claim#review` | pfa_admin, ops, compliance | read-class (fail-open) |
+| benefit | `POST /v1/claims/{id}/decision` + `/pencom-decision` | `benefit_claim#approve` | (pfa_admin or ops) not creator | approve (**fail-closed**) |
+| benefit | `POST /v1/claims/{id}/instruct-payment` + `/confirm-paid` | `benefit_claim#payout` | (pfa_admin or ops) not creator | move-money (**fail-closed**) |
+| benefit | `POST /v1/death-claims`, `.../verify-docs`, `.../pencom-submit` | `benefit_claim#review` | pfa_admin, ops, compliance | read-class (fail-open) |
+| benefit | `GET /v1/death-claims[/{id}]` | `benefit_claim#read` | all staff roles | read (fail-open) |
+| benefit | `POST /v1/death-claims/{id}/approve`, `.../pencom-decision` | `benefit_claim#approve` | (pfa_admin or ops) not creator | approve (**fail-closed**) |
+
+`GET /v1/claims/{id}` (benefit) is member-facing and deliberately NOT
+classified — member self-service stays claim-based (`OwnsRSA`).
+employer-portal has no verified-claims chain (pre-existing gap: handlers
+trust the `X-Actor` staff header), so its middleware derives the Permify
+subject from that same header convention; anonymous requests pass
+through. Do not read this as widening trust — enforce mode there gates
+on graph membership of the identity the handlers already act on.
 
 Only the curated families above are middleware-mapped
 (`permifyRoute`); everything else keeps its existing in-handler
@@ -48,17 +75,26 @@ in-process checks. Coverage is widened deliberately, never silently.
 
 ## Maker-checker: Permify vs in-code dual control (honest note)
 
-The schema expresses maker-checker as an ABAC attribute:
-`permission approve = (org.pfa_admin or org.ops) and not is_creator`,
-where `is_creator` is supplied in the check context
-(`CheckRequest.Context`). **The in-code dual control remains PRIMARY**:
+The schema expresses maker-checker as Zanzibar **set-exclusion**: each
+approval resource carries a `creator` relation and
+`permission approve = (org.pfa_admin or org.compliance) not creator`
+(likewise `payout`/`post`). NOTE: Permify's DSL does NOT support
+attribute negation (`not <attribute>`) — verified live against v1.7.2
+(parser error "no prefix parse function for NOT") — which is why this is
+a relation, not the earlier `is_creator` ABAC attribute. Wave 21 wires
+the write side: approval-resource creation sites in member-svc
+(onboarding case open, eKYC session start, claimsfast pack open,
+payroll schedule sync/import) record `ent#creator@user:{actor}` via
+`permify.Syncer.GrantCreator` — best-effort-with-audit, never fatal to
+the request. **The in-code dual control remains PRIMARY**:
 `dualControlApprovers` in `cmd/member-svc/main.go` derives both
 approver identities from verified claims (approver 2 presents their own
 session token) and the audit chain records both. Permify is the
 *role/policy plane* — it answers "does this actor hold a role that may
-approve" — while the code remains the *evidence plane* for
-two-person-integrity. Do not delete in-code dual control when Permify is
-enforced; PenCom audit reads the code path, not Permify's graph.
+approve, and are they not the creator" — while the code remains the
+*evidence plane* for two-person-integrity. Do not delete in-code dual
+control when Permify is enforced; PenCom audit reads the code path, not
+Permify's graph.
 
 ## Bootstrap / runbook
 
@@ -67,13 +103,20 @@ enforced; PenCom audit reads the code path, not Permify's graph.
    compose one-time: `docker compose exec postgres psql -U postgres -c
    "CREATE DATABASE permify"`).
 2. **Load the schema** (per tenant — Permify tenants map 1:1 to
-   platform tenants).
+   platform tenants). Tenants are IMPLICIT on OSS Permify v1.7.2: there
+   is no tenant-create endpoint — the first schema write
+   auto-materializes the tenant.
 3. **Seed relationships** from existing staff records
    (`authn_accounts` roles in Postgres, migration `0012_auth.sql`):
    grant each staff account the org role relation matching its
    `internal/authn` role.
-4. **Point member-svc at it**: `PERMIFY_URL=http://permify:3476`
+4. **Point the services at it**: `PERMIFY_URL=http://permify:3476`
    (default mode `shadow`; set `PERMIFY_MODE=enforce` when ready).
+   Wave 21 stages this by default: compose (`member-svc`,
+   `employer-portal`, `benefit`, `identity`) and
+   `deploy/k8s/services.yaml` now ship `PERMIFY_URL` +
+   `PERMIFY_MODE: shadow` out of the box, so a fresh deployment runs
+   Phase 1 (shadow) with enforce as a `.env`/manifest opt-in.
 
 Seed script: **`scripts/permify-seed.sh`** — loads the schema per
 tenant and seeds the staff role relationships from `authn_accounts`
@@ -87,18 +130,30 @@ noexec, so invoke via `sh` rather than `./`). Env:
 - `DATABASE_URL` (staff source; default compose DSN)
 - `SCHEMA_FILE` (default `deploy/permify/schema.perm`)
 
-Role churn is event-driven thereafter: staff account create/role-change
-handlers call `permify.Client.WriteRelationship` /
-`DeleteRelationship` (which also invalidate the decision cache).
+Role churn is event-driven thereafter (Wave 21): the staff-role
+mutation points in `cmd/identity/main.go` (`POST /v1/staff` and
+`POST /v1/accounts` — the two account-creation/role-assignment paths;
+no role-update endpoint exists today) call
+`permify.Syncer.SyncStaffRoles`, which grants the relations for roles
+newly held and DELETES the relations for roles no longer held (the
+Permify user ID is the staff account email — the subject the
+authorizers check via `claims.Actor`, matching this seed script).
+Syncs are best-effort-with-audit: failures are logged and audited
+(`permify.staff_roles.sync_failed`) but never fail onboarding; in
+`PERMIFY_MODE=enforce` a failed sync additionally logs a prominent
+DIVERGENCE warning because the live policy plane's graph is then stale.
+Relationship writes/deletes also invalidate the decision cache.
 
 ## Migration path
 
 1. **Phase 0 — off** (`PERMIFY_URL` unset): `InProcessAuthorizer`,
-   middleware is a passthrough, zero behavior change. *Current default.*
+   middleware is a passthrough, zero behavior change. Remains the
+   default outside compose/k8s (local `go run`, hermetic tests).
 2. **Phase 1 — shadow** (`PERMIFY_URL` set, `PERMIFY_MODE` unset or
    `shadow`): decisions computed and divergences logged
-   (`member-svc: authz shadow ...`), never enforced. Run ≥2 weeks across
-   a payroll cycle; investigate every divergence line before Phase 2.
+   (`member-svc: authz shadow ...`), never enforced. *Compose/k8s
+   default since Wave 21.* Run ≥2 weeks across a payroll cycle;
+   investigate every divergence line before Phase 2.
 3. **Phase 2 — enforce** (`PERMIFY_MODE=enforce`): Permify verdicts are
    live per the failure-class policy below. Rollback = unset
    `PERMIFY_MODE` (back to shadow) or `PERMIFY_URL` (back to Phase 0).
@@ -127,4 +182,74 @@ is configured — this is the documented ApprovalGate behavior.
   (another pod, direct API): ≤ cache TTL (**revocation SLA ≤ 30s**).
   Reduce `PERMIFY_CACHE_TTL` for tighter SLAs at the cost of check QPS.
 - Cache keys include tenant, entity, permission, subject, and the ABAC
-  context (`is_creator=true` never shares an entry with `false`).
+  context (two requests differing only in check-context attributes never
+  share an entry).
+
+## Status — Wave 21 (Permify completion)
+
+What Wave 21 added:
+
+- **Live relationship writes on staff-role changes** —
+  `internal/permify/syncer.go` (`Syncer.SyncStaffRoles`) reconciles the
+  organization role relations from `cmd/identity` staff-role mutation
+  points (`POST /v1/staff`, `POST /v1/accounts`): grants for roles newly
+  held, DELETEs for roles no longer held. Best-effort-with-audit — never
+  fatal to onboarding; a failed sync in `PERMIFY_MODE=enforce` logs a
+  prominent DIVERGENCE warning.
+- **Maker-checker creator relation** — the schema models maker-checker
+  as set-exclusion (`not creator`; Permify's DSL has no attribute
+  negation, verified live on v1.7.2). Approval-resource creation sites
+  in member-svc (onboarding case open, eKYC session start, claimsfast
+  pack open, payroll schedule ERPNext-sync/PSSP-import) record
+  `ent#creator@user:{actor}` via `Syncer.GrantCreator` — fail-soft and
+  audited like the role sync. Known coarseness: the claimsfast
+  middleware checks the family entity `benefit_claim:claimsfast` while
+  the creator tuple is recorded per pack ID (`cf-NNNNNN`) — the
+  per-pack tuple is provenance for a future narrowed classifier; in-code
+  dual control is unaffected and remains primary.
+- **Coverage extension** — `cmd/employer-portal` and `cmd/benefit` each
+  gained the authz choke point over their staff approval families
+  (tables above), same env selection and passthrough-when-unconfigured
+  behavior; handlers untouched.
+- **Shadow staged in deploy** — compose and k8s now ship
+  `PERMIFY_URL=http://permify:3476` + `PERMIFY_MODE=shadow` for
+  member-svc, employer-portal, benefit, and identity, so a fresh
+  deployment runs Phase 1 (shadow) by default with enforce as a
+  `.env`/manifest opt-in (`PERMIFY_MODE=enforce`).
+- **PII boundary** — only staff identities (account email / actor) are
+  written to Permify as `user:{id}` subjects; no member data.
+
+## Live verification — Wave 21
+
+Verified end-to-end against a REAL Permify v1.7.2 server (official
+release binary, checksum-verified, Postgres-backed, run in the dev
+sandbox). Two schema/client defects were found and fixed by this
+verification — httptest fakes could not have caught either:
+
+1. **DSL `not <attribute>` unsupported** — the original schema used
+   `and not is_creator` (boolean attribute negation); the live parser
+   rejected it (`no prefix parse function for NOT`). Replaced with
+   Zanzibar set-exclusion: `relation creator @user` +
+   `(roles) not creator`. Live checks: admin `approve` ALLOWED, creator
+   DENIED, random DENIED (benefit_claim#approve, tenant acme).
+2. **Data API path corrected** — relationships write/delete is
+   `/v1/tenants/{t}/relationships/write|delete` on OSS v1.7.2; the
+   `/data/relationships/*` form 404s. Tenants are implicit (no
+   create-tenant endpoint; schema write materializes the tenant).
+
+Verification matrix (all live, all passing):
+
+| Layer | Check | Result |
+|---|---|---|
+| Schema | `schemas/write` set-exclusion model | version accepted |
+| Data | relationship write + delete + read paths | snap_tokens issued |
+| Client | `TestLivePermifySmoke` (`PERMIFY_LIVE_URL`-gated) | allow/deny/exclusion + cache invalidation on delete |
+| Middleware (enforce) | role-holder → passes to business layer (`DUAL_CONTROL_REQUIRED` from in-code dual control — primary enforcement intact) | PASS |
+| Middleware (enforce) | no-role staff → `403 FORBIDDEN permify: export on ledger_journal:journal denied` | PASS |
+| Fail-closed | policy plane down → `503 AUTHZ_UNAVAILABLE` after ≤30s allows-only cache TTL | PASS |
+| Shadow | divergence logged, request passes through: `authz shadow GET /api/v1/audit/export (ledger_journal#journal export): permify=false inprocess=true` | PASS |
+
+Note: the allows-only TTL cache means a *cached allow* survives an
+outage for up to `PERMIFY_CACHE_TTL` (default 30s) — denials are never
+cached. This is the documented revocation SLA, not a fail-closed
+violation.

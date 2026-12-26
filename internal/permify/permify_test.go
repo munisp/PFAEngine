@@ -48,8 +48,8 @@ func newFakePermify(t *testing.T, allow map[string]bool) *fakePermify {
 			} else {
 				fmt.Fprint(w, `{"can":"CHECK_RESULT_DENIED"}`)
 			}
-		case strings.HasSuffix(r.URL.Path, "/data/relationships/write"),
-			strings.HasSuffix(r.URL.Path, "/data/relationships/delete"):
+		case strings.HasSuffix(r.URL.Path, "/relationships/write"),
+			strings.HasSuffix(r.URL.Path, "/relationships/delete"):
 			fmt.Fprint(w, `{"snap_token":"tok"}`)
 		case strings.HasSuffix(r.URL.Path, "/schemas/write"):
 			fmt.Fprint(w, `{"schema_version":"v1"}`)

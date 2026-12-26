@@ -10,10 +10,13 @@
 //   - Roles mirror internal/authn: pfa_admin (TENANT_ADMIN), ops (OPS),
 //     compliance (COMPLIANCE), support (STAFF alias), readonly
 //     (AUDITOR). Plus `agent` = assigned-agent for case work.
-//   - Maker-checker is expressed with the `is_creator` ABAC attribute
-//     (supplied in the check context): approve/settle requires the role
-//     AND not being the creator. In-code dual control remains PRIMARY
-//     for these invariants (see docs/PERMIFY.md honest note).
+//   - Maker-checker is expressed as Zanzibar set-exclusion: each
+//     approval resource has a `creator` relation and approve/payout/post
+//     = (roles) not creator. NOTE: Permify's DSL does NOT support
+//     `not <attribute>` (verified live against v1.7.2 — parser error
+//     "no prefix parse function for NOT"), which is why this uses a
+//     relation, not an ABAC attribute. In-code dual control remains
+//     PRIMARY for these invariants (see docs/PERMIFY.md honest note).
 //   - Load with: POST /v1/tenants/{t}/schemas/write (see
 //     docs/PERMIFY.md bootstrap; scripts skeleton provided there).
 // =====================================================================
@@ -65,44 +68,42 @@ entity ledger_journal {
 }
 
 // payroll_batch — contribution payroll runs (schedules, PSSP import,
-// retiree payroll run). `post` moves money: maker-checker attribute.
+// retiree payroll run). `post` moves money: maker-checker by set-exclusion
+// (creator relation, see header note).
 entity payroll_batch {
 
-    relation org @organization
-
-    attribute is_creator boolean
+    relation org     @organization
+    relation creator @user
 
     permission read   = org.pfa_admin or org.ops or org.compliance or org.readonly
     permission create = org.pfa_admin or org.ops
-    permission post   = (org.pfa_admin or org.ops) and not is_creator
+    permission post   = (org.pfa_admin or org.ops) not creator
 }
 
 // benefit_claim — retirement/benefit claims (claimsfast packs, payout).
 // approve mirrors POST /claimsfast/complete + claims approve routes:
-// ops/admin AND not the creator (maker-checker attr).
+// ops/admin AND not the creator (set-exclusion maker-checker).
 entity benefit_claim {
 
-    relation org @organization
-
-    attribute is_creator boolean
+    relation org     @organization
+    relation creator @user
 
     permission read    = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly
     permission review  = org.pfa_admin or org.ops or org.compliance
-    permission approve = (org.pfa_admin or org.ops) and not is_creator
-    permission payout  = (org.pfa_admin or org.ops) and not is_creator   // move-money
+    permission approve = (org.pfa_admin or org.ops) not creator
+    permission payout  = (org.pfa_admin or org.ops) not creator   // move-money
 }
 
 // kyc_case — eKYC/casemgmt review (KYC_REVIEW queue, decide/override).
 // `agent` is the assigned-agent relationship for case ownership.
 entity kyc_case {
 
-    relation org    @organization
-    relation agent  @user
-
-    attribute is_creator boolean
+    relation org     @organization
+    relation agent   @user
+    relation creator @user
 
     permission read     = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly or agent
     permission review   = org.pfa_admin or org.ops or org.compliance or agent
-    permission approve  = (org.pfa_admin or org.compliance) and not is_creator
+    permission approve  = (org.pfa_admin or org.compliance) not creator
     permission override = org.pfa_admin
 }

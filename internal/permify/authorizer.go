@@ -33,8 +33,8 @@ type Class int
 const (
 	// ClassRead: reads and lookups — fail-open to in-process RBAC.
 	ClassRead Class = iota
-	// ClassApprove: maker-checker approvals (onboarding approve, audit
-	// export, DPIA approve) — fail-closed.
+	// ClassApprove: maker-checker approvals (onboarding approve, eKYC
+	// decide/override, audit export) — fail-closed.
 	ClassApprove
 	// ClassSettle: settlement decisions — fail-closed.
 	ClassSettle
@@ -72,9 +72,10 @@ type Decision struct {
 // safe for concurrent use.
 type Authorizer interface {
 	// Authorize decides whether the staff identity in claims may perform
-	// perm on ent. attrs carries ABAC context (e.g. "is_creator" for
-	// maker-checker rules); pass nil when the caller cannot compute them
-	// — in-code dual control remains primary for those invariants.
+	// perm on ent. attrs carries optional ABAC context; pass nil when the
+	// caller cannot compute any. Maker-checker is relational
+	// (ent#creator@user set-exclusion, Wave 21), and in-code dual
+	// control remains primary for those invariants.
 	Authorize(ctx context.Context, claims *authn.Claims, perm string, ent EntityRef, class Class, attrs map[string]any) Decision
 }
 

@@ -44,30 +44,34 @@ data:
         permission export = org.pfa_admin or org.compliance
     }
 
+    # Maker-checker is Zanzibar set-exclusion (ent#creator@user): Permify's
+    # DSL has NO attribute negation (verified live on v1.7.2 — parser error
+    # "no prefix parse function for NOT"), so `not creator`, never
+    # `not is_creator`.
     entity payroll_batch {
         relation org @organization
-        attribute is_creator boolean
+        relation creator @user
         permission read   = org.pfa_admin or org.ops or org.compliance or org.readonly
         permission create = org.pfa_admin or org.ops
-        permission post   = (org.pfa_admin or org.ops) and not is_creator
+        permission post   = (org.pfa_admin or org.ops) not creator
     }
 
     entity benefit_claim {
         relation org @organization
-        attribute is_creator boolean
+        relation creator @user
         permission read    = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly
         permission review  = org.pfa_admin or org.ops or org.compliance
-        permission approve = (org.pfa_admin or org.ops) and not is_creator
-        permission payout  = (org.pfa_admin or org.ops) and not is_creator
+        permission approve = (org.pfa_admin or org.ops) not creator
+        permission payout  = (org.pfa_admin or org.ops) not creator
     }
 
     entity kyc_case {
         relation org    @organization
         relation agent  @user
-        attribute is_creator boolean
+        relation creator @user
         permission read     = org.pfa_admin or org.ops or org.compliance or org.support or org.readonly or agent
         permission review   = org.pfa_admin or org.ops or org.compliance or agent
-        permission approve  = (org.pfa_admin or org.compliance) and not is_creator
+        permission approve  = (org.pfa_admin or org.compliance) not creator
         permission override = org.pfa_admin
     }
 ---

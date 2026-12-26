@@ -140,6 +140,11 @@ services:
       # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
       # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
       DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
+      # Wave 21 — Permify staff-role sync (docs/PERMIFY.md): live
+      # relationship writes on staff-role changes; shadow by default,
+      # PERMIFY_MODE=enforce in .env opts into enforcement.
+      PERMIFY_URL: http://permify:3476
+      PERMIFY_MODE: ${PERMIFY_MODE:-shadow}
     ports: ["8081:8081"]
     depends_on:
       postgres:
@@ -327,6 +332,10 @@ services:
       # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
       # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
       DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
+      # Wave 21 — Permify staff authz (docs/PERMIFY.md): shadow by
+      # default; PERMIFY_MODE=enforce in .env opts into enforcement.
+      PERMIFY_URL: http://permify:3476
+      PERMIFY_MODE: ${PERMIFY_MODE:-shadow}
     ports: ["8091:8091"]
     depends_on:
       postgres:
@@ -344,6 +353,10 @@ services:
       # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
       # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
       DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
+      # Wave 21 — Permify staff authz (docs/PERMIFY.md): shadow by
+      # default; PERMIFY_MODE=enforce in .env opts into enforcement.
+      PERMIFY_URL: http://permify:3476
+      PERMIFY_MODE: ${PERMIFY_MODE:-shadow}
     ports: ["8092:8092"]
     depends_on:
       postgres:
@@ -441,6 +454,11 @@ services:
       # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
       # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
       DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
+      # Wave 21 — Permify staff authz (docs/PERMIFY.md): shadow by
+      # default (decisions logged, never enforced);
+      # PERMIFY_MODE=enforce in .env opts into enforcement.
+      PERMIFY_URL: http://permify:3476
+      PERMIFY_MODE: ${PERMIFY_MODE:-shadow}
     ports: ["8096:8096"]
     depends_on:
       postgres:
@@ -841,8 +859,9 @@ services:
     # Schema model for reference/bootstrap (loaded via the REST API by
     # the seed runbook in docs/PERMIFY.md — Permify does not auto-load).
     volumes: ["./permify/schema.perm:/etc/permify/schema.perm:ro"]
-    # Internal-only: no host port mapping; member-svc reaches it on the
-    # compose network as http://permify:3476 (PERMIFY_URL).
+    # Internal-only: no host port mapping; the Go services (member-svc,
+    # employer-portal, benefit, identity) reach it on the compose network
+    # as http://permify:3476 (PERMIFY_URL — wired Wave 21, shadow default).
     expose: ["3476", "3478"]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:3476/healthz || exit 1"]

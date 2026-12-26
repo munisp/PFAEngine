@@ -19,6 +19,7 @@ import (
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/payroll"
 	"github.com/munisp/pfaengine/internal/pencomrails"
+	"github.com/munisp/pfaengine/internal/permify"
 	"github.com/munisp/pfaengine/internal/persist"
 )
 
@@ -83,6 +84,10 @@ func (d *deps) payrollERPNextSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.storeSchedule(s)
+	// Wave 21: the schedule is the payroll_batch approval resource a
+	// later POST /api/v1/payroll/schedules/{id}/push posts — record its
+	// creator for the set-exclusion maker-checker (best-effort, audited).
+	d.grantCreator(r, permify.EntityRef{Type: "payroll_batch", ID: s.ID}, actorOf(r))
 	d.auditRails(r, "PAYROLL_ERPNEXT_SYNC", "payroll_schedule", s.ID,
 		map[string]any{"lines": len(s.Lines), "total_kobo": s.Total(), "period": s.Period})
 	httpsrv.WriteJSON(w, 200, s)
@@ -141,6 +146,10 @@ func (d *deps) psspImport(w http.ResponseWriter, r *http.Request) {
 		s.ID = "import-" + time.Now().UTC().Format("20060102150405")
 	}
 	d.storeSchedule(s)
+	// Wave 21: the imported schedule is the payroll_batch approval
+	// resource a later schedule push posts — record its creator for the
+	// set-exclusion maker-checker (best-effort, audited).
+	d.grantCreator(r, permify.EntityRef{Type: "payroll_batch", ID: s.ID}, actorOf(r))
 	d.auditRails(r, "PSSP_IMPORT", "payroll_schedule", s.ID,
 		map[string]any{"format": format, "lines": len(s.Lines), "total_kobo": s.Total()})
 	httpsrv.WriteJSON(w, 200, s)

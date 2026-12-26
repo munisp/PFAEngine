@@ -14,6 +14,7 @@ import (
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/mortgage"
+	"github.com/munisp/pfaengine/internal/permify"
 	"github.com/munisp/pfaengine/internal/readiness"
 	"github.com/munisp/pfaengine/internal/succession"
 )
@@ -113,6 +114,14 @@ func (d *deps) claimsOpen(w http.ResponseWriter, r *http.Request) {
 	}
 	tenant := httpsrv.TenantOf(r)
 	pack := d.claimsfast.Open(tenant, in.RSAID, time.Now())
+	// Wave 21: the pack is the approval resource whose completion pays
+	// out (POST /api/v1/claimsfast/complete) — record its creator for
+	// the Permify set-exclusion maker-checker (best-effort, audited).
+	// NOTE: the middleware checks the family entity benefit_claim:
+	// claimsfast for claimsfast routes (no per-pack path ID); the
+	// per-pack creator tuple documents provenance for when the
+	// classifier is narrowed.
+	d.grantCreator(r, permify.EntityRef{Type: "benefit_claim", ID: pack.ID}, actorOf(r))
 	// Tranche 20: claims open a unified BENEFITS-queue case so SLA tracking
 	// and assignment apply to every pack.
 	if d.cases != nil {

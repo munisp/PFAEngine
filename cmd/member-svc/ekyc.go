@@ -14,6 +14,7 @@ import (
 	"github.com/munisp/pfaengine/internal/docupload"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/kyb"
+	"github.com/munisp/pfaengine/internal/permify"
 )
 
 // ---- eKYC verification sessions ------------------------------------------------
@@ -27,6 +28,10 @@ func (d *deps) ekycStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := d.ekyc.Start(httpsrv.TenantOf(r), in.MemberID, actorOf(r))
+	// Wave 21: the session is the approval resource checked by
+	// /decide + /override — record its creator for the Permify
+	// set-exclusion maker-checker (best-effort, audited).
+	d.grantCreator(r, permify.EntityRef{Type: "kyc_case", ID: s.ID}, actorOf(r))
 	httpsrv.WriteJSON(w, 201, s)
 }
 

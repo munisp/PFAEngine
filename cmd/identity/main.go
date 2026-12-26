@@ -26,6 +26,7 @@ import (
 	"github.com/munisp/pfaengine/internal/kyc"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/onboarding"
+	"github.com/munisp/pfaengine/internal/permify"
 	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/tenancy"
 )
@@ -92,6 +93,27 @@ func main() {
 		}
 	}
 	onb := onboarding.NewPersistentStore(onboarding.NewStore(aud), onbRepo)
+
+	// Wave 21 (Permify completion): live staff-role sync. Relationship
+	// writes are best-effort-with-audit and NEVER fatal to onboarding; a
+	// no-op when PERMIFY_URL is unset (same env gate as the authorizer).
+	// The Permify user ID is the staff account EMAIL — that is the
+	// subject the member-svc/employer-portal/benefit authorizers check
+	// (claims.Actor) and the ID scripts/permify-seed.sh seeds.
+	psync := permify.NewSyncerFromEnv()
+	psync.SetAudit(func(ev permify.SyncEvent) {
+		after := map[string]any{"relations": ev.Relations}
+		if ev.Err != nil {
+			after["error"] = ev.Err.Error()
+		}
+		aud.Append(audit.Record{TenantID: ev.Tenant, Actor: ev.Subject, Action: ev.Action,
+			EntityType: "permify_relation", EntityID: ev.Subject, After: after})
+	})
+	if psync.Enabled() {
+		log.Printf("identity: permify staff-role sync enabled (PERMIFY_URL set)")
+	} else {
+		log.Printf("identity: PERMIFY_URL unset — permify staff-role sync is a no-op")
+	}
 
 	var payloadMu sync.Mutex
 	tenantPayloads := map[string]tenancy.Tenant{} // TENANT case ID -> tenant to provision
@@ -195,6 +217,11 @@ func main() {
 		staffPayloads[c.ID] = staffPayload{Email: in.Email}
 		payloadMu.Unlock()
 		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: a.ID, Action: "staff.onboarding.opened", EntityType: "account", EntityID: a.ID, After: map[string]any{"case_id": c.ID, "roles": in.Roles}})
+		// Wave 21: reconcile the staff account's Permify role relations
+		// (best-effort; failures are logged + audited, never fatal).
+		if err := psync.SyncStaffRoles(r.Context(), appx.TenantOf(r), a.Email, in.Roles); err != nil {
+			log.Printf("identity: permify staff-role sync for account %s failed (best-effort, audited): %v", a.ID, err)
+		}
 		appx.JSON(w, 201, map[string]any{"case_id": c.ID, "account_id": a.ID, "email": a.Email, "status": c.Status})
 	})
 
@@ -346,6 +373,12 @@ func main() {
 			return
 		}
 		aud.Append(audit.Record{TenantID: appx.TenantOf(r), Actor: a.ID, Action: "account.created", EntityType: "account", EntityID: a.ID})
+		// Wave 21: this is the second staff-role assignment path (direct
+		// account creation); reconcile Permify relations here too
+		// (best-effort; failures are logged + audited, never fatal).
+		if err := psync.SyncStaffRoles(r.Context(), appx.TenantOf(r), a.Email, in.Roles); err != nil {
+			log.Printf("identity: permify staff-role sync for account %s failed (best-effort, audited): %v", a.ID, err)
+		}
 		appx.JSON(w, 201, a)
 	})
 

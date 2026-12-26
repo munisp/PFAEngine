@@ -68,9 +68,10 @@ type Tuple struct {
 	Subject  SubjectRef `json:"subject"`
 }
 
-// CheckRequest is one permission check. Context carries ABAC attributes
-// declared in the schema (e.g. "is_creator" for the maker-checker
-// benefit_claim#approve rule); keys must match schema attribute names.
+// CheckRequest is one permission check. Context carries optional ABAC
+// attributes declared in the schema; keys must match schema attribute
+// names. (Maker-checker is modelled relationally — ent#creator@user —
+// because Permify's DSL has no attribute negation; see schema.perm.)
 type CheckRequest struct {
 	Tenant     string
 	Entity     EntityRef
@@ -216,7 +217,7 @@ func parseCheckResult(raw json.RawMessage) (bool, error) {
 // returned snap token) and invalidates the decision cache — grants must
 // be visible immediately, revocations within the cache TTL at worst.
 func (c *Client) WriteRelationship(ctx context.Context, tenant string, t Tuple) error {
-	err := c.post(ctx, "/v1/tenants/"+tenant+"/data/relationships/write",
+	err := c.post(ctx, "/v1/tenants/"+tenant+"/relationships/write",
 		map[string]any{"metadata": metadata{Depth: 20}, "tuples": []Tuple{t}}, nil)
 	c.cache.invalidate()
 	return err
@@ -233,7 +234,7 @@ func (c *Client) DeleteRelationship(ctx context.Context, tenant string, t Tuple)
 		ids := []string{t.Subject.ID}
 		filter["subject"] = map[string]any{"type": t.Subject.Type, "ids": ids, "relation": t.Subject.Relation}
 	}
-	err := c.post(ctx, "/v1/tenants/"+tenant+"/data/relationships/delete",
+	err := c.post(ctx, "/v1/tenants/"+tenant+"/relationships/delete",
 		map[string]any{"filter": filter}, nil)
 	c.cache.invalidate()
 	return err
@@ -304,8 +305,8 @@ func newTTLCache(ttl time.Duration) *ttlCache {
 }
 
 func cacheKey(r CheckRequest) string {
-	// Context attributes participate in the key: is_creator=true must not
-	// share an entry with is_creator=false.
+	// Context attributes participate in the key: two requests differing
+	// only in ABAC context must never share a cache entry.
 	var b strings.Builder
 	b.WriteString(r.Tenant)
 	b.WriteByte('|')

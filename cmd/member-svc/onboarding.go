@@ -23,6 +23,7 @@ import (
 	"github.com/munisp/pfaengine/internal/micropension"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/onboarding"
+	"github.com/munisp/pfaengine/internal/permify"
 	"github.com/munisp/pfaengine/internal/stream"
 )
 
@@ -92,6 +93,10 @@ func (d *deps) createOnboardingCase(w http.ResponseWriter, r *http.Request) {
 	d.onbMu.Lock()
 	d.onbPayloads[c.ID] = in.onboardPayload
 	d.onbMu.Unlock()
+	// Wave 21: the case is the approval resource checked by
+	// POST /api/v1/onboarding/{id}/approve — record its creator for the
+	// Permify set-exclusion maker-checker (best-effort, audited).
+	d.grantCreator(r, permify.EntityRef{Type: "kyc_case", ID: c.ID}, submittedBy)
 	httpsrv.WriteJSON(w, http.StatusCreated, c)
 }
 

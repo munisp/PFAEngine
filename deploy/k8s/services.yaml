@@ -30,6 +30,12 @@ spec:
         - name: identity
           image: ghcr.io/munisp/pfaengine/identity:v1.0.0 # pinned release tag
           ports: [{ containerPort: 8081 }]
+          env:
+            # Wave 21 — Permify staff-role sync (docs/PERMIFY.md): live
+            # relationship writes on staff-role changes; shadow default,
+            # flip PERMIFY_MODE to enforce to go live.
+            - { name: PERMIFY_URL, value: "http://permify:3476" }
+            - { name: PERMIFY_MODE, value: "shadow" }
           envFrom:
             # Placeholder: Secret materialised by external-secrets.yaml
             # (ESO) from Vault. Inventory mirrors .env.example — every var a
@@ -500,6 +506,11 @@ spec:
         - name: employer-portal
           image: ghcr.io/munisp/pfaengine/employer-portal:v1.0.0 # pinned release tag
           ports: [{ containerPort: 8091 }]
+          env:
+            # Wave 21 — Permify staff authz (docs/PERMIFY.md): shadow
+            # default; flip PERMIFY_MODE to enforce to go live.
+            - { name: PERMIFY_URL, value: "http://permify:3476" }
+            - { name: PERMIFY_MODE, value: "shadow" }
           envFrom:
             # Placeholder: Secret materialised by external-secrets.yaml
             # (ESO) from Vault. Inventory mirrors .env.example — every var a
@@ -547,6 +558,11 @@ spec:
         - name: benefit
           image: ghcr.io/munisp/pfaengine/benefit:v1.0.0 # pinned release tag
           ports: [{ containerPort: 8092 }]
+          env:
+            # Wave 21 — Permify staff authz (docs/PERMIFY.md): shadow
+            # default; flip PERMIFY_MODE to enforce to go live.
+            - { name: PERMIFY_URL, value: "http://permify:3476" }
+            - { name: PERMIFY_MODE, value: "shadow" }
           envFrom:
             # Placeholder: Secret materialised by external-secrets.yaml
             # (ESO) from Vault. Inventory mirrors .env.example — every var a
@@ -688,6 +704,12 @@ spec:
         - name: member-svc
           image: ghcr.io/munisp/pfaengine/member-svc:v1.0.0 # pinned release tag
           ports: [{ containerPort: 8096 }]
+          env:
+            # Wave 21 — Permify staff authz (docs/PERMIFY.md): shadow
+            # default (decisions logged, never enforced); flip
+            # PERMIFY_MODE to enforce to go live.
+            - { name: PERMIFY_URL, value: "http://permify:3476" }
+            - { name: PERMIFY_MODE, value: "shadow" }
           envFrom:
             # Placeholder: Secret materialised by external-secrets.yaml
             # (ESO) from Vault. Inventory mirrors .env.example — every var a

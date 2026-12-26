@@ -25,6 +25,7 @@ import (
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/pencomrails"
+	"github.com/munisp/pfaengine/internal/permify"
 	"github.com/munisp/pfaengine/internal/persist"
 	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/stream"
@@ -119,7 +120,15 @@ func main() {
 	svc.SetBus(bus)
 	dth.SetBus(bus)
 
-	appx.Serve("benefit", appx.Env("PORT", "8092"), secure(verifier, devMode, newMux(svc, aud, lg, dth, cas)))
+	// Wave 21 (Permify completion): staff-authorization choke point over
+	// the claim approval/payout families (authz.go), mounted inside the
+	// verified-claims chain. Passthrough unless PERMIFY_URL is set;
+	// shadow by default, PERMIFY_MODE=enforce turns decisions live.
+	authz, authzMode := permify.NewAuthorizerFromEnv()
+	log.Printf("benefit: authorizer: %s", authzMode)
+
+	appx.Serve("benefit", appx.Env("PORT", "8092"),
+		secure(verifier, devMode, authzMiddleware(authz, authzMode, newMux(svc, aud, lg, dth, cas))))
 }
 
 // benefitPublicPath is the anonymous allowlist: the health/readiness
