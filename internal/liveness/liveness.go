@@ -83,6 +83,14 @@ type Challenge struct {
 	ExpiresAt time.Time `json:"expires_at"`
 	Used      bool      `json:"used"`
 	CreatedAt time.Time `json:"created_at"`
+	// Wave 20 action pairing (see pairing.go): a challenge issued FOR a
+	// business action carries the action tuple and the binding hash
+	// H = sha256(tenant|session|action_type|action_ref|nonce|expiry), so a
+	// passed challenge can only ever unlock the action it was issued for.
+	// Empty for plain (unpaired) challenges.
+	ActionType  string `json:"action_type,omitempty"`
+	ActionRef   string `json:"action_ref,omitempty"`
+	BindingHash string `json:"binding_hash,omitempty"`
 }
 
 // ActionResult is the client-observed outcome of one challenged action.
@@ -201,7 +209,32 @@ func (e *Engine) Issue(sessionID string) (Challenge, error) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.issueLocked(sessionID, "", "", "")
+}
 
+// IssueForAction creates a fresh challenge BOUND to one business action
+// (Wave 20 pairing): action_type + action_ref (e.g. "withdrawal" /
+// "micropension:rsa-123") plus the tenant scope. The challenge record
+// carries the binding hash H = sha256(tenant|session|action_type|
+// action_ref|nonce|expiry); on a PASSED verdict a Pairing can mint a
+// single-use ticket over that binding, so the proof cannot be replayed
+// against a different action. Same single-active-per-session semantics as
+// Issue.
+func (e *Engine) IssueForAction(tenant, sessionID, actionType, actionRef string) (Challenge, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return Challenge{}, ErrEmptySession
+	}
+	if strings.TrimSpace(actionType) == "" || strings.TrimSpace(actionRef) == "" {
+		return Challenge{}, errors.New("liveness: action_type and action_ref are required for a paired challenge")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.issueLocked(sessionID, strings.TrimSpace(tenant), strings.TrimSpace(actionType), strings.TrimSpace(actionRef))
+}
+
+// issueLocked is the shared issue core. Action-binding fields are empty
+// for plain challenges. Callers hold e.mu.
+func (e *Engine) issueLocked(sessionID, tenant, actionType, actionRef string) (Challenge, error) {
 	// 2 or 3 actions, distinct, uniformly random.
 	kN, err := e.randIntn(2)
 	if err != nil {
@@ -221,12 +254,17 @@ func (e *Engine) Issue(sessionID string) (Challenge, error) {
 	}
 	now := e.now()
 	c := &Challenge{
-		ID:        "lc-" + idHex,
-		SessionID: sessionID,
-		Actions:   actions,
-		Nonce:     nonce,
-		CreatedAt: now,
-		ExpiresAt: now.Add(e.ttl),
+		ID:         "lc-" + idHex,
+		SessionID:  sessionID,
+		Actions:    actions,
+		Nonce:      nonce,
+		CreatedAt:  now,
+		ExpiresAt:  now.Add(e.ttl),
+		ActionType: actionType,
+		ActionRef:  actionRef,
+	}
+	if actionType != "" {
+		c.BindingHash = BindingHash(tenant, sessionID, actionType, actionRef, nonce, c.ExpiresAt)
 	}
 	// One active challenge per session: invalidate any prior challenge.
 	if prev, ok := e.activeBySession[sessionID]; ok {
@@ -267,9 +305,18 @@ func (e *Engine) Verify(challengeID, nonce string) (Challenge, error) {
 // >= the engine threshold. The challenge is consumed even when the response
 // is incomplete (fail-closed: no partial-probe retries).
 func (e *Engine) Respond(challengeID, nonce string, results []ActionResult) (Verdict, error) {
+	v, _, err := e.RespondDetailed(challengeID, nonce, results)
+	return v, err
+}
+
+// RespondDetailed is Respond plus the verified challenge record, so
+// call-sites that pair the verdict with a business action (Wave 20) can
+// read the binding metadata (action tuple + binding hash) the challenge
+// was issued under.
+func (e *Engine) RespondDetailed(challengeID, nonce string, results []ActionResult) (Verdict, Challenge, error) {
 	c, err := e.Verify(challengeID, nonce)
 	if err != nil {
-		return Verdict{}, err
+		return Verdict{}, Challenge{}, err
 	}
 	got := map[Action]ActionResult{}
 	for _, r := range results {
@@ -280,7 +327,7 @@ func (e *Engine) Respond(challengeID, nonce string, results []ActionResult) (Ver
 	for _, a := range c.Actions {
 		r, ok := got[a]
 		if !ok {
-			return Verdict{ChallengeID: c.ID, SessionID: c.SessionID, Actions: c.Actions}, ErrIncompleteResponse
+			return Verdict{ChallengeID: c.ID, SessionID: c.SessionID, Actions: c.Actions}, c, ErrIncompleteResponse
 		}
 		allPassed = allPassed && r.Passed
 		sum += r.Score
@@ -295,7 +342,7 @@ func (e *Engine) Respond(challengeID, nonce string, results []ActionResult) (Ver
 		Actions:     c.Actions,
 		Score:       mean,
 		Passed:      allPassed && mean >= threshold,
-	}, nil
+	}, c, nil
 }
 
 // RespondWithProvider verifies the challenge locally (same binding rules as

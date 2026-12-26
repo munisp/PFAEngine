@@ -1,21 +1,65 @@
 """Deterministic feature encoding shared by training and serving.
 
-IMPORTANT: encode_tabular must be pure and versioned (FEATURE_VERSION) —
-training and inference MUST produce identical vectors for identical input.
+IMPORTANT: encode_tabular must be pure and versioned —
+training and inference MUST produce identical vectors for identical
+input. feature_version_hash() therefore hashes the ENCODER SOURCE
+(plus the declared dims), so any change to the encoding logic bumps the
+recorded feature version automatically.
+
+APPEND-ONLY CONTRACT (Wave 20): tabular indices 0..19 are FROZEN —
+their computation must never change. New features are appended at the
+end (indices 20+). The continuous-training promotion gate scores an
+older champion on a PREFIX view of a newer feature window
+(continuous._champion_window_scores), which is only valid while this
+contract holds.
+
+Tabular layout (TABULAR_DIM = 27):
+  idx 0   log1p(amount) / 12
+  idx 1   amount / mean(history amounts), capped /10
+  idx 2   dormancy: days since last txn, capped at 365, /365
+  idx 3   velocity: txns in the trailing 60 minutes, /8
+  idx 4   novel device (0/1)
+  idx 5   novel state (0/1)
+  idx 6   minute_of_day / 1440
+  idx 7   day % 30 / 30 (salary-cycle phase)
+  idx 8   len(history) / 100
+  idx 9   log1p(mean history amount) / 12
+  idx 10-14  channel one-hot (CHANNELS)
+  idx 15-19  kind one-hot (KINDS)
+  ---- Wave 20 dormancy-shape features (A1 vs H2c separation) ----
+  idx 20  days since last CONTRIBUTION at scoring time, capped /365
+  idx 21  contribution regularity: coefficient of variation of
+          inter-contribution gaps before the strike, capped /2
+          (0.0 when fewer than 2 gaps — insufficient history)
+  idx 22  dormancy-depth x amount interaction: idx2 * min(idx1-raw/10, 1)
+  idx 23  prior-max vs current amount ratio:
+          min(max prior amount / amount, 1); 1.0 for zero-amount txns
+          with prior history, 0.0 when no prior amount history
+  idx 24  channel consistency: 1.0 iff the txn channel appears anywhere
+          in the member's prior channels
+  idx 25  beneficiary-change proximity: days since the most recent
+          beneficiary_change event, capped at 90, /90 (1.0 = none/far)
+  idx 26  account age at strike: days since first observed txn,
+          capped at 720, /720 (0.0 = no history)
+
+No-leakage: every feature is a pure function of (txn, history) — the
+data available at scoring time. is_fraud / archetype / hn_kind are
+ground-truth metadata and are NEVER read here.
 """
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 from typing import Iterable
 
 import numpy as np
 
-FEATURE_VERSION = 1
+FEATURE_VERSION = 2
 CHANNELS = ["ussd", "mobile", "web", "branch", "agent"]
 KINDS = ["contribution", "withdrawal", "transfer", "inquiry", "beneficiary_change"]
-TABULAR_DIM = 20
+TABULAR_DIM = 27
 SEQ_LEN = 16
 SEQ_DIM = 8
 
@@ -28,9 +72,13 @@ def _one_hot(value: str, vocab: list[str]) -> list[float]:
 
 
 def encode_tabular(txn: dict, history: list[dict]) -> np.ndarray:
-    """20-dim tabular vector for one transaction given the member's history.
+    """TABULAR_DIM-dim tabular vector for one transaction given the
+    member's history.
 
     history: prior transactions (same member), oldest first.
+    Indices 0..19 are frozen (see module docstring); Wave 20 features
+    live at indices 20..26 and are computed only from (txn, history) —
+    everything available at inference time.
     """
     amount = txn["amount_kobo"] / 100.0  # naira
     hist_amts = [h["amount_kobo"] / 100.0 for h in history if h["amount_kobo"] > 0]
@@ -50,12 +98,62 @@ def encode_tabular(txn: dict, history: list[dict]) -> np.ndarray:
     seen_states = {h["state"] for h in history}
     novel_state = 1.0 if txn["state"] not in seen_states and history else 0.0
 
+    # ---- Wave 20: dormancy-shape features (A1 dormant-then-large vs
+    # H2c legit retiree drain separation). All pure in (txn, history).
+    contribs = [h for h in history if h.get("kind") == "contribution"]
+    # 20: days since the last contribution at scoring time. A1 strikes
+    # after months of silence; H2c retirees also gap, so this is a
+    # depth measure, not a discriminator on its own.
+    days_since_contrib = txn["day"] - contribs[-1]["day"] if contribs else 999
+    f_days_contrib = min(days_since_contrib, 365) / 365.0
+    # 21: contribution regularity (coefficient of variation of
+    # inter-contribution gaps). Salaried remittances are near-monthly
+    # (low CV); A1 victims show irregular cadence before the dormancy.
+    gaps = [b["day"] - a["day"] for a, b in zip(contribs, contribs[1:])]
+    if len(gaps) >= 2:
+        mu = float(np.mean(gaps))
+        cv = float(np.std(gaps)) / mu if mu > 0 else 0.0
+        f_contrib_cv = min(cv, 2.0) / 2.0
+    else:
+        f_contrib_cv = 0.0  # insufficient history: neutral-low
+    # 22: dormancy-depth x amount interaction (deep dormancy AND a
+    # large-vs-history amount is the A1 strike shape; either alone is
+    # common in legit reactivations).
+    f_dorm_amt = dormancy * min(ratio / 10.0, 1.0)
+    # 23: prior-max vs current amount ratio. A1 drains in ONE event far
+    # above any prior txn (ratio ~0); H2c staged drains have a prior
+    # draw of similar size (ratio -> 1 on later draws).
+    prior_max = max(hist_amts) if hist_amts else 0.0
+    if amount > 0:
+        f_prior_max = min(prior_max / amount, 1.0) if prior_max > 0 else 0.0
+    else:
+        f_prior_max = 1.0 if prior_max > 0 else 0.0
+    # 24: channel consistency with the member's own history. A1 strikes
+    # flip to a channel the member never used; H2c retirees transact on
+    # familiar channels.
+    seen_channels = {h.get("channel") for h in history}
+    f_channel_consist = 1.0 if (history
+                                and txn.get("channel") in seen_channels) \
+        else 0.0
+    # 25: beneficiary-change proximity: days since the most recent
+    # beneficiary_change event (capped at 90; 1.0 = none in history).
+    # A beneficiary/nominee edit days before a large withdrawal is part
+    # of the takeover shape.
+    bc_days = [h["day"] for h in history
+               if h.get("kind") == "beneficiary_change"]
+    f_bc_prox = (min(txn["day"] - bc_days[-1], 90) / 90.0) if bc_days else 1.0
+    # 26: account age at strike (days since first observed txn).
+    f_acct_age = (min(txn["day"] - history[0]["day"], 720) / 720.0) \
+        if history else 0.0
+
     vec = (
         [math.log1p(amount) / 12.0, ratio / 10.0, dormancy, vel / 8.0,
          novel_dev, novel_state, txn["minute_of_day"] / 1440.0,
          txn["day"] % 30 / 30.0, len(history) / 100.0, math.log1p(avg) / 12.0]
         + _one_hot(txn["channel"], CHANNELS)
         + _one_hot(txn["kind"], KINDS)
+        + [f_days_contrib, f_contrib_cv, f_dorm_amt, f_prior_max,
+           f_channel_consist, f_bc_prox, f_acct_age]
     )
     assert len(vec) == TABULAR_DIM, len(vec)
     return np.asarray(vec, dtype=np.float32)
@@ -92,8 +190,17 @@ def encode_sequence(history: list[dict]) -> np.ndarray:
 
 
 def feature_version_hash() -> str:
+    """Version fingerprint of the encoder. Hashes the actual encoder
+    SOURCE (plus declared dims), so any change to encode_tabular /
+    encode_sequence automatically produces a new hash — no manual
+    bump to forget, and a train-vs-serve skew in deployed code shows
+    up as a hash mismatch. Deterministic across calls and processes
+    for identical source."""
     src = json.dumps({"v": FEATURE_VERSION, "tab": TABULAR_DIM,
-                      "seq": [SEQ_LEN, SEQ_DIM]}, sort_keys=True)
+                      "seq": [SEQ_LEN, SEQ_DIM],
+                      "tab_src": inspect.getsource(encode_tabular),
+                      "seq_src": inspect.getsource(encode_sequence)},
+                     sort_keys=True)
     return hashlib.sha256(src.encode()).hexdigest()[:12]
 
 

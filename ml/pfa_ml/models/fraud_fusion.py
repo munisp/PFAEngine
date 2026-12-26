@@ -42,16 +42,36 @@ class SequenceTower(nn.Module):
 
 
 class FraudFusion(nn.Module):
-    """Fuses tabular, sequence and GNN towers into one fraud probability."""
+    """Fuses tabular, sequence and GNN towers into one fraud probability.
 
-    def __init__(self, gnn_dim: int = EMB_DIM):
+    `tab_dim` is the tabular input width the tower was trained with.
+    Features are append-only (see pfa_ml.features), so artifacts trained
+    on an older, narrower encoder remain loadable: from_state_dict
+    infers the width from the checkpoint instead of assuming the current
+    TABULAR_DIM. Callers scoring an older model on newer feature windows
+    must pass the matching prefix of the vector (val["tab"][:, :tab_dim]).
+    """
+
+    def __init__(self, gnn_dim: int = EMB_DIM, tab_dim: int = TABULAR_DIM):
         super().__init__()
-        self.tab = TabularTower()
+        self.tab_dim = tab_dim
+        self.tab = TabularTower(in_dim=tab_dim)
         self.seq = SequenceTower()
         self.gnn_proj = nn.Linear(gnn_dim, EMB_DIM)
         self.head = nn.Sequential(
             nn.Linear(EMB_DIM * 3, 48), nn.ReLU(), nn.Dropout(0.1),
             nn.Linear(48, 1))
+
+    @classmethod
+    def from_state_dict(cls, state: dict) -> "FraudFusion":
+        """Rebuild a FraudFusion from a checkpoint, inferring the tabular
+        input width from the stored weights so older artifacts (trained
+        with fewer tabular features) keep loading after the encoder
+        grows."""
+        tab_dim = int(state["tab.net.0.weight"].shape[1])
+        model = cls(tab_dim=tab_dim)
+        model.load_state_dict(state)
+        return model
 
     def forward(self, tab: torch.Tensor, seq: torch.Tensor,
                 gnn_emb: torch.Tensor) -> torch.Tensor:

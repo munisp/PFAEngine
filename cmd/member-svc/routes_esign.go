@@ -36,6 +36,7 @@ import (
 	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/esign"
 	"github.com/munisp/pfaengine/internal/httpsrv"
+	"github.com/munisp/pfaengine/internal/liveness"
 )
 
 var errESignUnconfigured = errors.New("e-sign engine not configured")
@@ -144,6 +145,10 @@ func (d *deps) esignCreateSession(w http.ResponseWriter, r *http.Request) {
 		SubjectID   string `json:"subject_id"`
 		DocumentID  string `json:"document_id"`
 		Phone       string `json:"phone"` // optional explicit OTP destination (wins over prefs)
+		// RequireLiveness (Wave 20) marks this a high-assurance ceremony:
+		// signing then demands a liveness pairing ticket bound to the
+		// session (action_type "esign", action_ref = session id).
+		RequireLiveness bool `json:"require_liveness"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
@@ -162,6 +167,7 @@ func (d *deps) esignCreateSession(w http.ResponseWriter, r *http.Request) {
 		TenantID: httpsrv.TenantOf(r), SubjectType: st,
 		SubjectID: in.SubjectID, DocumentID: in.DocumentID,
 		Actor: actorOf(r), Phone: strings.TrimSpace(in.Phone),
+		RequireLiveness: in.RequireLiveness,
 	})
 	if err != nil {
 		switch {
@@ -205,10 +211,22 @@ func (d *deps) esignSignSession(w http.ResponseWriter, r *http.Request) {
 	}
 	var in struct {
 		OTP string `json:"otp"`
+		// LivenessTicket (Wave 20): mandatory when the session was created
+		// with require_liveness — a single-use pairing ticket bound to
+		// action_type "esign", action_ref = this session id.
+		LivenessTicket string `json:"liveness_ticket,omitempty"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
 		return
+	}
+	// Wave 20 pairing gate: a liveness-paired ceremony cannot execute on
+	// OTP alone — the ticket proves the signer passed a live challenge FOR
+	// this session (fail-closed 403 LIVENESS_PAIRING_REQUIRED).
+	if s.RequireLiveness {
+		if !d.requireLivenessPairing(w, r, liveness.ActionTypeESign, s.ID, in.LivenessTicket) {
+			return
+		}
 	}
 	signed, freeze, err := d.esign.Sign(r.Context(), esign.SignInput{
 		TenantID: tenant, SessionID: id, OTP: strings.TrimSpace(in.OTP),

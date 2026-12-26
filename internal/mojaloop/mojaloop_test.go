@@ -50,11 +50,19 @@ func (f fakeResolver) ResolveParty(_ context.Context, tenant, idType, idValue st
 // memRepo is the in-memory Repo fake (write-through assertions +
 // DB-wins restore seeding).
 type memRepo struct {
-	mu   sync.Mutex
-	rows map[string]mojaloop.Transfer
+	mu       sync.Mutex
+	rows     map[string]mojaloop.Transfer
+	bulkRows map[string]mojaloop.BulkRecord
+	txnRows  map[string]mojaloop.TxnRequest
 }
 
-func newMemRepo() *memRepo { return &memRepo{rows: map[string]mojaloop.Transfer{}} }
+func newMemRepo() *memRepo {
+	return &memRepo{
+		rows:     map[string]mojaloop.Transfer{},
+		bulkRows: map[string]mojaloop.BulkRecord{},
+		txnRows:  map[string]mojaloop.TxnRequest{},
+	}
+}
 
 func key(tenant, id string) string { return tenant + "|" + id }
 
@@ -111,11 +119,117 @@ func (r *memRepo) MarkState(_ context.Context, tenant, id string, from []mojaloo
 	return true, nil
 }
 
+// --- Wave 20: bulk + txn-request fake state (mirrors the SQL guards) ---
+
+func (r *memRepo) bulkMaps() {
+	if r.bulkRows == nil {
+		r.bulkRows = map[string]mojaloop.BulkRecord{}
+	}
+	if r.txnRows == nil {
+		r.txnRows = map[string]mojaloop.TxnRequest{}
+	}
+}
+
+func (r *memRepo) BulkUpsert(_ context.Context, b mojaloop.BulkRecord) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bulkMaps()
+	k := key(b.TenantID, b.BulkTransferID)
+	if existing, ok := r.bulkRows[k]; ok && existing.State.Terminal() {
+		return nil // guarded: never resurrect terminal (mirrors the SQL)
+	}
+	r.bulkRows[k] = b
+	return nil
+}
+
+func (r *memRepo) BulkGet(_ context.Context, tenant, id string) (mojaloop.BulkRecord, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bulkMaps()
+	b, ok := r.bulkRows[key(tenant, id)]
+	return b, ok, nil
+}
+
+func (r *memRepo) BulkListByTenant(_ context.Context, tenant string) ([]mojaloop.BulkRecord, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bulkMaps()
+	var out []mojaloop.BulkRecord
+	for k, b := range r.bulkRows {
+		if strings.HasPrefix(k, tenant+"|") {
+			out = append(out, b)
+		}
+	}
+	return out, nil
+}
+
+func (r *memRepo) BulkMarkState(_ context.Context, tenant, id string, from, to mojaloop.BulkState) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bulkMaps()
+	k := key(tenant, id)
+	b, ok := r.bulkRows[k]
+	if !ok || b.State != from || b.State.Terminal() {
+		return false, nil
+	}
+	b.State = to
+	r.bulkRows[k] = b
+	return true, nil
+}
+
+func (r *memRepo) TxnUpsert(_ context.Context, tr mojaloop.TxnRequest) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bulkMaps()
+	k := key(tr.TenantID, tr.TxnRequestID)
+	if existing, ok := r.txnRows[k]; ok && existing.State.Terminal() {
+		return nil // guarded: never resurrect terminal (mirrors the SQL)
+	}
+	r.txnRows[k] = tr
+	return nil
+}
+
+func (r *memRepo) TxnGet(_ context.Context, tenant, id string) (mojaloop.TxnRequest, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bulkMaps()
+	tr, ok := r.txnRows[key(tenant, id)]
+	return tr, ok, nil
+}
+
+func (r *memRepo) TxnListByTenant(_ context.Context, tenant string) ([]mojaloop.TxnRequest, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bulkMaps()
+	var out []mojaloop.TxnRequest
+	for k, tr := range r.txnRows {
+		if strings.HasPrefix(k, tenant+"|") {
+			out = append(out, tr)
+		}
+	}
+	return out, nil
+}
+
+func (r *memRepo) TxnMarkState(_ context.Context, tenant, id string, from, to mojaloop.TxnState) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bulkMaps()
+	k := key(tenant, id)
+	tr, ok := r.txnRows[k]
+	if !ok || tr.State != from || tr.State.Terminal() {
+		return false, nil
+	}
+	tr.State = to
+	r.txnRows[k] = tr
+	return true, nil
+}
+
 // recordHubClient is a HubClient that accepts the POST but delivers no
 // callback (the test drives the callback transitions explicitly).
 type recordHubClient struct {
 	mu       sync.Mutex
 	requests []mojaloop.TransferRequest
+	bulks    []mojaloop.BulkTransferRequest
 	err      error
 }
 
@@ -123,6 +237,13 @@ func (h *recordHubClient) PostTransfer(_ context.Context, tr mojaloop.TransferRe
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.requests = append(h.requests, tr)
+	return h.err
+}
+
+func (h *recordHubClient) PostBulkTransfer(_ context.Context, br mojaloop.BulkTransferRequest) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.bulks = append(h.bulks, br)
 	return h.err
 }
 

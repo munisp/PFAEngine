@@ -62,10 +62,10 @@ def load_champion_model(registry: Registry | None = None,
     if rec is None:
         return None, 0.5, {}, ""
     path = Path(rec["path"])
-    model = FraudFusion()
-    model.load_state_dict(torch.load(path / "fraudfusion.pt",
-                                     map_location="cpu",
-                                     weights_only=True))
+    # from_state_dict infers the tabular width from the checkpoint:
+    # artifacts trained on an older, narrower encoder stay loadable.
+    model = FraudFusion.from_state_dict(torch.load(
+        path / "fraudfusion.pt", map_location="cpu", weights_only=True))
     model.eval()
     meta = json.loads((path / "meta.json").read_text())
     return model, float(meta["threshold"]), meta, \

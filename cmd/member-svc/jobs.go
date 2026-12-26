@@ -40,6 +40,7 @@ import (
 	// --- Wave 16 Track C: TigerBeetle replay parity ---
 	"github.com/munisp/pfaengine/internal/ledgerparity"
 	// --- end Wave 16 Track C: TigerBeetle replay parity ---
+	"github.com/munisp/pfaengine/internal/micropension"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/notify"
 	"github.com/munisp/pfaengine/internal/penalty"
@@ -837,9 +838,11 @@ func (d *deps) jobPPPCPSConversion(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if !hadRemittance && !acct.FormalRemittanceSince.IsZero() {
+		newlyMarked := !hadRemittance && !acct.FormalRemittanceSince.IsZero()
+		if newlyMarked {
 			marked++
 		}
+		convertedNow := false
 		// (2) Auto-conversion once CPSConversionMonths of formal
 		// remittances have elapsed. The balances are zeroed by the engine
 		// and credited to the member's CPS RSA in one idempotent posting.
@@ -892,9 +895,23 @@ func (d *deps) jobPPPCPSConversion(w http.ResponseWriter, r *http.Request) {
 					"ledger_reference": ref,
 				})
 				convertedCount++
+				convertedNow = true
 			}
 		}
+		// Wave 20 Track A (NFR-10): the mutated account (new remittance
+		// clock and/or terminal CPS conversion) writes through to the
+		// durable registry, snapshotted under the lock so the row never
+		// races a live mutation. The repo upsert is guarded so a stale
+		// save can never resurrect a converted account.
+		var acctCopy micropension.Account
+		changed := newlyMarked || convertedNow
+		if changed {
+			acctCopy = *acct
+		}
 		d.microMu.Unlock()
+		if changed {
+			d.persistMicroAccount(r.Context(), tenant, p.ID, acctCopy)
+		}
 	}
 	d.writeJob(w, tenant, "ppp-cps-conversion", started, map[string]any{
 		"as_of":                started,

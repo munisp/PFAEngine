@@ -58,6 +58,36 @@ func (e *Engine) Restore(ctx context.Context, tenant string) error {
 		}
 		m[row.TransferID] = &row
 	}
+	// Wave 20: rehydrate the bulk batches + transaction requests
+	// (0039) with the same DB-wins-per-record semantics, so a replayed
+	// bulk / txn-request after a restart is still a duplicate and a
+	// PENDING request survives for the member decision.
+	bulks, err := repo.BulkListByTenant(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	bm := e.bulks[tenant]
+	if bm == nil {
+		bm = map[string]*BulkRecord{}
+		e.bulks[tenant] = bm
+	}
+	for _, b := range bulks {
+		b := b
+		bm[b.BulkTransferID] = &b
+	}
+	txns, err := repo.TxnListByTenant(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	tm := e.txnRequests[tenant]
+	if tm == nil {
+		tm = map[string]*TxnRequest{}
+		e.txnRequests[tenant] = tm
+	}
+	for _, tr := range txns {
+		tr := tr
+		tm[tr.TxnRequestID] = &tr
+	}
 	e.restored[tenant] = true
 	return nil
 }

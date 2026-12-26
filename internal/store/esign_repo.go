@@ -74,7 +74,7 @@ const esignSessionCols = `tenant_id, id, subject_type, subject_id,
 	COALESCE(otp_ref,''), COALESCE(otp_code_hash,''), otp_expires_at,
 	COALESCE(signed_by,''), signed_at, COALESCE(signer_ip,''),
 	COALESCE(signer_device_id,''), COALESCE(signer_user_agent,''),
-	created_at, updated_at`
+	require_liveness, created_at, updated_at`
 
 // scanESignSession scans one esign_session row into an esign.Session.
 func scanESignSession(row interface{ Scan(...any) error }) (esign.Session, error) {
@@ -86,7 +86,7 @@ func scanESignSession(row interface{ Scan(...any) error }) (esign.Session, error
 		&s.OTPRef, &s.OTPCodeHash, &otpExpiresAt,
 		&s.SignedBy, &signedAt, &s.SignerIP,
 		&s.SignerDeviceID, &s.SignerUserAgent,
-		&s.CreatedAt, &s.UpdatedAt)
+		&s.RequireLiveness, &s.CreatedAt, &s.UpdatedAt)
 	if err != nil {
 		return esign.Session{}, err
 	}
@@ -112,9 +112,10 @@ func (r *ESignRepo) SaveSession(ctx context.Context, s esign.Session) error {
 			INSERT INTO esign_session
 				(tenant_id, id, subject_type, subject_id, document_id,
 				 agreement_hash, status, status_reason, otp_ref, otp_code_hash,
-				 otp_expires_at, signed_by, signed_at, signer_ip,
-				 signer_device_id, signer_user_agent, created_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+					 otp_expires_at, signed_by, signed_at, signer_ip,
+				 signer_device_id, signer_user_agent, require_liveness,
+				 created_at, updated_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
 			ON CONFLICT (tenant_id, id) DO UPDATE SET
 				subject_type      = EXCLUDED.subject_type,
 				subject_id        = EXCLUDED.subject_id,
@@ -130,6 +131,7 @@ func (r *ESignRepo) SaveSession(ctx context.Context, s esign.Session) error {
 				signer_ip         = EXCLUDED.signer_ip,
 				signer_device_id  = EXCLUDED.signer_device_id,
 				signer_user_agent = EXCLUDED.signer_user_agent,
+				require_liveness  = EXCLUDED.require_liveness,
 				updated_at        = EXCLUDED.updated_at
 			WHERE esign_session.status = 'PENDING'`,
 			s.TenantID, s.ID, string(s.SubjectType), s.SubjectID, s.DocumentID,
@@ -137,7 +139,7 @@ func (r *ESignRepo) SaveSession(ctx context.Context, s esign.Session) error {
 			esignNullString(s.OTPRef), esignNullString(s.OTPCodeHash),
 			esignNullTime(s.OTPExpiresAt), esignNullString(s.SignedBy), esignNullTime(s.SignedAt),
 			esignNullString(s.SignerIP), esignNullString(s.SignerDeviceID),
-			esignNullString(s.SignerUserAgent), s.CreatedAt, s.UpdatedAt)
+			esignNullString(s.SignerUserAgent), s.RequireLiveness, s.CreatedAt, s.UpdatedAt)
 		if err != nil {
 			return fmt.Errorf("esign: session upsert %s: %w", s.ID, err)
 		}

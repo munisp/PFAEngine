@@ -109,6 +109,70 @@ A4 1.0 remain the weak surface; A2 0.113). Gate record in
 `models/continuous_log.jsonl`. Data source: synthetic (PG unreachable
 from the training harness; tagged `data_source` in meta).
 
+## Champion status (Wave 20)
+
+**Champion: fraudfusion v4** (`models/fraudfusion/v4/`), promoted by the
+continuous.py gate on the same validation window:
+
+| version | recorded fusion_val_auc | same-window auc | stage |
+|---------|-------------------------|-----------------|-------|
+| v1      | 1.0 (inflated)          | —               | archived |
+| v2      | 0.9783 (honest)         | —               | archived |
+| v3      | 0.9848 (honest)         | 0.9759          | archived |
+| v4      | 0.9845 (honest)         | 0.9845          | champion |
+
+Wave 20 attacked the A1 (dormant-then-large) blind spot — recall 0.367,
+evasion 0.969 under v3 — on two fronts, without inflating false
+positives on legitimate reactivations:
+
+1. **Dormancy-shape features** (`pfa_ml/features.py`, tabular indices
+   20-26, append-only after the frozen 0..19): days-since-last-
+   contribution, pre-dormancy contribution regularity (CV of inter-
+   contribution gaps), dormancy-depth × amount interaction, prior-max
+   vs current amount ratio, channel consistency vs history,
+   beneficiary-change proximity (days), account age at strike. All are
+   pure functions of (txn, history) — no label leakage (asserted in
+   `tests/test_dormancy.py`). `feature_version_hash()` now hashes the
+   encoder SOURCE, so any encoding change bumps the recorded version
+   automatically. Older artifacts stay loadable
+   (`FraudFusion.from_state_dict` infers tabular width from the
+   checkpoint) and the gate scores an older champion on the matching
+   prefix of the wider window.
+2. **Generator realism** (`pfa_ml/synthgen.py`): A1 victims get an
+   irregular pre-dormancy remittance cadence, ~65% of A1 episodes carry
+   a beneficiary-change precursor 1-25 days before the strike (labelled
+   fraud, like A5's), and the strike usually flips to an unused channel;
+   H2c retirees get STAGED drains (a smaller second draw 5-20 days
+   after the first), channel-consistent withdrawals, and a rarer
+   (~15%), more distant (15-80 day) legit beneficiary update. Overlap
+   is deliberately preserved — band tests in `tests/test_dormancy.py`
+   assert no single feature separates A1 from H2c near-perfectly, and
+   hard-negative txns now carry an `hn_kind` ground-truth tag
+   (evaluation metadata only; encoders never read it).
+
+v4 metrics (chosen threshold 0.2936): precision 0.3758 (v3: 0.3705 —
+no FP inflation), recall 0.9365. Per-archetype recall [Wilson 95% CI]:
+**A1 0.804 [0.668, 0.894]** (v3 same-window Wilson LB was 0.209 — the
+gate's archetype guard recorded a +0.46 LB swing, by far the largest
+change), A2 0.943 [0.846, 0.981], A3 1.0, A4 1.0, A5 1.0. Gate: AUC
++0.0086 ≥ 0.005 same-window AND no archetype Wilson-LB regression
+> 0.10 — promoted. Gate record in `models/continuous_log.jsonl`.
+
+Adversarial evasion (refreshed `models/adversarial_report.json`,
+attack set from the Wave-20 generator — not strictly comparable with
+v3's old-generator report): **A1 evasion 0.636** (v3: 0.969 — the
+targeted hardening worked; amount_split 0.42 and combined 0.64 are the
+residual surface), A5 0.333 (v3: 0.472), A3 1.0 via geo_mask and A4
+1.0 via channel_flip (unchanged weak surface, out of Wave-20 scope),
+A2 0.571 (v3: 0.113 — worse, driven by the higher operating threshold
+0.2936 vs 0.2088 and the new attack set; A2's same-window validation
+recall stayed inside the gate band). Overall 0.674 (v3: 0.627).
+Honest caveat: part of the A1 gain comes from the generator giving A1
+episodes more detectable surface (beneficiary-change precursors that
+mutations do not erase), not purely from model/features. Data source:
+synthetic (PG unreachable from the training harness; tagged
+`data_source` in meta).
+
 ## Quick start
 
     pip install -r ml/requirements.txt

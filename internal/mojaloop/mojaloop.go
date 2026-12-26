@@ -54,6 +54,8 @@ var (
 	ErrJWSVerification     = errors.New("mojaloop: JWS signature verification failed")
 	ErrIllegalTransition   = errors.New("mojaloop: illegal transfer state transition")
 	ErrDirection           = errors.New("mojaloop: transfer direction mismatch")
+	ErrBulkConflict        = errors.New("mojaloop: bulk content conflicts with an already-recorded batch or transfer")
+	ErrTxnRequestNotFound  = errors.New("mojaloop: unknown transaction request")
 )
 
 // FSPIOP-aligned error codes for the errorInformation envelope
@@ -87,11 +89,11 @@ func ErrorFor(err error) ErrorEnvelope {
 	switch {
 	case errors.Is(err, ErrPartyNotFound):
 		return NewError(ErrCodePartyNotFound, err.Error())
-	case errors.Is(err, ErrTransferNotFound):
+	case errors.Is(err, ErrTransferNotFound), errors.Is(err, ErrTxnRequestNotFound):
 		return NewError(ErrCodeTransferNotFound, err.Error())
 	case errors.Is(err, ErrUnsupportedCurrency), errors.Is(err, ErrInvalidAmount),
 		errors.Is(err, ErrFulfilInvalid), errors.Is(err, ErrIllegalTransition),
-		errors.Is(err, ErrDirection):
+		errors.Is(err, ErrDirection), errors.Is(err, ErrBulkConflict):
 		return NewError(ErrCodeValidation, err.Error())
 	default:
 		return NewError(ErrCodeHubError, err.Error())
@@ -103,8 +105,14 @@ func ErrorFor(err error) ErrorEnvelope {
 // failures → 502, everything else → 500).
 func HTTPStatus(err error) int {
 	switch {
-	case errors.Is(err, ErrPartyNotFound), errors.Is(err, ErrTransferNotFound):
+	case errors.Is(err, ErrPartyNotFound), errors.Is(err, ErrTransferNotFound),
+		errors.Is(err, ErrTxnRequestNotFound):
 		return 404
+	case errors.Is(err, ErrBulkConflict):
+		// FSPIOP duplicate-id / content mismatch (bulkTransferId replay
+		// with different content, or an item transferId already posted
+		// individually) is a CONFLICT, not a validation failure.
+		return 409
 	case errors.Is(err, ErrUnsupportedCurrency), errors.Is(err, ErrInvalidAmount),
 		errors.Is(err, ErrFulfilInvalid), errors.Is(err, ErrIllegalTransition),
 		errors.Is(err, ErrDirection), errors.Is(err, ErrJWSVerification):
@@ -185,8 +193,13 @@ type Transfer struct {
 	Counterparty string     `json:"counterparty"` // payer MSISDN (IN) / payee MSISDN (OUT)
 	Condition    string     `json:"condition,omitempty"`
 	Fulfil       string     `json:"fulfil,omitempty"`
-	CreatedAt    time.Time  `json:"created_at"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	// BulkTransferID anchors the transfer to an FSPIOP /bulkTransfers
+	// batch (Wave 20, db/migrations/0039); "" marks a single transfer
+	// (and pre-0039 rows). Batch items keep the SAME ledger refs —
+	// the bulk anchor is protocol state, never a money path.
+	BulkTransferID string    `json:"bulk_transfer_id,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // LedgerRef returns the idempotent ledger reference for the transfer's
@@ -303,6 +316,31 @@ type Repo interface {
 	// MarkState applies UPDATE ... WHERE state IN (from...) — only legal
 	// transitions advance at the DB level; applied=false on a replay.
 	MarkState(ctx context.Context, tenantID, transferID string, from []State, to State) (bool, error)
+
+	// --- Wave 20: bulk transfers + transaction-requests (0039) ---
+
+	// BulkUpsert inserts or advances one bulk batch; guarded so a
+	// terminal (COMMITTED) row is never resurrected.
+	BulkUpsert(ctx context.Context, b BulkRecord) error
+	// BulkGet returns the batch under (tenant, bulk_transfer_id).
+	BulkGet(ctx context.Context, tenantID, bulkTransferID string) (BulkRecord, bool, error)
+	// BulkListByTenant lists a tenant's batches for boot restore.
+	BulkListByTenant(ctx context.Context, tenantID string) ([]BulkRecord, error)
+	// BulkMarkState applies UPDATE ... WHERE state = <from>; applied=false
+	// on a replay racing a terminal write.
+	BulkMarkState(ctx context.Context, tenantID, bulkTransferID string, from BulkState, to BulkState) (bool, error)
+
+	// TxnUpsert inserts or advances one transaction request; guarded so
+	// a terminal (APPROVED/DECLINED) row is never resurrected.
+	TxnUpsert(ctx context.Context, tr TxnRequest) error
+	// TxnGet returns the request under (tenant, txn_request_id).
+	TxnGet(ctx context.Context, tenantID, txnRequestID string) (TxnRequest, bool, error)
+	// TxnListByTenant lists a tenant's transaction requests (boot
+	// restore + member/staff listing).
+	TxnListByTenant(ctx context.Context, tenantID string) ([]TxnRequest, error)
+	// TxnMarkState applies UPDATE ... WHERE state = <from>; applied=false
+	// on a replay racing a terminal write.
+	TxnMarkState(ctx context.Context, tenantID, txnRequestID string, from TxnState, to TxnState) (bool, error)
 }
 
 // Mode is the operating mode (see package doc).
@@ -365,8 +403,10 @@ type Engine struct {
 	auditFn   func(AuditEvent)
 	fraudFn   func(FeatureEvent)
 
-	transfers map[string]map[string]*Transfer // tenant -> transferID
-	restored  map[string]bool
+	transfers   map[string]map[string]*Transfer   // tenant -> transferID
+	bulks       map[string]map[string]*BulkRecord // tenant -> bulkTransferID
+	txnRequests map[string]map[string]*TxnRequest // tenant -> txnRequestID
+	restored    map[string]bool
 }
 
 // Option customises engine construction (tests + wiring).
@@ -392,10 +432,12 @@ func New(cfg Config, backend ledgerswitch.Backend, opts ...Option) (*Engine, err
 		return nil, fmt.Errorf("%w: ledger backend is required (no silent bypass of the money path)", ErrConfig)
 	}
 	e := &Engine{
-		cfg:       cfg,
-		ledger:    backend,
-		transfers: map[string]map[string]*Transfer{},
-		restored:  map[string]bool{},
+		cfg:         cfg,
+		ledger:      backend,
+		transfers:   map[string]map[string]*Transfer{},
+		bulks:       map[string]map[string]*BulkRecord{},
+		txnRequests: map[string]map[string]*TxnRequest{},
+		restored:    map[string]bool{},
 	}
 	for _, o := range opts {
 		o(e)

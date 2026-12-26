@@ -72,6 +72,86 @@ nonce = 16 bytes `crypto/rand` hex; TTL 120s; one active challenge per
 session (re-issue invalidates the prior one); nonces compared in constant
 time; single-use.
 
+## Action pairing (Wave 20) — binding the proof to the business action
+
+### Threat model: replay ACROSS actions
+
+A passed challenge proves "a live human completed challenge C". Without
+pairing it says nothing about **which** action that proof was meant to
+unlock: an attacker who captures (or coerces) one legitimate liveness
+ceremony could present the pass against a *different* high-assurance
+action — a withdrawal over the threshold, a nominee change, a benefit
+claim initiation, an e-sign ceremony. Pairing closes the gap by making the
+proof non-fungible:
+
+1. **Issue for the action** — `POST /v1/liveness/challenges` with
+   `{session_id, action_type, action_ref}` (e.g. `"withdrawal"` /
+   `"micropension:rsa-123"`, or `"esign"` / the esign session id). The
+   challenge record carries the binding hash
+   `H = sha256(tenant|session|action_type|action_ref|nonce|expiry)`.
+2. **Complete for a ticket** — `POST /v1/liveness/verify` with the usual
+   `{challenge_id, nonce, results}`. On a PASSED verdict over a bound
+   challenge the service mints a **pairing ticket**: `plt1.<id>.<expiryUnix>.<hmac>`
+   where the HMAC-SHA256 (key `LIVENESS_PAIRING_KEY`) covers
+   `plt1|id|binding_hash|expiry`. The ticket authenticates the binding, not
+   the bearer — it can only ever unlock the action tuple it was minted for.
+3. **Enforce at the action** — the high-assurance route calls
+   `Pairing.VerifyTicket(action_type, action_ref, ticket)`:
+   well-formed → issued-here → HMAC intact → not expired → not used →
+   bound to the SAME action tuple. Any failure is `403
+   LIVENESS_PAIRING_REQUIRED` (or `503 LIVENESS_PAIRING_UNCONFIGURED` when
+   the HMAC key is unset — fail-closed, never a pass).
+
+### Lifecycle / semantics
+
+- **Single-use**: a *successful* verify consumes the ticket; replay
+  returns "ticket already used". Failed verifies (wrong action, tampered
+  MAC) do NOT consume it — a probe cannot burn a legitimate ticket.
+- **TTL**: tickets live `LIVENESS_TICKET_TTL` seconds (default 120) from
+  minting; expiry is HMAC-covered and fail-closed.
+- **One active challenge per session**: re-issue invalidates the prior
+  challenge (same rule as the eKYC flow).
+- **In-memory only**: tickets and challenges hold no PII; a restart
+  invalidates in-flight tickets (clients re-run liveness).
+- **Audit**: `liveness.pairing.issued`, `liveness.pairing.verified` and
+  `liveness.pairing.rejected` are appended to the WORM chain with the
+  action tuple and a coarse reason — **never the ticket material**.
+
+### Enforcement points (this wave)
+
+| Flow | Rule |
+|---|---|
+| `POST /v1/members/{id}/micropension/withdrawals` | amount_kobo ≥ `LIVENESS_REQUIRED_ABOVE_KOBO` (default ₦1,000,000 = 100,000,000 kobo) requires a ticket bound to `withdrawal` / `micropension:{memberID}` (pass it as `liveness_ticket`). ₦1 below the threshold is free; the threshold itself requires pairing. |
+| `POST /v1/esign/sessions` + `.../sign` | sessions created with `"require_liveness": true` always require a ticket bound to `esign` / `{session_id}` at signing time (in addition to the OTP). The flag persists (`db/migrations/0040_esign_require_liveness.sql`) so a restart can never silently downgrade the requirement. |
+
+### Env knobs (pairing)
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `LIVENESS_PAIRING_KEY` | unset (**fail-closed**) | HMAC-SHA256 key for pairing tickets. When unset, ticket issue/verify is an error and every enforced call-site answers 503. |
+| `LIVENESS_TICKET_TTL` | `120` (seconds) | pairing-ticket lifetime |
+| `LIVENESS_REQUIRED_ABOVE_KOBO` | `100000000` (₦1m) | integer-kobo amount at or above which money movement requires a pairing ticket; non-positive values fall back to the default (a misconfigured zero can never switch the control off) |
+
+### UI contract (member-pwa / staff UI — backend delivered this wave)
+
+For a paired flow the client MUST:
+
+1. Derive the action tuple from the business action
+   (`action_type`, `action_ref` — e.g. `"withdrawal"` /
+   `"micropension:{memberID}"`, or `"esign"` / the signing-session id).
+2. `POST /v1/liveness/challenges` `{session_id, action_type, action_ref}`
+   → render `actions` with the same guidance/countdown as the eKYC flow
+   (`expires_at`, 120s).
+3. `POST /v1/liveness/verify` `{challenge_id, nonce, results}` → on
+   `verdict.passed` the response carries `pairing_ticket` +
+   `ticket_expires_at`.
+4. Submit the business action **with** `liveness_ticket` before
+   `ticket_expires_at`. On `403 LIVENESS_PAIRING_REQUIRED` re-run the
+   ceremony (tickets are single-use); on `503
+   LIVENESS_PAIRING_UNCONFIGURED` surface "liveness temporarily
+   unavailable" (ops must set `LIVENESS_PAIRING_KEY`) — never retry in a
+   loop.
+
 ## Client UX contract (Flutter / PWA)
 
 - **Issue** the challenge when the session reaches the biometric step

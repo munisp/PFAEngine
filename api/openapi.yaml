@@ -37,6 +37,16 @@ paths:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses: { '200': { description: Status } }
+  /v1/liveness/challenges:
+    post:
+      summary: Issue an action-bound active-liveness challenge (pairing; binding hash over tenant|session|action_type|action_ref|nonce|expiry)
+      tags: [Onboarding & KYC]
+      responses: { '201': { description: Action-bound challenge (id, actions, nonce, binding_hash, expires_at) } }
+  /v1/liveness/verify:
+    post:
+      summary: Complete an action-bound challenge (nonce-bound, single-use); returns a short-lived single-use pairing ticket on PASS
+      tags: [Onboarding & KYC]
+      responses: { '200': { description: Verdict + pairing ticket when action-bound and passed } }
   /v1/members/{id}/rsa:
     post:
       summary: Open RSA; picks fund; requests PenCom PIN; emits rsa.opened
@@ -2112,6 +2122,53 @@ paths:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses: { '201': { description: "{transfer} RESERVED; hub callback settles/reverses" }, '400': { description: bad body / amount }, '403': { description: Staff role required }, '404': { description: RSA unknown (3204) }, '409': { description: dual control (approved_by missing or equals requester) }, '502': { description: hub unreachable — reserve reversed }, '503': { description: MOJALOOP_UNCONFIGURED } }
   # --- end Wave 18: Mojaloop DFSP connector ---
+  # --- Wave 20: FSPIOP bulk transfers + transaction-requests ---
+  /v1/mojaloop/bulkTransfers:
+    post:
+      summary: "Hub-facing FSPIOP bulk transfer (public, JWS-verified; payee side): body {bulkTransferId, individualTransfers[] {transferId, amount, condition, fulfilment, payer, payee}} — ALL-OR-NOTHING: every item validated (NGN, amount > 0, payee RSA ACTIVE, fulfil seam) BEFORE the first posting, one bad item posts NOTHING; each item posts through the SAME ledger path as a single transfer (Dr mojaloop-hub-clearing:{dfsp} / Cr member-rsa:{member}, ref mojaloop:in:{transferId}). IDEMPOTENT by bulkTransferId: identical replay -> 200 DUPLICATE (no re-posting); different content or an individually-posted item transferId -> 409 conflict. Response carries individualTransferResults[]"
+      tags: [Mojaloop]
+      responses: { '202': { description: "{status: APPLIED, bulkTransferId, individualTransferResults}" }, '200': { description: "{status: DUPLICATE} (idempotent replay)" }, '400': { description: validation error (3100) }, '404': { description: payee RSA unknown (3204) }, '409': { description: bulk content conflict / item transferId already posted (3100) }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  /v1/mojaloop/bulkTransfers/{id}:
+    put:
+      summary: "Hub-facing FSPIOP bulk transfer callback (public, JWS-verified): body {bulkTransferState, individualTransferResults[] {transferId, transferState COMMITTED|ABORTED, fulfilment}} — per-item outcomes are applied through the EXISTING per-transfer transitions (MarkState + FulfilCallback keyed by transferId), idempotent like the single-transfer callback"
+      tags: [Mojaloop]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses: { '200': { description: "{status: APPLIED, applied}" }, '400': { description: bad body / state (3100) }, '404': { description: unknown item transfer (3208) }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  /v1/mojaloop/transactionRequests:
+    post:
+      summary: "Hub-facing FSPIOP transaction-request / request-to-pay (public, JWS-verified): body {transactionRequestId, amount, payer (our member RSA PIN), payee (requesting counterparty MSISDN)} — the payer RSA must resolve ACTIVE (fail-closed 404 / 3204); records PENDING for the member decision. IDEMPOTENT by transactionRequestId: identical replay -> 200 DUPLICATE; different content -> 409"
+      tags: [Mojaloop]
+      responses: { '202': { description: "{status: APPLIED, request} PENDING" }, '200': { description: "{status: DUPLICATE} (idempotent replay)" }, '400': { description: validation error (3100) }, '404': { description: payer RSA unknown (3204) }, '409': { description: content conflict (3100) }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  /v1/mojaloop/transactionRequests/{id}:
+    put:
+      summary: "Hub-facing FSPIOP transaction-request callback (public, JWS-verified): body {transactionState} — REJECTED declines a PENDING request (idempotent); any other state is acknowledged with the current request state"
+      tags: [Mojaloop]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{status: APPLIED|ACKNOWLEDGED, request}" }, '400': { description: bad body (3100) }, '404': { description: unknown request (3208) }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  /v1/mojaloop/transaction-requests:
+    get:
+      summary: "Mojaloop transaction-request (request-to-pay) listing — STAFF list all (optionally ?rsa_pin= filter); a MEMBER must pass ?rsa_pin= for their OWN RSA (Wave-6 OwnsRSA, unknown linkage fails closed 403). Rehydrates from Postgres on first touch"
+      tags: [Mojaloop]
+      parameters:
+        - { name: rsa_pin, in: query, required: false, schema: { type: string } }
+      responses: { '200': { description: "{requests[]}" }, '400': { description: rsa_pin required for member listing }, '403': { description: member does not own the RSA }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  /v1/mojaloop/transaction-requests/{id}/approve:
+    post:
+      summary: "Approve a PENDING transaction-request: converts it into an OUTBOUND PAYOUT through the existing payer path (reserve Dr member-rsa:{member} / Cr mojaloop-hub-payable:{dfsp}, ref mojaloop:out:{transferId}, hub call; hub callback settles/reverses). FAIL-CLOSED: hub unreachable -> reserve reversed, request STAYS PENDING, 502. Approval is TERMINAL (APPROVED, WORM) with the payout transfer_id linked; replay -> DUPLICATE with NO second payout. Member acts on their OWN RSA (OwnsRSA, 403); staff may approve any"
+      tags: [Mojaloop]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{status: APPLIED|DUPLICATE, request, payout}" }, '403': { description: member does not own the RSA }, '404': { description: unknown request }, '409': { description: request already terminal (DECLINED) }, '502': { description: hub unreachable — reserve reversed, request stays PENDING }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  /v1/mojaloop/transaction-requests/{id}/decline:
+    post:
+      summary: "Decline a PENDING transaction-request: TERMINAL DECLINED (WORM) — the request can never pay or re-open; replay -> DUPLICATE. Member acts on their OWN RSA (OwnsRSA, 403); staff may decline any"
+      tags: [Mojaloop]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{status: APPLIED|DUPLICATE, request}" }, '403': { description: member does not own the RSA }, '404': { description: unknown request }, '409': { description: request already terminal (APPROVED) }, '503': { description: MOJALOOP_UNCONFIGURED } }
+  # --- end Wave 20: Mojaloop bulk + transaction-requests ---
 
 components:
   securitySchemes:

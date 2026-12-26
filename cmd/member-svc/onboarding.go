@@ -300,7 +300,12 @@ func (d *deps) activate(ctx context.Context, tenant string, c *onboarding.Case, 
 		}
 		acct.OwnerID = person.ID
 		d.micro[person.ID] = acct
+		acctCopy := *acct // durable snapshot under the lock (Wave 20 Track A)
 		d.microMu.Unlock()
+		// Wave 20 Track A (NFR-10): the new PPP account writes through to
+		// the durable registry (micropension_account) so balances and the
+		// Sep-2025 seasoning clock survive restarts.
+		d.persistMicroAccount(ctx, tenant, person.ID, acctCopy)
 		d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "micropension.account.opened",
 			EntityType: "micropension_account", EntityID: person.ID,
 			After: map[string]any{"onboarding_case": c.ID, "opened_at": time.Now().UTC()}})

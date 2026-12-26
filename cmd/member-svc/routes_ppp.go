@@ -19,6 +19,7 @@ import (
 
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/httpsrv"
+	"github.com/munisp/pfaengine/internal/liveness"
 	"github.com/munisp/pfaengine/internal/member"
 	"github.com/munisp/pfaengine/internal/micropension"
 	"github.com/munisp/pfaengine/internal/money"
@@ -83,15 +84,57 @@ func (d *deps) persistMicroWithdrawal(ctx context.Context, tenant, personID stri
 	}
 }
 
+// --- Wave 20 Track A: durable PPP account registry ---
+
+// persistMicroAccount write-throughs the whole PPP account row
+// (best-effort, mirroring persistMicroWithdrawal: a persistence failure
+// is logged, never fatal to the member flow). Callers pass a copy taken
+// under d.microMu so the durable row never races a live mutation. Nil
+// repo = no-op (in-memory mode).
+func (d *deps) persistMicroAccount(ctx context.Context, tenant, personID string, acct micropension.Account) {
+	if d.microAcctRepo == nil {
+		return
+	}
+	row := micropension.AccountRow{TenantID: tenant, PersonID: personID, Account: acct}
+	if err := d.microAcctRepo.SaveAccount(ctx, row); err != nil {
+		log.Printf("member-svc: micropension account %s write-through: %v", personID, err)
+	}
+}
+
+// restoreMicroAccounts rehydrates one tenant's durable PPP account
+// registry (micropension_account, Wave 20 Track A write-through) into
+// the in-memory account map, DB-wins per person (see
+// micropension.RestoreAccounts): balances, the Sep-2025 seasoning
+// clocks, the split override and the one-way CPS-conversion flag survive
+// restarts; in-memory-only accounts the durable store does not know are
+// kept untouched. Runs BEFORE restoreMicroWithdrawals so the durable
+// SLA register overlays the restored accounts. Nil-safe: no repo, no-op.
+func (d *deps) restoreMicroAccounts(ctx context.Context, tenant string) error {
+	if d.microAcctRepo == nil {
+		return nil
+	}
+	rows, err := d.microAcctRepo.LoadAccounts(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	d.microMu.Lock()
+	defer d.microMu.Unlock()
+	micropension.RestoreAccounts(d.micro, rows)
+	return nil
+}
+
+// --- end Wave 20 Track A: durable PPP account registry ---
+
 // --- Wave 14 Track B: micro-SLA boot restore ---
 
 // restoreMicroWithdrawals rehydrates one tenant's durable
 // contingent-withdrawal SLA register (micropension_withdrawal, Wave 13
 // Track B write-through) into the in-memory PPP accounts, DB-wins per
 // account (see micropension.Account.RestoreWithdrawals). The PPP
-// balances themselves are in-memory-only and re-materialise on member
-// activity; accounts with no in-memory presence get a shell carrying
-// the restored register (OwnerID keeps withdrawal-ID minting
+// balances themselves restore from micropension_account (Wave 20 Track
+// A, restoreMicroAccounts runs first); accounts with no durable account
+// row (pre-Wave-20 data, or write-through degraded mode) get a shell
+// carrying the restored register (OwnerID keeps withdrawal-ID minting
 // owner-prefixed) so the 24-hour payout SLA report survives restarts.
 // Accounts with no durable rows are left untouched. Nil-safe: no repo,
 // no-op.
@@ -136,13 +179,21 @@ func (d *deps) restoreMicroWithdrawals(ctx context.Context, tenant string) error
 // settles via the MarkPaid route. Child RSAs are blocked from ALL
 // withdrawals until the holder turns 18 (member.Registry.
 // WithdrawalBlocked — fail-closed when the DOB is missing).
+//
+// Wave 20 (Track B): amounts at or above the liveness pairing threshold
+// (LIVENESS_REQUIRED_ABOVE_KOBO, default ₦1,000,000) additionally require
+// a single-use pairing ticket (liveness_ticket) bound to
+// action_type "withdrawal", action_ref "micropension:{memberID}" — proof
+// the member passed a live challenge FOR this action, not another one
+// (replay-across-actions defence; docs/LIVENESS.md).
 func (d *deps) microWithdraw(w http.ResponseWriter, r *http.Request) {
 	if !requireStaff(w, r) {
 		return
 	}
 	id := r.PathValue("id")
 	var in struct {
-		AmountKobo int64 `json:"amount_kobo"`
+		AmountKobo     int64  `json:"amount_kobo"`
+		LivenessTicket string `json:"liveness_ticket,omitempty"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_JSON", err)
@@ -153,6 +204,13 @@ func (d *deps) microWithdraw(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusNotFound, "NOT_FOUND", errors.New("no PPP account for member"))
 		return
 	}
+	// Wave 20 pairing gate: at/above the threshold a valid ticket is
+	// mandatory (fail-closed 403 LIVENESS_PAIRING_REQUIRED).
+	if in.AmountKobo >= d.livenessPairingThresholdKobo() {
+		if !d.requireLivenessPairing(w, r, liveness.ActionTypeWithdrawal, "micropension:"+id, in.LivenessTicket) {
+			return
+		}
+	}
 	// Under-18 withdrawal block: child RSAs cannot withdraw until 18
 	// (fail-closed on missing DOB).
 	blocked, err := d.members.WithdrawalBlocked(id, time.Now().UTC())
@@ -162,9 +220,15 @@ func (d *deps) microWithdraw(w http.ResponseWriter, r *http.Request) {
 	}
 	d.microMu.Lock()
 	err = acct.WithdrawContingent(money.Kobo(in.AmountKobo), time.Now().UTC())
-	var rec micropension.Withdrawal
-	if err == nil && len(acct.Withdrawals) > 0 {
-		rec = acct.Withdrawals[len(acct.Withdrawals)-1]
+	var (
+		rec      micropension.Withdrawal
+		acctCopy micropension.Account
+	)
+	if err == nil {
+		if len(acct.Withdrawals) > 0 {
+			rec = acct.Withdrawals[len(acct.Withdrawals)-1]
+		}
+		acctCopy = *acct // durable snapshot under the lock (Wave 20 Track A)
 	}
 	d.microMu.Unlock()
 	if err != nil {
@@ -184,6 +248,7 @@ func (d *deps) microWithdraw(w http.ResponseWriter, r *http.Request) {
 	}
 	tenant := httpsrv.TenantOf(r)
 	d.persistMicroWithdrawal(r.Context(), tenant, id, rec)
+	d.persistMicroAccount(r.Context(), tenant, id, acctCopy) // Wave 20 Track A
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "micropension.withdrawal.requested",
 		EntityType: "micropension_withdrawal", EntityID: rec.ID,
 		After: map[string]any{"person_id": id, "amount_kobo": int64(rec.Amount),

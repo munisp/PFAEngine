@@ -245,3 +245,7 @@ type staticHubClient struct{}
 func (staticHubClient) PostTransfer(_ context.Context, _ mojaloop.TransferRequest) error {
 	return nil
 }
+
+func (staticHubClient) PostBulkTransfer(_ context.Context, _ mojaloop.BulkTransferRequest) error {
+	return nil
+}

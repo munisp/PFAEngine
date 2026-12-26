@@ -34,10 +34,24 @@ type TransferRequest struct {
 	Currency    string     `json:"-"`
 }
 
+// BulkTransferRequest is the outbound FSPIOP POST /bulkTransfers body
+// (Wave 20): one hub call for the whole batch; per-item fulfil/abort
+// still arrives on the per-transfer callback (PUT /transfers/{id}).
+type BulkTransferRequest struct {
+	BulkTransferID string            `json:"bulkTransferId"`
+	Tenant         string            `json:"-"` // loopback callback scoping (SimHubClient)
+	Items          []TransferRequest `json:"-"`
+}
+
 // HubClient is the outbound hub seam (fail-closed: any non-2xx or
 // transport error is an error; the caller reverses the reserve).
 type HubClient interface {
 	PostTransfer(ctx context.Context, tr TransferRequest) error
+	// PostBulkTransfer sends one POST /bulkTransfers for the batch
+	// (Wave 20). Same fail-closed contract as PostTransfer: any
+	// transport error or non-2xx is an error and the caller reverses
+	// every reserve.
+	PostBulkTransfer(ctx context.Context, br BulkTransferRequest) error
 }
 
 // httpHubClient is the production FSPIOP client.
@@ -116,6 +130,54 @@ func (c *httpHubClient) PostTransfer(ctx context.Context, tr TransferRequest) er
 	return nil
 }
 
+// PostBulkTransfer sends POST {hub}/bulkTransfers (Wave 20) with the
+// FSPIOP bulkTransfers content type. Same fail-closed contract as
+// PostTransfer.
+func (c *httpHubClient) PostBulkTransfer(ctx context.Context, br BulkTransferRequest) error {
+	items := make([]any, 0, len(br.Items))
+	for _, it := range br.Items {
+		var tb transferBody
+		tb.TransferID = it.TransferID
+		tb.PayerFsp = c.dfspID
+		tb.PayeeFsp = "hub"
+		tb.Amount.Amount = it.Amount.Naira()
+		tb.Amount.Currency = it.Currency
+		tb.Payee.PartyIDInfo.PartyIDType = "MSISDN"
+		tb.Payee.PartyIDInfo.PartyIdentifier = it.PayeeMSISDN
+		items = append(items, tb)
+	}
+	body := map[string]any{
+		"bulkTransferId":      br.BulkTransferID,
+		"payerFsp":            c.dfspID,
+		"payeeFsp":            "hub",
+		"individualTransfers": items,
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/bulkTransfers", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	ct := "application/vnd.interoperability.bulkTransfers+json;version=1.0"
+	req.Header.Set("Content-Type", ct)
+	req.Header.Set("Accept", ct)
+	req.Header.Set("FSPIOP-Source", c.dfspID)
+	req.Header.Set("FSPIOP-Destination", "hub")
+	req.Header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("mojaloop: hub POST /bulkTransfers: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("mojaloop: hub POST /bulkTransfers status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+	return nil
+}
+
 // SimHubClient is the deterministic loopback for simulator mode and
 // tests: it accepts the transfer and immediately delivers the
 // COMMITTED + fulfil callback into the engine (synchronously by
@@ -155,6 +217,34 @@ func (s SimHubClient) PostTransfer(ctx context.Context, tr TransferRequest) erro
 		deliver()
 	} else {
 		go deliver()
+	}
+	return nil
+}
+
+// PostBulkTransfer accepts the batch and delivers the per-item
+// COMMITTED + fulfil callbacks (Wave 20) — per-item fulfil/abort is
+// keyed by transferId on the EXISTING callback path, exactly like the
+// production hub. Sync/async mirrors PostTransfer.
+func (s SimHubClient) PostBulkTransfer(ctx context.Context, br BulkTransferRequest) error {
+	if s.Engine == nil {
+		return fmt.Errorf("mojaloop: sim hub client has no engine")
+	}
+	for _, tr := range br.Items {
+		tr := tr
+		deliver := func() {
+			if _, err := s.Engine.MarkState(ctx, tr.Tenant, tr.TransferID, StateCommitted); err != nil {
+				log.Printf("mojaloop: sim bulk callback mark COMMITTED %s: %v", tr.TransferID, err)
+				return
+			}
+			if _, _, err := s.Engine.FulfilCallback(ctx, tr.Tenant, tr.TransferID, SimFulfilment(tr.TransferID)); err != nil {
+				log.Printf("mojaloop: sim bulk callback fulfil %s: %v", tr.TransferID, err)
+			}
+		}
+		if s.Sync {
+			deliver()
+		} else {
+			go deliver()
+		}
 	}
 	return nil
 }

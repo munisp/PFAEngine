@@ -124,13 +124,24 @@ def _champion_window_scores(champion: dict, val: dict):
     comparing recorded metrics across different datasets would be apples
     to oranges (v1 was recorded on the old easy synthetic distribution).
     Returns (auc, probs, champion_threshold)."""
-    model = FraudFusion()
-    model.load_state_dict(torch.load(
+    # from_state_dict infers the champion's tabular width from its
+    # checkpoint. Features are append-only (pfa_ml.features), so when
+    # the champion was trained on an older, narrower encoder it is
+    # scored on the matching PREFIX of the challenger's wider window —
+    # the same window and labels, each model in its native feature
+    # space. Anything else would be apples to oranges.
+    model = FraudFusion.from_state_dict(torch.load(
         Path(champion["path"]) / "fraudfusion.pt", map_location="cpu",
         weights_only=True))
     model.eval()
+    tab = val["tab"]
+    if tab.shape[1] != model.tab_dim:
+        assert tab.shape[1] > model.tab_dim, (
+            "champion expects MORE tabular features than the current "
+            "encoder provides — the append-only contract was broken")
+        tab = tab[:, :model.tab_dim]
     with torch.no_grad():
-        probs = model(torch.as_tensor(val["tab"]),
+        probs = model(torch.as_tensor(tab),
                       torch.as_tensor(val["seq"]),
                       torch.as_tensor(val["emb"])).numpy()
     meta_p = Path(champion["path"]) / "meta.json"

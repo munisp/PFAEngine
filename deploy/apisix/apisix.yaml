@@ -84,6 +84,14 @@ routes:
       - /api/v1/mojaloop/quotes
       - /api/v1/mojaloop/transfers
       - /api/v1/mojaloop/transfers/*
+      # Wave 20: FSPIOP bulk transfers + transaction-requests intake/
+      # callbacks (hub-facing, JWS-verified app-side). The member-facing
+      # /api/v1/mojaloop/transaction-requests* routes stay on the
+      # gateway (authenticated), exactly like the staff status read.
+      - /api/v1/mojaloop/bulkTransfers
+      - /api/v1/mojaloop/bulkTransfers/*
+      - /api/v1/mojaloop/transactionRequests
+      - /api/v1/mojaloop/transactionRequests/*
     methods: [GET, POST, PUT]
     upstream_id: member-svc
     plugins:

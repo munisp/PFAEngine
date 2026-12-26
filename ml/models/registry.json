@@ -143,11 +143,84 @@
           },
           "registered_at": 1798258224,
           "tracking": "file"
+        },
+        {
+          "version": 4,
+          "path": "/mnt/agents/output/PFAEngine/ml/models/fraudfusion/v4",
+          "metrics": {
+            "gnn_val_auc": 0.5848,
+            "fusion_val_auc": 0.9845,
+            "mcmc_threshold": 0.2936,
+            "cost_threshold": 0.0069,
+            "chosen_threshold": 0.2936,
+            "threshold_policy": "max(mcmc_threshold, cost_threshold)",
+            "precision": 0.3758,
+            "recall": 0.9365,
+            "per_archetype_recall": {
+              "A1": {
+                "support": 46,
+                "recall": 0.8043,
+                "wilson95": [
+                  0.6683,
+                  0.8935
+                ]
+              },
+              "A2": {
+                "support": 53,
+                "recall": 0.9434,
+                "wilson95": [
+                  0.8463,
+                  0.9806
+                ]
+              },
+              "A3": {
+                "support": 30,
+                "recall": 1.0,
+                "wilson95": [
+                  0.8865,
+                  1.0
+                ]
+              },
+              "A4": {
+                "support": 30,
+                "recall": 1.0,
+                "wilson95": [
+                  0.8865,
+                  1.0
+                ]
+              },
+              "A5": {
+                "support": 30,
+                "recall": 1.0,
+                "wilson95": [
+                  0.8865,
+                  1.0
+                ]
+              }
+            },
+            "min_archetype_recall": 0.8043,
+            "train_seconds": 23.3,
+            "adversarial_evasion_rate": 0.6743
+          },
+          "meta": {
+            "data_source": "synthetic",
+            "dataset": "e22e35bc0aeef38c787e79cdd9420b259fa0e50ca22f365498708cb1eebfa732",
+            "evasion_by_archetype": {
+              "A1": 0.6364,
+              "A2": 0.5714,
+              "A3": 1.0,
+              "A4": 1.0,
+              "A5": 0.3333,
+              "overall": 0.6743
+            }
+          },
+          "registered_at": 1798261243,
+          "tracking": "file"
         }
       ],
       "stages": {
-        "champion": 3,
-        "archived": 2
+        "champion": 4,
+        "archived": 3
       }
     }
   }

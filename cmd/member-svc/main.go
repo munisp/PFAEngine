@@ -158,9 +158,12 @@ type deps struct {
 	// PPP_CONTINGENT_PCT (nil = engine default 50; see the 40/60-vs-50/50
 	// gazette conflict note on micropension.ContingentPct — ops must
 	// confirm). microRepo persists the 24h contingent-withdrawal payout
-	// SLA rows (nil unless DATABASE_URL is set).
+	// SLA rows (nil unless DATABASE_URL is set). microAcctRepo persists
+	// the whole PPP account row (Wave 20 Track A; nil unless DATABASE_URL
+	// is set) — write-through on account mutation, DB-wins boot restore.
 	microSplitPct *int
 	microRepo     *store.MicropensionRepo
+	microAcctRepo micropension.MicroRepo
 	// Tranche 15a: MPG (₦52,500 minimum pension guarantee, PRA s.84) +
 	// PPF contribution ledger. mpgRepo is nil unless DATABASE_URL is set;
 	// mpgAssess caches assessments for the in-memory read path.
@@ -233,12 +236,23 @@ type deps struct {
 	blob blobstore.Store
 	// Gap 9: liveness engine (wired by the liveness feature; see
 	// cmd/member-svc/liveness.go).
-	liveness   *liveness.Engine
-	branch     *branch.Engine
-	disclosure *disclosure.Registry
-	news       *news.Engine
-	funds      *funds.Registry
-	tenants    *tenancy.Registry
+	liveness *liveness.Engine
+	// Wave 20 (Track B): liveness action-PAIRING for high-assurance flows
+	// (challenge bound to action_type+action_ref; single-use HMAC ticket
+	// unlocks exactly that action — see internal/liveness/pairing.go and
+	// docs/LIVENESS.md). The pairing engine is always constructed; a nil
+	// LIVENESS_PAIRING_KEY makes issue/verify fail CLOSED.
+	livenessPairing *liveness.Pairing
+	// livenessRequiredAboveKobo is the integer-kobo amount at or above
+	// which money movement requires a pairing ticket
+	// (LIVENESS_REQUIRED_ABOVE_KOBO; <=0 falls back to the ₦1m default —
+	// see livenessPairingThresholdKobo).
+	livenessRequiredAboveKobo int64
+	branch                    *branch.Engine
+	disclosure                *disclosure.Registry
+	news                      *news.Engine
+	funds                     *funds.Registry
+	tenants                   *tenancy.Registry
 	// Tranche 22: next-generation eKYC/KYB. ekycIntel is the fail-closed
 	// client for the kyc-service sidecar (KYC_SERVICE_URL; nil-safe when
 	// unset — sessions then route to manual review).
@@ -378,6 +392,9 @@ func main() {
 	// --- Wave 13 Track B: PPP + child RSA ---
 	var microRepo *store.MicropensionRepo
 	// --- end Wave 13 Track B ---
+	// --- Wave 20 Track A: durable PPP account registry ---
+	var microAcctRepo micropension.MicroRepo
+	// --- end Wave 20 Track A ---
 	// --- Wave 13 Track E: migration + benefits SLA ---
 	var migRepo *store.MigrationRepo
 	// --- end Wave 13 Track E ---
@@ -422,6 +439,9 @@ func main() {
 		// --- Wave 13 Track B: PPP + child RSA ---
 		microRepo = store.NewMicropensionRepo(db)
 		// --- end Wave 13 Track B ---
+		// --- Wave 20 Track A: durable PPP account registry ---
+		microAcctRepo = store.NewMicroRepo(db)
+		// --- end Wave 20 Track A ---
 		// Wave 6: audit hash chain writes through to the durable WORM
 		// audit_event table (fork-safe per-tenant serialization).
 		audit.OnError = func(err error) { log.Printf("member-svc: audit write-through: %v", err) }
@@ -479,8 +499,10 @@ func main() {
 		onbPayloads: map[string]onboardPayload{},
 		micro:       map[string]*micropension.Account{},
 		// --- Wave 13 Track B: PPP + child RSA ---
-		microSplitPct:  microSplitPct,
-		microRepo:      microRepo,
+		microSplitPct: microSplitPct,
+		microRepo:     microRepo,
+		// --- Wave 20 Track A: durable PPP account registry ---
+		microAcctRepo:  microAcctRepo,
 		mpgEngine:      mpgEngine,
 		mpgRepo:        mpgRepo,
 		pencare:        pencare.NewEngine(mpgEngine.Floor().Minimum),
@@ -568,6 +590,15 @@ func main() {
 	}
 	d.ekyc.SetLiveness(d.liveness)
 	d.ekyc.SetRequireChallenge(strings.EqualFold(httpsrv.Getenv("EKYC_REQUIRE_CHALLENGE", ""), "true"))
+
+	// Wave 20 (Track B): liveness action-pairing. The engine is ALWAYS
+	// constructed; when LIVENESS_PAIRING_KEY is unset every ticket issue /
+	// verify fails CLOSED (enforcement call-sites answer 503), never pass.
+	d.livenessPairing = liveness.NewPairing(liveness.PairingKeyFromEnv(), liveness.TicketTTLFromEnv())
+	d.livenessRequiredAboveKobo = liveness.RequiredAboveKoboFromEnv()
+	if len(liveness.PairingKeyFromEnv()) == 0 {
+		log.Printf("member-svc: liveness: LIVENESS_PAIRING_KEY unset — pairing-enforced flows fail closed (503) until configured")
+	}
 
 	// Wave 10 (Track C): PenCom photo validation for the "I Am Alive"
 	// exercise rides the PenCas channel (internal/pencomrails
@@ -707,11 +738,32 @@ func main() {
 	}
 	// --- end Wave 15 Track C: ISPO ---
 
+	// --- Wave 20 Track A: PPP account boot restore ---
+	// The PPP accounts are durable (micropension_account, Wave 20 Track A
+	// write-through): restore them DB-wins per tenant on boot — mirroring
+	// the agents/instant repo-backed pattern — BEFORE the withdrawal
+	// restore below so the durable SLA register overlays the restored
+	// accounts (micropension.RestoreAccounts semantics).
+	if microAcctRepo != nil {
+		for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+			if t = strings.TrimSpace(t); t == "" {
+				continue
+			}
+			if err := d.restoreMicroAccounts(context.Background(), t); err != nil {
+				log.Printf("member-svc: micropension account restore %s: %v", t, err)
+			}
+		}
+		log.Printf("member-svc: PPP accounts persist to Postgres (micropension_account)")
+	} else {
+		log.Printf("member-svc: DATABASE_URL unset — PPP accounts are in-memory only (state evaporates on restart)")
+	}
+	// --- end Wave 20 Track A: PPP account boot restore ---
+
 	// --- Wave 14 Track B: PPP withdrawal SLA boot restore ---
-	// The PPP accounts are in-memory (balances re-materialise on member
-	// activity), but the 24-hour contingent-withdrawal payout SLA register
-	// is durable (micropension_withdrawal, Wave 13 Track B write-through).
-	// Restore it DB-wins per tenant on boot — mirroring the agents/instant
+	// The PPP accounts restore above (Wave 20 Track A); the 24-hour
+	// contingent-withdrawal payout SLA register is separately durable
+	// (micropension_withdrawal, Wave 13 Track B write-through). Restore
+	// it DB-wins per tenant on boot — mirroring the agents/instant
 	// repo-backed pattern below — so the SLA report
 	// (/api/v1/micropension/sla-report) survives restarts.
 	if microRepo != nil {
@@ -1330,6 +1382,11 @@ var apiRoutes = []routeEntry{
 	// Gap 9: challenge-response (active) liveness
 	{"POST", "/api/v1/ekyc/sessions/{id}/challenge", func(d *deps) http.HandlerFunc { return d.ekycIssueChallenge }},
 	{"POST", "/api/v1/ekyc/sessions/{id}/challenge/respond", func(d *deps) http.HandlerFunc { return d.ekycRespondChallenge }},
+	// Wave 20 (Track B): action-PAIRED liveness for high-assurance flows —
+	// issue a challenge bound to action_type+action_ref, then complete it
+	// for a single-use pairing ticket (docs/LIVENESS.md).
+	{"POST", "/api/v1/liveness/challenges", func(d *deps) http.HandlerFunc { return d.livenessIssueForAction }},
+	{"POST", "/api/v1/liveness/verify", func(d *deps) http.HandlerFunc { return d.livenessVerifyPairing }},
 	{"POST", "/api/v1/ekyc/sessions/{id}/decide", func(d *deps) http.HandlerFunc { return d.ekycDecide }},
 	{"POST", "/api/v1/ekyc/sessions/{id}/override", func(d *deps) http.HandlerFunc { return d.ekycOverride }},
 	{"GET", "/api/v1/ekyc/health", func(d *deps) http.HandlerFunc { return d.ekycHealth }},
@@ -1588,6 +1645,18 @@ var apiRoutes = []routeEntry{
 	{"GET", "/api/v1/mojaloop/transfers/{id}", func(d *deps) http.HandlerFunc { return d.mojaloopTransferStatus }},
 	{"POST", "/api/v1/benefits/{id}/mojaloop-payout", func(d *deps) http.HandlerFunc { return d.mojaloopBenefitPayout }},
 	// --- end Wave 18 ---
+	// --- Wave 20: FSPIOP bulk transfers + transaction-requests
+	// (routes_mojaloop_bulk.go). Hub-facing: public mount, JWS-seam-
+	// verified in the handler. Member-facing: authenticated, member
+	// acts on their OWN RSA (OwnsRSA), staff list-all.
+	{"POST", "/api/v1/mojaloop/bulkTransfers", func(d *deps) http.HandlerFunc { return d.mojaloopReceiveBulkTransfer }},
+	{"PUT", "/api/v1/mojaloop/bulkTransfers/{id}", func(d *deps) http.HandlerFunc { return d.mojaloopBulkCallback }},
+	{"POST", "/api/v1/mojaloop/transactionRequests", func(d *deps) http.HandlerFunc { return d.mojaloopTxnRequestReceive }},
+	{"PUT", "/api/v1/mojaloop/transactionRequests/{id}", func(d *deps) http.HandlerFunc { return d.mojaloopTxnRequestCallback }},
+	{"GET", "/api/v1/mojaloop/transaction-requests", func(d *deps) http.HandlerFunc { return d.mojaloopListTxnRequests }},
+	{"POST", "/api/v1/mojaloop/transaction-requests/{id}/approve", func(d *deps) http.HandlerFunc { return d.mojaloopApproveTxnRequest }},
+	{"POST", "/api/v1/mojaloop/transaction-requests/{id}/decline", func(d *deps) http.HandlerFunc { return d.mojaloopDeclineTxnRequest }},
+	// --- end Wave 20 ---
 }
 
 // Routes returns the registered route table as "METHOD /path" strings for
@@ -1626,11 +1695,20 @@ func memberPublicPath(r *http.Request) bool {
 			return true
 		}
 	case http.MethodPost:
-		if r.URL.Path == "/api/v1/mojaloop/quotes" || r.URL.Path == "/api/v1/mojaloop/transfers" {
+		switch r.URL.Path {
+		case "/api/v1/mojaloop/quotes",
+			"/api/v1/mojaloop/transfers",
+			// Wave 20: hub-facing batch + request-to-pay intake (JWS-
+			// verified in the handler). The member-facing
+			// /transaction-requests* routes stay AUTHENTICATED.
+			"/api/v1/mojaloop/bulkTransfers",
+			"/api/v1/mojaloop/transactionRequests":
 			return true
 		}
 	case http.MethodPut:
-		if strings.HasPrefix(r.URL.Path, "/api/v1/mojaloop/transfers/") {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/mojaloop/transfers/") ||
+			strings.HasPrefix(r.URL.Path, "/api/v1/mojaloop/bulkTransfers/") ||
+			strings.HasPrefix(r.URL.Path, "/api/v1/mojaloop/transactionRequests/") {
 			return true
 		}
 	}

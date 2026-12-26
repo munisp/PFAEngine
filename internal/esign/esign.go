@@ -124,8 +124,15 @@ type Session struct {
 	SignerIP        string     `json:"signer_ip,omitempty"`
 	SignerDeviceID  string     `json:"signer_device_id,omitempty"`
 	SignerUserAgent string     `json:"signer_user_agent,omitempty"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
+	// RequireLiveness (Wave 20) marks a high-assurance ceremony: signing
+	// additionally demands a valid liveness pairing ticket bound to this
+	// session (action_type "esign", action_ref = session id). Enforced by
+	// the member-svc sign route against internal/liveness.Pairing;
+	// persisted (db/migrations/0040_esign_require_liveness.sql) so a
+	// restart can never silently downgrade the requirement.
+	RequireLiveness bool      `json:"require_liveness,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // Freeze is one row of the executed-document freeze ledger. Rows form a
@@ -297,6 +304,10 @@ type NewSessionInput struct {
 	// engine resolves the destination via the wired PhoneResolver (member
 	// prefs/contact record) and fails CLOSED when none is resolvable.
 	Phone string
+	// RequireLiveness (Wave 20) marks the ceremony high-assurance: signing
+	// requires a liveness pairing ticket bound to the session (enforced in
+	// the member-svc route; persisted with the session).
+	RequireLiveness bool
 }
 
 // NewSession opens an OTP-gated signing session: the agreement hash is
@@ -337,15 +348,16 @@ func (e *Engine) NewSession(ctx context.Context, in NewSessionInput) (Session, e
 	e.ensureRestoredLocked(in.TenantID)
 	e.seq++
 	s := &Session{
-		TenantID:      in.TenantID,
-		ID:            fmt.Sprintf("esn-%06d", e.seq),
-		SubjectType:   in.SubjectType,
-		SubjectID:     in.SubjectID,
-		DocumentID:    in.DocumentID,
-		AgreementHash: agreementHash,
-		Status:        StatusPending,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		TenantID:        in.TenantID,
+		ID:              fmt.Sprintf("esn-%06d", e.seq),
+		SubjectType:     in.SubjectType,
+		SubjectID:       in.SubjectID,
+		DocumentID:      in.DocumentID,
+		AgreementHash:   agreementHash,
+		Status:          StatusPending,
+		RequireLiveness: in.RequireLiveness,
+		CreatedAt:       now,
+		UpdatedAt:       now,
 	}
 	e.sessions[s.ID] = s
 	out := *s
@@ -368,6 +380,7 @@ func (e *Engine) NewSession(ctx context.Context, in NewSessionInput) (Session, e
 				"subject_type": string(s.SubjectType), "subject_id": s.SubjectID,
 				"document_id": s.DocumentID, "agreement_hash": s.AgreementHash,
 				"status": string(s.Status), "status_reason": s.StatusReason,
+				"require_liveness": s.RequireLiveness,
 			},
 		})
 		e.saveSession(out)
@@ -443,7 +456,7 @@ func (e *Engine) NewSession(ctx context.Context, in NewSessionInput) (Session, e
 		After: map[string]any{
 			"subject_type": string(s.SubjectType), "subject_id": s.SubjectID,
 			"document_id": s.DocumentID, "agreement_hash": s.AgreementHash,
-			"status": string(s.Status),
+			"status": string(s.Status), "require_liveness": s.RequireLiveness,
 		},
 	})
 	e.appendAudit(audit.Record{

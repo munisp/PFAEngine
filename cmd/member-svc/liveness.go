@@ -11,6 +11,7 @@ package main
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/ekyc"
@@ -55,6 +56,174 @@ func (d *deps) ekycIssueChallenge(w http.ResponseWriter, r *http.Request) {
 			After: map[string]any{"challenge_id": v.ID, "actions": len(v.Actions), "expires_at": v.ExpiresAt}})
 	}
 	httpsrv.WriteJSON(w, 201, v)
+}
+
+// ---------------------------------------------------------------------------
+// Wave 20 (Track B): action-paired liveness for high-assurance flows.
+// A challenge issued here is BOUND to action_type+action_ref; completing it
+// with a PASSED verdict mints a single-use pairing ticket that unlocks
+// exactly that action (e.g. a micropension withdrawal at/above the pairing
+// threshold, or a require_liveness e-sign ceremony). Fail-closed
+// throughout: no engine/pairing -> 503; a missing HMAC key
+// (LIVENESS_PAIRING_KEY) fails ticket issuance closed -> 503.
+// ---------------------------------------------------------------------------
+
+// livenessChallengeView is the wire shape for an action-bound challenge;
+// internal state (Used) never leaks.
+func livenessChallengeView(c liveness.Challenge) map[string]any {
+	return map[string]any{
+		"id":           c.ID,
+		"session_id":   c.SessionID,
+		"actions":      c.Actions,
+		"nonce":        c.Nonce,
+		"expires_at":   c.ExpiresAt,
+		"action_type":  c.ActionType,
+		"action_ref":   c.ActionRef,
+		"binding_hash": c.BindingHash,
+	}
+}
+
+// livenessIssueForAction handles POST /api/v1/liveness/challenges — issue
+// a randomized, nonce-bound challenge bound to one business action
+// (action_type + action_ref). The client performs the actions live and
+// completes via /api/v1/liveness/verify to receive the pairing ticket.
+func (d *deps) livenessIssueForAction(w http.ResponseWriter, r *http.Request) {
+	if d.liveness == nil {
+		httpsrv.WriteError(w, http.StatusServiceUnavailable, "LIVENESS_UNCONFIGURED", errLivenessUnconfigured)
+		return
+	}
+	var in struct {
+		SessionID  string `json:"session_id"`
+		ActionType string `json:"action_type"`
+		ActionRef  string `json:"action_ref"`
+	}
+	if err := decode(r, &in); err != nil {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
+		return
+	}
+	in.SessionID = strings.TrimSpace(in.SessionID)
+	in.ActionType = strings.TrimSpace(in.ActionType)
+	in.ActionRef = strings.TrimSpace(in.ActionRef)
+	if in.SessionID == "" || in.ActionType == "" || in.ActionRef == "" {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST",
+			errors.New("session_id, action_type and action_ref are required"))
+		return
+	}
+	c, err := d.liveness.IssueForAction(httpsrv.TenantOf(r), in.SessionID, in.ActionType, in.ActionRef)
+	if err != nil {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
+		return
+	}
+	if d.audit != nil {
+		d.audit.Append(audit.Record{TenantID: httpsrv.TenantOf(r), Actor: actorOf(r),
+			Action: "liveness.challenge_issued", EntityType: "liveness.challenge", EntityID: c.ID,
+			After: map[string]any{"session_id": c.SessionID, "action_type": c.ActionType,
+				"action_ref": c.ActionRef, "actions": len(c.Actions), "expires_at": c.ExpiresAt}})
+	}
+	httpsrv.WriteJSON(w, http.StatusCreated, livenessChallengeView(c))
+}
+
+// livenessVerifyPairing handles POST /api/v1/liveness/verify — complete an
+// action-bound challenge (nonce-bound, single-use, expiry-enforced) and,
+// on a PASSED verdict, mint the single-use pairing ticket. When the
+// challenge carries no binding the plain verdict is returned without a
+// ticket. Ticket issuance with no HMAC key configured fails CLOSED (503)
+// — a bound ceremony never silently degrades to an unticketed pass.
+func (d *deps) livenessVerifyPairing(w http.ResponseWriter, r *http.Request) {
+	if d.liveness == nil || d.livenessPairing == nil {
+		httpsrv.WriteError(w, http.StatusServiceUnavailable, "LIVENESS_UNCONFIGURED", errLivenessUnconfigured)
+		return
+	}
+	var in struct {
+		ChallengeID string                  `json:"challenge_id"`
+		Nonce       string                  `json:"nonce"`
+		Results     []liveness.ActionResult `json:"results"`
+	}
+	if err := decode(r, &in); err != nil {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
+		return
+	}
+	if in.ChallengeID == "" || in.Nonce == "" {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", errors.New("challenge_id and nonce are required"))
+		return
+	}
+	v, c, err := d.liveness.RespondDetailed(in.ChallengeID, in.Nonce, in.Results)
+	if err != nil {
+		ekycChallengeError(w, err)
+		return
+	}
+	resp := map[string]any{"verdict": v}
+	if c.BindingHash != "" && v.Passed {
+		ticket, expiresAt, err := d.livenessPairing.IssueTicket(c, v)
+		if err != nil {
+			// Fail-closed: the verdict consumed the challenge; without a
+			// ticket the paired action cannot proceed either — the client
+			// re-issues the challenge once the key is configured.
+			httpsrv.WriteError(w, http.StatusServiceUnavailable, "LIVENESS_PAIRING_UNCONFIGURED", err)
+			return
+		}
+		resp["pairing_ticket"] = ticket
+		resp["ticket_expires_at"] = expiresAt
+		if d.audit != nil {
+			d.audit.Append(audit.Record{TenantID: httpsrv.TenantOf(r), Actor: actorOf(r),
+				Action: "liveness.pairing.issued", EntityType: c.ActionType, EntityID: c.ActionRef,
+				After: map[string]any{"challenge_id": c.ID, "action_type": c.ActionType,
+					"action_ref": c.ActionRef, "expires_at": expiresAt}})
+		}
+	}
+	httpsrv.WriteJSON(w, http.StatusOK, resp)
+}
+
+// livenessPairingThresholdKobo is the amount (integer kobo) at or above
+// which money movement requires a pairing ticket. A non-positive override
+// falls back to the ₦1,000,000 default (fail-safe: a misconfigured zero
+// can never switch the control OFF for large amounts).
+func (d *deps) livenessPairingThresholdKobo() int64 {
+	if d.livenessRequiredAboveKobo <= 0 {
+		return liveness.DefaultRequiredAboveKobo
+	}
+	return d.livenessRequiredAboveKobo
+}
+
+// requireLivenessPairing enforces a valid single-use pairing ticket for
+// the action tuple (action_type, action_ref). It audits
+// liveness.pairing.verified / liveness.pairing.rejected — never the ticket
+// material — and writes the HTTP error on failure. Returns false when the
+// request must stop. Fail-closed: no pairing engine or no HMAC key
+// configured -> 503; absent/invalid ticket -> 403 LIVENESS_PAIRING_REQUIRED.
+func (d *deps) requireLivenessPairing(w http.ResponseWriter, r *http.Request, actionType, actionRef, ticket string) bool {
+	tenant, actor := httpsrv.TenantOf(r), actorOf(r)
+	reject := func(reason string, err error, keyUnset bool) bool {
+		if d.audit != nil {
+			d.audit.Append(audit.Record{TenantID: tenant, Actor: actor,
+				Action: "liveness.pairing.rejected", EntityType: actionType, EntityID: actionRef,
+				After: map[string]any{"action_type": actionType, "action_ref": actionRef, "reason": reason}})
+		}
+		if keyUnset {
+			httpsrv.WriteError(w, http.StatusServiceUnavailable, "LIVENESS_PAIRING_UNCONFIGURED", err)
+		} else {
+			httpsrv.WriteError(w, http.StatusForbidden, "LIVENESS_PAIRING_REQUIRED", err)
+		}
+		return false
+	}
+	if d.livenessPairing == nil {
+		return reject("pairing_unconfigured", errLivenessUnconfigured, true)
+	}
+	ticket = strings.TrimSpace(ticket)
+	if ticket == "" {
+		return reject("ticket_absent",
+			errors.New("a valid liveness pairing ticket is required for this action"), false)
+	}
+	if err := d.livenessPairing.VerifyTicket(actionType, actionRef, ticket); err != nil {
+		keyUnset := errors.Is(err, liveness.ErrPairingKeyUnset)
+		return reject("ticket_invalid", err, keyUnset)
+	}
+	if d.audit != nil {
+		d.audit.Append(audit.Record{TenantID: tenant, Actor: actor,
+			Action: "liveness.pairing.verified", EntityType: actionType, EntityID: actionRef,
+			After: map[string]any{"action_type": actionType, "action_ref": actionRef}})
+	}
+	return true
 }
 
 // POST /api/v1/ekyc/sessions/{id}/challenge/respond — submit per-action

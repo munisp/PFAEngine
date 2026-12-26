@@ -208,10 +208,11 @@ def load_champion(reg: Registry | None = None) -> bool:
     if rec is None:
         return False
     path = rec["path"]
-    model = FraudFusion()
-    model.load_state_dict(torch.load(f"{path}/fraudfusion.pt",
-                                     map_location="cpu",
-                                     weights_only=True))
+    # from_state_dict infers the tabular width from the checkpoint so a
+    # champion trained on an older (narrower) encoder still loads after
+    # the feature set grows (append-only contract, pfa_ml.features).
+    model = FraudFusion.from_state_dict(torch.load(
+        f"{path}/fraudfusion.pt", map_location="cpu", weights_only=True))
     model.eval()
     meta = json.loads(open(f"{path}/meta.json").read())
     with _lock:

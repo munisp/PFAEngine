@@ -52,6 +52,15 @@ const (
 	TopicMojaloopTransferCommitted = "mojaloop.transfer.committed"
 	TopicMojaloopTransferSettled   = "mojaloop.transfer.settled"
 	TopicMojaloopTransferReversed  = "mojaloop.transfer.reversed"
+	// TopicMojaloopBulkCommitted fires when a /bulkTransfers batch
+	// commits (IN: every item posted; OUT: every reserve handed to the
+	// hub); the txn-request topics cover the request-to-pay lifecycle
+	// (received → approved → payout, or declined). Payloads carry IDs
+	// and kobo amounts only (Wave 20, docs/MOJALOOP.md).
+	TopicMojaloopBulkCommitted      = "mojaloop.bulk.committed"
+	TopicMojaloopTxnRequestReceived = "mojaloop.txn_request.received"
+	TopicMojaloopTxnRequestApproved = "mojaloop.txn_request.approved"
+	TopicMojaloopTxnRequestDeclined = "mojaloop.txn_request.declined"
 )
 
 // Publisher is the minimal publish surface engines take via their SetBus

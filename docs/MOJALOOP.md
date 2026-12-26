@@ -85,8 +85,12 @@ transfer semantics.
 | PUT /transfers/{id} (payer callback) | **Implemented** | COMMITTED→SETTLED / ABORTED→REVERSED, idempotent |
 | GET /transfers/{id} (status) | **Implemented** | staff read |
 | JWS request signing (FSPIOP-Signature, Ed25519) | **Implemented (seam)** | fail-closed in hub mode; bypassed (loud log) in simulator mode |
-| Bulk transfers | **Deferred** | per-transfer flow covers current volumes; batching is a throughput optimisation, not a correctness gap |
-| Transaction-requests service (payee-initiated pull) | **Deferred** | no product flow initiates pull payments; receive/payout cover push |
+| POST /bulkTransfers (payee receive) | **Implemented (Wave 20)** | ALL-OR-NOTHING: every item validated before the first posting; items post through the SAME ledger path (Dr mojaloop-hub-clearing / Cr member-rsa, ref `mojaloop:in:{transferId}`); idempotent by bulkTransferId (identical replay → DUPLICATE; different content or an individually-posted item transferId → 409); individualTransferResults reported back |
+| PUT /bulkTransfers/{id} (callback) | **Implemented (Wave 20)** | per-item outcomes applied through the existing per-transfer transitions (idempotent) |
+| Bulk payout (staff batch) | **Implemented (Wave 20)** | validates all, reserves all (ref `mojaloop:out:{transferId}` per item), ONE hub call; fail-closed reversal of every reserve on hub failure; per-item fulfil/abort via the existing PUT /transfers/{id} callback |
+| POST /transactionRequests (request-to-pay) | **Implemented (Wave 20)** | inbound request records PENDING after the payer RSA validates ACTIVE; idempotent by transactionRequestId; member routes list/approve/decline (OwnsRSA; staff list-all) |
+| PUT /transactionRequests/{id} (callback) | **Implemented (Wave 20)** | REJECTED declines a PENDING request (idempotent); other states acknowledged |
+| Member approve / decline | **Implemented (Wave 20)** | approve converts into an outbound payout through the existing payer path (fail-closed: hub unreachable → reserve reversed, request stays PENDING); APPROVED/DECLINED are both terminal (WORM) |
 | Consent / OIDC account-linking (ALS) | **Deferred** | requires the hub's auth service + customer-consent UX; onboarding scope for a later wave |
 | Interledger condition generation (payer) | **Deferred** | our payout flow accepts the hub callback's fulfil; full ILP quoting lands with the transaction-requests work |
 
@@ -115,6 +119,15 @@ transfer semantics.
   carry NULL: `Engine.Restore` falls back to the in-memory condition for
   those legacy rows (DB-wins is preserved for any row that has a persisted
   condition).
+- **Bulk + transaction-request persistence (Wave 20)**:
+  db/migrations/0039_mojaloop_bulk.sql adds the nullable
+  `bulk_transfer_id` anchor to `mojaloop_transfer` plus the `mojaloop_bulk`
+  batch table (tenant+bulkTransferId PK, item_count, content-hash replay
+  contract, COMMITTED terminal WORM) and the `mojaloop_txn_request` table
+  (tenant+txnRequestId PK, PENDING→APPROVED|DECLINED, both terminal WORM;
+  APPROVED links the payout `transfer_id`). `Engine.Restore` rehydrates
+  both with the same DB-wins-per-record semantics, so a replayed bulk or
+  a pending request survives restarts.
 
 ## Security model
 

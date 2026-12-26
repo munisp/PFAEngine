@@ -65,6 +65,104 @@ func (e *Engine) Quote(ctx context.Context, tenant string, q QuoteRequest) (Quot
 	}, nil
 }
 
+// validateIncoming runs the fail-closed validation half of the
+// payee-side receive (currency NGN, positive kobo, fulfil/condition
+// seam, payee RSA resolves ACTIVE) and pre-opens the ledger accounts.
+// ReceiveBulkTransfer runs this for EVERY item before any posting so a
+// batch is all-or-nothing.
+func (e *Engine) validateIncoming(ctx context.Context, tenant string, in IncomingTransfer) (Party, error) {
+	if in.TransferID == "" {
+		return Party{}, fmt.Errorf("%w: transferId required", ErrInvalidAmount)
+	}
+	if in.Currency != "NGN" {
+		return Party{}, fmt.Errorf("%w: %s", ErrUnsupportedCurrency, in.Currency)
+	}
+	if in.Amount <= 0 {
+		return Party{}, ErrInvalidAmount
+	}
+	// Fulfil/condition seam (permissive in simulator mode; hub mode
+	// requires a condition and a matching fulfilment to commit).
+	if err := e.fulfiller.Verify(ctx, in.Condition, in.Fulfilment); err != nil {
+		return Party{}, err
+	}
+	if e.resolver == nil {
+		return Party{}, fmt.Errorf("%w: party resolver seam not wired", ErrPartyNotFound)
+	}
+	party, err := e.resolver.ResolveRSA(ctx, tenant, in.PayeeRSA)
+	if err != nil {
+		return Party{}, err
+	}
+	if !party.Active {
+		return Party{}, fmt.Errorf("%w: RSA %s is not ACTIVE", ErrPartyNotFound, in.PayeeRSA)
+	}
+	if err := e.OpenHubAccounts(tenant); err != nil {
+		return Party{}, err
+	}
+	if err := e.openMemberAccount(tenant, party.MemberID); err != nil {
+		return Party{}, err
+	}
+	return party, nil
+}
+
+// commitInbound records the transfer (RECEIVED), posts Dr
+// mojaloop-hub-clearing:{dfsp} / Cr member-rsa:{member} under ref
+// mojaloop:in:{transferId} (journal ref-scan guarded), transitions
+// RECEIVED→COMMITTED and emits audit + bus + async fraud-feature hook.
+// bulkTransferID is "" for a single transfer.
+func (e *Engine) commitInbound(tenant string, in IncomingTransfer, party Party, bulkTransferID string) (Transfer, error) {
+	t, _, _ := e.upsert(tenant, in.TransferID, func(t *Transfer) {
+		if t.TransferID == "" {
+			*t = Transfer{
+				TenantID: tenant, TransferID: in.TransferID,
+				Direction: DirectionIn, State: StateReceived,
+				RSAPIN: in.PayeeRSA, Amount: in.Amount, Currency: in.Currency,
+				Counterparty: in.PayerMSISDN, Condition: in.Condition,
+				Fulfil:         in.Fulfilment, // Wave 19: persisted (ilp_fulfil)
+				BulkTransferID: bulkTransferID,
+				CreatedAt:      time.Now().UTC(),
+			}
+		}
+		t.UpdatedAt = time.Now().UTC()
+	})
+	if t.Direction != DirectionIn {
+		return Transfer{}, fmt.Errorf("%w: %s already exists as %s", ErrDirection, in.TransferID, t.Direction)
+	}
+
+	ref := t.LedgerRef()
+	if !e.posted(ref) {
+		if _, err := e.ledger.Post(tenant, "mojaloop inbound transfer "+in.TransferID, ref, []ledger.Posting{
+			{AccountID: ClearingAccount(e.cfg.DFSPID), Debit: in.Amount},
+			{AccountID: MemberAccount(party.MemberID), Credit: in.Amount},
+		}); err != nil {
+			return Transfer{}, fmt.Errorf("mojaloop: inbound post: %w", err)
+		}
+	}
+	t, err := e.transition(tenant, in.TransferID, StateReceived, StateCommitted)
+	if err != nil {
+		return Transfer{}, err
+	}
+	e.audit(AuditEvent{
+		TenantID: tenant, Actor: "mojaloop", Action: "mojaloop.transfer_committed",
+		EntityType: "mojaloop_transfer", EntityID: in.TransferID,
+		After: map[string]any{
+			"direction": string(DirectionIn), "rsa_pin": t.RSAPIN,
+			"amount_kobo": int64(t.Amount), "currency": t.Currency,
+			"counterparty": t.Counterparty, "ledger_ref": ref,
+			"bulk_transfer_id": bulkTransferID,
+		},
+	})
+	e.publish(events.TopicMojaloopTransferCommitted, tenant, in.TransferID, map[string]any{
+		"transfer_id": in.TransferID, "direction": string(DirectionIn),
+		"rsa_pin": t.RSAPIN, "amount_kobo": int64(t.Amount), "ledger_ref": ref,
+		"bulk_transfer_id": bulkTransferID,
+	})
+	e.emitFeature(FeatureEvent{
+		TenantID: tenant, MemberID: party.MemberID, TransferID: in.TransferID,
+		Direction: DirectionIn, Channel: "MOJALOOP", Amount: in.Amount, At: time.Now().UTC(),
+	})
+	return t, nil
+}
+
 // ReceiveTransfer is the payee-side money path (POST /transfers from
 // the hub). IDEMPOTENT by transferId: a replay returns the stored
 // transfer with ResultDuplicate and NEVER double-posts.
@@ -91,75 +189,14 @@ func (e *Engine) ReceiveTransfer(ctx context.Context, tenant string, in Incoming
 			return t, ResultDuplicate, nil
 		}
 	}
-	// Fulfil/condition seam (permissive in simulator mode; hub mode
-	// requires a condition and a matching fulfilment to commit).
-	if err := e.fulfiller.Verify(ctx, in.Condition, in.Fulfilment); err != nil {
-		return Transfer{}, "", err
-	}
-	if e.resolver == nil {
-		return Transfer{}, "", fmt.Errorf("%w: party resolver seam not wired", ErrPartyNotFound)
-	}
-	party, err := e.resolver.ResolveRSA(ctx, tenant, in.PayeeRSA)
+	party, err := e.validateIncoming(ctx, tenant, in)
 	if err != nil {
 		return Transfer{}, "", err
 	}
-	if !party.Active {
-		return Transfer{}, "", fmt.Errorf("%w: RSA %s is not ACTIVE", ErrPartyNotFound, in.PayeeRSA)
-	}
-	if err := e.OpenHubAccounts(tenant); err != nil {
-		return Transfer{}, "", err
-	}
-	if err := e.openMemberAccount(tenant, party.MemberID); err != nil {
-		return Transfer{}, "", err
-	}
-
-	t, _, _ := e.upsert(tenant, in.TransferID, func(t *Transfer) {
-		if t.TransferID == "" {
-			*t = Transfer{
-				TenantID: tenant, TransferID: in.TransferID,
-				Direction: DirectionIn, State: StateReceived,
-				RSAPIN: in.PayeeRSA, Amount: in.Amount, Currency: in.Currency,
-				Counterparty: in.PayerMSISDN, Condition: in.Condition,
-				Fulfil:    in.Fulfilment, // Wave 19: persisted (ilp_fulfil)
-				CreatedAt: time.Now().UTC(),
-			}
-		}
-		t.UpdatedAt = time.Now().UTC()
-	})
-	if t.Direction != DirectionIn {
-		return Transfer{}, "", fmt.Errorf("%w: %s already exists as %s", ErrDirection, in.TransferID, t.Direction)
-	}
-
-	ref := t.LedgerRef()
-	if !e.posted(ref) {
-		if _, err := e.ledger.Post(tenant, "mojaloop inbound transfer "+in.TransferID, ref, []ledger.Posting{
-			{AccountID: ClearingAccount(e.cfg.DFSPID), Debit: in.Amount},
-			{AccountID: MemberAccount(party.MemberID), Credit: in.Amount},
-		}); err != nil {
-			return Transfer{}, "", fmt.Errorf("mojaloop: inbound post: %w", err)
-		}
-	}
-	t, err = e.transition(tenant, in.TransferID, StateReceived, StateCommitted)
+	t, err := e.commitInbound(tenant, in, party, "")
 	if err != nil {
 		return Transfer{}, "", err
 	}
-	e.audit(AuditEvent{
-		TenantID: tenant, Actor: "mojaloop", Action: "mojaloop.transfer_committed",
-		EntityType: "mojaloop_transfer", EntityID: in.TransferID,
-		After: map[string]any{
-			"direction": string(DirectionIn), "rsa_pin": t.RSAPIN,
-			"amount_kobo": int64(t.Amount), "currency": t.Currency,
-			"counterparty": t.Counterparty, "ledger_ref": ref,
-		},
-	})
-	e.publish(events.TopicMojaloopTransferCommitted, tenant, in.TransferID, map[string]any{
-		"transfer_id": in.TransferID, "direction": string(DirectionIn),
-		"rsa_pin": t.RSAPIN, "amount_kobo": int64(t.Amount), "ledger_ref": ref,
-	})
-	e.emitFeature(FeatureEvent{
-		TenantID: tenant, MemberID: party.MemberID, TransferID: in.TransferID,
-		Direction: DirectionIn, Channel: "MOJALOOP", Amount: in.Amount, At: time.Now().UTC(),
-	})
 	return t, ResultApplied, nil
 }
 
