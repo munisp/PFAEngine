@@ -1,5 +1,13 @@
 # INFRA-TUNING — component scorecard, tuning applied, and the million-TPS roadmap
 
+> **Status note (Wave 28):** this is the **Wave 17** infrastructure
+> scorecard, preserved as history. Several scores and "not present"
+> verdicts below have moved on (APISIX adopted and live-tested, Permify
+> enforce-staged, Keycloak live-verified, open-appsec wired with a real
+> policy, TigerBeetle 5/6 AC-05 capabilities drilled, OpenSearch live +
+> reindex). The current scorecard is
+> [docs/PRODUCTION-READINESS.md](PRODUCTION-READINESS.md).
+
 Wave 17 infrastructure review. Each component gets a robustness /
 integration score (X/10, judged against this repo's actual wiring), the
 tuning applied (files under `deploy/tuning/`), and a verdict. No

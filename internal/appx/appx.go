@@ -98,3 +98,21 @@ func Env(key, def string) string {
 	}
 	return def
 }
+
+// ReadDSN resolves the optional read-replica DSN (Wave 28, docs/PG-HA.md):
+// READ_DATABASE_URL when set, otherwise the primary DATABASE_URL. Empty
+// when neither is set, matching the in-memory dev posture of the services.
+//
+// LAG CAVEAT: a read replica trails the primary (async streaming
+// replication by default — sub-second in the Wave 27 live run, but
+// unbounded under WAL pressure). Callers must wire this ONLY into
+// read-only, replication-lag-tolerant paths (analytics marts, audit
+// chain verification/export/reindex reads). NEVER use it for money
+// paths, ledger parity, WORM audit writes, authn/session, or any
+// read-your-own-write request path — those must keep DATABASE_URL.
+func ReadDSN() string {
+	if v := os.Getenv("READ_DATABASE_URL"); v != "" {
+		return v
+	}
+	return os.Getenv("DATABASE_URL")
+}

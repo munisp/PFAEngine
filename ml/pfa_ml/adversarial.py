@@ -395,14 +395,15 @@ def live_graph_embeddings(rec: dict, data_dir,
     artifact (gnn.pt — GraphSAGE is inductive, no serve-time training).
     Returns None when the version has no GNN artifact."""
     from pfa_ml.graph_index import GraphContextIndex
-    from pfa_ml.models.gnn import GraphSAGEFraud
+    from pfa_ml.models.gnn import load_gnn
     gnn_p = Path(rec["path"]) / "gnn.pt"
     if not gnn_p.exists():
         return None
-    gnn = GraphSAGEFraud()
-    gnn.load_state_dict(torch.load(gnn_p, map_location="cpu",
-                                   weights_only=True))
-    gnn.eval()
+    # load_gnn infers the tower architecture from the checkpoint
+    # (legacy mean tower vs Wave-28 towers) — every registered version
+    # embeds the live graph with its own tower and matching feat_mode.
+    gnn = load_gnn(torch.load(gnn_p, map_location="cpu",
+                              weights_only=True))
     idx = GraphContextIndex.from_data_dir(data_dir, tenant=tenant)
     return idx.embeddings(gnn, tenant)
 

@@ -14,7 +14,7 @@ import (
 // vendor is LIVE only when its full required credential set is present, and
 // any partial configuration is surfaced in Warnings (never silently).
 //
-// Boot usage (see INTEGRATION-vendors.md):
+// Boot usage (see docs/VENDOR-ADAPTERS.md and docs/GO-LIVE.md §B):
 //
 //	ven := vendors.FromEnv()
 //	providers := ven.KYCProviders()
@@ -43,7 +43,7 @@ type Env struct {
 }
 
 // Default API base URLs (overridable via the *_BASE_URL env vars, e.g. to
-// point at sandbox hosts — see INTEGRATION-vendors.md).
+// point at sandbox hosts — see docs/VENDOR-ADAPTERS.md).
 const (
 	DefaultSmileIDBaseURL = "https://api.smileidentity.com/v2"
 	DefaultDojahBaseURL   = "https://api.dojah.io"

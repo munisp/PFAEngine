@@ -143,9 +143,24 @@ class TestModels(unittest.TestCase):
         _small_dataset(self.tmp, members=120, months=6)
 
     def test_gnn_forward_and_train(self):
+        from pfa_ml.models.gnn import DEFAULT_ARCH, make_gnn
+        from pfa_ml.train import train_gnn
+        g = FraudGraph.build(
+            self.tmp, feat_mode=make_gnn(DEFAULT_ARCH).feat_mode)
+        model, a = train_gnn(g, epochs=3)
+        self.assertTrue(hasattr(model, "embed"))
+        self.assertGreaterEqual(a, 0.0)
+        x = torch.as_tensor(g.node_feat)
+        ei = torch.as_tensor(g.edge_index())
+        emb = model.embed(x, ei)
+        self.assertEqual(emb.shape[1], 32)
+
+    def test_gnn_forward_and_train_legacy_arch(self):
+        """The legacy mean tower (v1..v7 architecture) still trains on
+        base graphs — backwards compatibility for old artifacts."""
         from pfa_ml.train import train_gnn
         g = FraudGraph.build(self.tmp)
-        model, a = train_gnn(g, epochs=3)
+        model, a = train_gnn(g, epochs=3, arch="sage")
         self.assertIsInstance(model, GraphSAGEFraud)
         self.assertGreaterEqual(a, 0.0)
         x = torch.as_tensor(g.node_feat)
@@ -206,13 +221,15 @@ class TestWave27GraphContextTraining(unittest.TestCase):
         _small_dataset(self.tmp, members=120, months=6)
 
     def _window_graphs(self):
+        from pfa_ml.models.gnn import DEFAULT_ARCH, make_gnn
         from pfa_ml.train import load_samples, val_cut
         members, txns, _ = load_samples(self.tmp)
         cut = val_cut(t["day"] for t in txns)
         recs = list(members.values())
-        g_full = FraudGraph.from_records(recs, txns)
+        mode = make_gnn(DEFAULT_ARCH).feat_mode
+        g_full = FraudGraph.from_records(recs, txns, feat_mode=mode)
         g_train = FraudGraph.from_records(
-            recs, [t for t in txns if t["day"] < cut])
+            recs, [t for t in txns if t["day"] < cut], feat_mode=mode)
         return g_full, g_train, cut, txns
 
     def test_window_graph_excludes_val_labels(self):

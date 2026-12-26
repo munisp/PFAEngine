@@ -98,6 +98,15 @@ type Store struct {
 	known    map[string]map[uint64]bool // tenant -> seqs already projected
 	restored map[string]bool            // tenant -> fast-forwarded from Repo
 	repo     Repo
+	// readRepo is an OPTIONAL read-only repo pointed at a read replica
+	// (AttachReadRepo; READ_DATABASE_URL in cmd/audit). Only read-only,
+	// replication-lag-tolerant paths use it: VerifyDB, Export and the
+	// reindex chain snapshot. Writes (Append) and the projection
+	// fast-forward (Restore/refreshLocked) always use repo — the
+	// projection must never read a lagging replica or the search
+	// fallback would silently miss the newest events. Nil => read paths
+	// fall back to repo (single-DSN deployments are unaffected).
+	readRepo Repo
 	indexer  Indexer // fail-soft search write-through (opensearch.go)
 }
 
@@ -274,12 +283,15 @@ func (s *Store) Events() []Event {
 // export). With a Repo attached the export is read from the durable chain
 // (authoritative); otherwise from the in-memory projection. A durable read
 // failure is returned — export never silently falls back to the projection.
+// When a read replica is attached (AttachReadRepo) the durable read goes
+// there: LAG CAVEAT — the export may trail the primary by the replication
+// lag, which is acceptable for inspection reads but never for write paths.
 func (s *Store) Export(tenantID string, approver1, approver2 string) ([]Event, error) {
 	if approver1 == "" || approver2 == "" || approver1 == approver2 {
 		return nil, ErrDualControl
 	}
 	s.mu.Lock()
-	repo := s.repo
+	repo := s.readRepoOr()
 	s.mu.Unlock()
 	if repo != nil {
 		return repo.LoadChain(bgCtx(), tenantID)

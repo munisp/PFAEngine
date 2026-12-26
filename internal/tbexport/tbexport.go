@@ -57,20 +57,28 @@ var (
 	ErrIdentityRequired = errors.New("tbexport: staff identity required")
 )
 
-// FileEntry is one bundle artifact with its integrity digest.
+// FileEntry is one bundle artifact with its integrity digest. BlobKey
+// records the object-storage key the artifact was uploaded to
+// (Wave 28: tb-exports/{tenant}/{requestID}/ in internal/blobstore);
+// it is empty only when no blob store was wired (dev/test seam — the
+// member-svc boot wiring is fail-closed, so production always has one).
 type FileEntry struct {
-	Name   string `json:"name"`
-	SHA256 string `json:"sha256"`
-	Bytes  int64  `json:"bytes"`
+	Name    string `json:"name"`
+	SHA256  string `json:"sha256"`
+	Bytes   int64  `json:"bytes"`
+	BlobKey string `json:"blob_key,omitempty"`
 }
 
 // Bundle is the produced export: the artifact set plus the sha256 of the
 // canonical manifest (the single digest the audit chain pins).
+// BlobPrefix is the common object-storage key prefix of the uploaded
+// artifacts (empty when no blob store was wired).
 type Bundle struct {
 	Dir            string      `json:"dir"`
 	Files          []FileEntry `json:"files"`
 	ManifestSHA256 string      `json:"manifest_sha256"`
 	ProducedAt     time.Time   `json:"produced_at"`
+	BlobPrefix     string      `json:"blob_prefix,omitempty"`
 }
 
 // Request is one dual-controlled evidence export.

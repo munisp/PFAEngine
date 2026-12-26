@@ -67,7 +67,7 @@ Notes:
   `max_replication_slots`, `hot_standby`) even though it assumes "single
   primary + async replica(s)". PG15 defaults (`max_wal_senders=10`,
   `hot_standby=on`) are sufficient, so this is a documentation gap, not a bug
-  — see §8.
+  — see §9.
 
 **Config bugs found: none. `deploy/tuning/postgresql.conf` is unchanged.**
 
@@ -201,38 +201,65 @@ PROMOTED INSTANCE: wrote postfailover-1; read back contributions=1451 total_gros
 2. On replica: check `pg_last_wal_receive_lsn()` / `pg_last_wal_replay_lsn()`
    are equal (all received WAL replayed).
 3. `pg_ctl -D <replica> promote` → timeline increments.
-4. Repoint service `DATABASE_URL` at the promoted host:port (single DSN per
-   service; no read DSN exists — see §6).
+4. Repoint service `DATABASE_URL` at the promoted host:port; repoint
+   `READ_DATABASE_URL` (where set, see §6) at the demoted old primary once
+   it has been rewound and caught up (§5 step 6, §8).
 5. Smoke write + read back.
-6. Old primary rejoin **not exercised**: after promotion the old primary is on
-   a diverged timeline; rejoining it requires `pg_rewind` (needs
-   `wal_log_hints` or checksums — **not enabled** in either the stock initdb
-   or the tuning file) or a fresh `pg_basebackup`. **Gap** (§8).
+6. Old primary rejoin **not exercised in the drill**: after promotion the old
+   primary is on a diverged timeline; rejoining it requires `pg_rewind` or a
+   fresh `pg_basebackup`. **Enabled in Wave 28** (§9 item 4): the tuning file now
+   ships `wal_log_hints = on`, which is what `pg_rewind` needs (the
+   alternative is initdb `--data-checksums`). New primaries booted with the
+   tuned profile can be rewound; clusters already initialized without
+   checksums pick this up at their next restart with the file included.
 
 ---
 
-## 6. Read-replica routing — honest finding
+## 6. Read-replica routing — `READ_DATABASE_URL` (built in Wave 28)
 
-Grep of `cmd/`, `internal/`, `member-svc/` for `READ_DATABASE_URL`, read DSN,
-or replica routing: **no service supports a separate read DSN.** Every
-service takes a single `DATABASE_URL` and degrades to in-memory when unset:
-
-```
-cmd/analytics-svc/main.go:501:  if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
-cmd/contribution/main.go:36:    if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
-cmd/benefit/main.go:56:         if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
-```
-
-("replica" hits in `cmd/scheduler/` are advisory-lock leader election between
-*application* replicas, not PostgreSQL read routing; `internal/audit`'s
+Wave 27 finding (kept for the record): grep of `cmd/`, `internal/`,
+`member-svc/` for `READ_DATABASE_URL`, read DSN, or replica routing found
+**no service supported a separate read DSN** — every service took a single
+`DATABASE_URL` and degraded to in-memory when unset. ("replica" hits in
+`cmd/scheduler/` are advisory-lock leader election between *application*
+replicas, not PostgreSQL read routing; `internal/audit`'s
 `session_replication_role='replica'` is a trigger-bypass for superuser
 maintenance, unrelated.)
 
-**Decision per track instructions: not built.** Queued as follow-up:
-`READ_DATABASE_URL` support (pool split read/write, or pgbouncer
-read-replica virtual pools) is a candidate queue item. Consequence today:
-read scale-out via hot standby is impossible without code changes; the
-replica is purely a HA/failover asset.
+**Wave 28 closed this** with a deliberately narrow, fallback-safe seam:
+
+- **Helper** — `appx.ReadDSN()` (internal/appx/appx.go) returns
+  `READ_DATABASE_URL` when set, else `DATABASE_URL`. Unset on both sides =>
+  in-memory dev posture, unchanged. An explicitly empty `READ_DATABASE_URL`
+  falls back to the primary (same convention as `appx.Env`).
+- **Wired only into read-only, replication-lag-tolerant paths**, each with a
+  LAG CAVEAT comment at the wiring point:
+  - `cmd/analytics-svc` — the whole service is read-only `SELECT`s against
+    the CDC-populated `analytics` marts; it now resolves `appx.ReadDSN()`.
+    Analytics consumers are freshness-tolerant by contract
+    (`/v1/analytics/cdc-status` already surfaces pipeline lag).
+  - `cmd/audit` — when `READ_DATABASE_URL` is set a second pool is opened
+    and attached via `audit.Store.AttachReadRepo`. Only the read-only paths
+    use it: `VerifyDB` (POST /v1/audit/verify, nightly chain verification),
+    `Export` (POST /v1/audit/export, dual-control inspection read) and the
+    reindex chain snapshot (POST /v1/audit/reindex read side — idempotent by
+    event id, so a snapshot trailing the primary is safe).
+- **Explicitly NOT wired** (kept on `DATABASE_URL` / the primary repo):
+  the WORM chain write-through (`Append`), the projection fast-forward
+  (`Restore`/`refreshLocked` — the search fallback; read-your-own-write),
+  money paths, ledger parity, authn/session, and every service whose DB use
+  is write-path or readiness-only (`statement-svc`/`reporting-svc` pools
+  feed only `/readyz`, so routing them to a replica would be cosmetic and
+  was deliberately not done).
+- **Live routing proof** — `internal/store/read_replica_routing_test.go`,
+  gated on `TEST_DATABASE_URL` + `TEST_READ_DATABASE_URL`: two Postgres
+  instances with distinct seeded chains; Export/VerifyDB answer from the
+  replica DSN while Append and the projection stay on the primary. (A plain
+  second instance proves routing; real streaming mechanics are §3–§5.)
+
+Operational note: repoint `READ_DATABASE_URL` together with `DATABASE_URL`
+in the cutover runbook (§5 step 4) — after a promotion the old primary
+(demoted to replica via `pg_rewind`, §8) becomes the read DSN target.
 
 ---
 
@@ -271,7 +298,43 @@ Honest interpretation:
 
 ---
 
-## 8. Gaps and follow-ups (honest list)
+## 8. Failover manager — recommendation (documentation only)
+
+Wave 27 baseline: **manual RTO ≈ 12.7 s** wall-clock kill→accepting-writes
+with an operator standing by (§5). `pg_ctl promote` itself was ≈ 1 s; the
+rest was human detection and decision. In production, detection and fencing
+must not be human.
+
+**Recommendation: adopt Patroni** (ZooKeeper/etcd/Consul DCS-backed; the
+repo's deploy stack already runs etcd-compatible infrastructure patterns)
+for automated primary failover:
+
+- **Detection + promotion**: Patroni's DCS lease automates the
+  kill→promote path the drill did by hand; typical automated RTO is in the
+  same seconds range as our manual *promote* step, without the operator.
+- **Old-primary rejoin**: Patroni rejoins the demoted primary via
+  `pg_rewind` automatically — which is exactly why the tuning file now
+  ships `wal_log_hints = on` (§5 step 6). This pair (Patroni +
+  `wal_log_hints`) closes the rewind-rejoin gap end to end.
+- **Client routing**: services keep single DSNs; put HAProxy/pgbouncer in
+  front of Patroni's REST-driven endpoints (the tuning file already assumes
+  pgbouncer), and map `READ_DATABASE_URL` (§6) at the replica pool.
+- **Alternative**: `repmgr` is a lighter-weight option (no DCS, uses its
+  own witness + `repmgrd`), acceptable for a two-node deployment but
+  weaker under network partitions (no distributed consensus). stolon and
+  PgPool-II were considered; Patroni's DCS fencing and wide operational
+  track record make it the safer default for a PenCom-regulated ledger.
+
+**Honest status: NOT run in this environment.** No Patroni/repmgr cluster
+was booted, configured, or failover-tested here; this section is a
+design/operations recommendation only. The numbers above it (12.7 s
+manual RTO, 0 RPO observed) remain the only measured baselines. Until a
+failover manager is adopted and drilled, RTO in production stays
+operator-bound.
+
+---
+
+## 9. Gaps and follow-ups (honest list)
 
 1. **Single-host replication ≠ multi-AZ.** Primary and replica shared one
    kernel, one disk, one failure domain. Cross-host/AZ streaming, latency,
@@ -284,14 +347,16 @@ Honest interpretation:
 3. **No automated failover manager.** Promotion was manual `pg_ctl promote`.
    There is no Patroni/repmgr/stolon/PgPool config anywhere in the repo;
    detection and fencing are human. RTO in production is therefore
-   operator-bound.
-4. **Old-primary rejoin not exercised.** Diverged timeline after promotion
-   requires `pg_rewind` (needs `wal_log_hints=on` or data checksums — neither
-   enabled by initdb here nor mentioned in the tuning file) or a full
-   re-`pg_basebackup`. Candidate minimal addition to the tuning file if
-   rewind-based rejoin is wanted: `wal_log_hints = on`.
-5. **No read-replica routing in any service** (§6). Queue item:
-   `READ_DATABASE_URL` or pgbouncer read/write split.
+   operator-bound. Recommendation documented in §8 (Patroni; not run here).
+4. ~~**Old-primary rejoin.**~~ **Closed in Wave 28**: the tuning file now
+   ships `wal_log_hints = on` (validated on PG 15.18 — clean boot, reload,
+   no pending_restart), so `pg_rewind` rejoin of the diverged old primary
+   is enabled for clusters running the tuned profile. The rewind itself
+   was not exercised live; a rewind drill remains queued.
+5. ~~**No read-replica routing in any service.**~~ **Closed in Wave 28**:
+   `READ_DATABASE_URL` seam built and live-tested (§6). Remaining queue
+   item: pgbouncer read/write virtual pools so services without the seam
+   can still scale reads.
 6. **No connection pooler in the drill.** The tuning file assumes pgbouncer
    (transaction pooling) in front; this drill connected directly.
 7. **Tuning file is not portable to small hosts verbatim** — it assumes its
@@ -308,12 +373,28 @@ Honest interpretation:
 
 ---
 
-## 9. Artifacts
+## 10. Artifacts
 
 - Clusters: `/tmp/pg-primary` (55432), `/tmp/pg-replica` (55433, promoted to
   primary on timeline 2).
 - Validation cluster used in §2: `/tmp/pg-validate` (stopped after checks).
 - Go drivers used for §4–§6: `/tmp/pgdrill/` (throwaway; not part of the
   repo).
-- Repo changes from this track: **`docs/PG-HA.md` (this file) only.** No
-  code or config changes were required — the tuning file validated clean.
+- Repo changes from the Wave 27 track: **`docs/PG-HA.md` (this file)
+  only.** No code or config changes were required — the tuning file
+  validated clean.
+- Wave 28 validation cluster: `/tmp/pgval` (port 55440, throwaway) booted
+  with the tuned profile incl. `wal_log_hints` + last-wins memory
+  overrides — clean start, clean reload, `wal_log_hints = on` applied, no
+  `pending_restart`; stopped after checks.
+- Wave 28 repo changes (read routing + rewind enablement):
+  - `internal/appx/appx.go` — `ReadDSN()` helper (+ `appx_test.go`).
+  - `internal/audit/{audit,persist,reindex}.go` — `AttachReadRepo` seam
+    (VerifyDB / Export / reindex snapshot reads only).
+  - `cmd/audit/main.go` — second pool on `READ_DATABASE_URL`.
+  - `cmd/analytics-svc/main.go` — resolves `appx.ReadDSN()` (service is
+    read-only).
+  - `internal/audit/readrepo_test.go`,
+    `internal/store/read_replica_routing_test.go` — unit + live routing
+    proof (two PG instances).
+  - `deploy/tuning/postgresql.conf` — `wal_log_hints = on` (§9 item 4).

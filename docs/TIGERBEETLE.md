@@ -381,3 +381,99 @@ file per the Wave 26 convention — repo evidence stays authoritative):
   feed (line per posting with reference), matching the parity job's
   replay unit; byte-parity with `scripts/backup-tb.sh`'s psql dump is
   trivially derivable (same tables, same order).
+
+## Wave 28: extended soak + export bundles → object storage (2026-12-26)
+
+### Wave 28 extended soak
+
+Live run 2026-12-26 **21:38–22:38Z** (UTC), tenant
+`soak-w28r-1798321126`, same `cmd/tbsoak` harness against a real
+**2-replica `replica_count=2`** TigerBeetle 0.17.0 cluster (ports
+3000/3001, minimized caches per the Wave 26 sandbox-constraint notes):
+
+- **Duration**: **1h0m2s wall-clock** (`TB_SOAK_MINUTES=60`; the brief's
+  documented minimum for unstable environments — see the honesty note
+  below on the destroyed 90-minute attempt).
+- **Load**: 256 pre-opened accounts (ASSET/LIABILITY/INCOME/EXPENSE,
+  NGN) + mid-soak trickle opens (**328 total opens**), sustained mixed
+  entries (plain contributions, withdrawals, fee splits, multi-pair
+  linked chains) paced at `TB_SOAK_RATE=50` — **167,123 journal
+  entries / 217,379 transfers** (~46 entries/s), `TB_SOAK_MAX_ENTRIES`
+  and the journal memory budget kept deliberately smaller than Wave 27
+  after the host-instability lesson below.
+- **Parity DURING the soak**: **115 parity ticks** (every 30 s;
+  `ledgerparity.Compare` = `tbgate.LedgerParity` per account over both
+  journals, PLUS cluster-native `Balance` samples and rotating
+  full-history `Journal` cross-checks). **All 115 `status=match`**, 0
+  parity failures.
+- **Mid-soak replica event**: backup replica 0 killed at ~21:44Z
+  (deliberate, to free sandbox RAM for the Wave 28 build/test gates);
+  with `replica_count=2` the surviving primary lost quorum and the
+  tigerbeetle-go client **blocked writes in flight — zero errors, zero
+  double-applies** (harness logged one stall: `write soak-6-1375 took
+  3m50.187s`). Replica 0 was restarted at 21:48Z, state-synced from the
+  primary and rejoined; writes resumed immediately and all subsequent
+  parity ticks matched.
+- **Result**: `PASS — 167123 entries, 217379 transfers, 328 accounts,
+  0 errors, parity match over 1h0m2s`; report `write_errors=0,
+  parity_runs=115, parity_failures=0, stalls_over_5s=1`,
+  `final_parity_status=match`, `cluster_native_check=match` (final
+  full-account cluster-native balance sweep: cluster == shadow for
+  every account).
+- **Honesty note**: a first Wave 28 attempt at `TB_SOAK_MINUTES=90`
+  ran cleanly to **~250K entries over ~85 minutes** (parity tick #143,
+  0 write errors, 0 parity failures, one earlier mid-soak replica
+  restart absorbed with a 3m55s client stall) before an unrelated
+  process storm OOM-killed the backup replica and the sandbox host
+  **rebooted**, destroying the run and its logs. The completed
+  60-minute rerun above is the evidence of record.
+- **`soak-test-72h` in `deploy/tb-gate-evidence.json` stays
+  `passed: false`** — its evidence text now records this run; the full
+  72 h soak remains outstanding and the AC-05 gate still fails closed
+  on it alone (verified live: `tbgate.Assess` over the repo evidence
+  reports `missing=[soak-test-72h]`). The documented path is unchanged:
+  `TB_SOAK_MINUTES=4320 go run ./cmd/tbsoak` on production hosts.
+
+### Wave 28 export bundles → object storage
+
+The Wave 27 residual — export bundles landing on local disk only
+(`TB_EXPORT_DIR`) — is closed. On approval the dual-control export
+route (`cmd/member-svc/jobs_tbexport.go`) now, after building the
+bundle locally, **uploads every artifact to the wired object store**
+(`internal/blobstore`: OpenDAL storage-svc / S3 SigV4 / FS fallback)
+under the canonical key prefix **`tb-exports/{tenant}/{requestID}/`**:
+
+- The **blob key of each artifact is recorded in `manifest.json`
+  BEFORE the manifest is hashed** (`tbexport.FileEntry.BlobKey`, plus
+  `Bundle.BlobPrefix` on the committed request), so the pinned manifest
+  digest — the value sealed on the request and in the WORM audit
+  record — covers both the artifact bytes and their durable
+  object-storage locations.
+- The local `TB_EXPORT_DIR` copy stays as a **cache**; the object store
+  is the durable copy.
+- **Fail-closed on store outage**: a blob-upload failure fails the
+  approve with `500 EXPORT_BUILD_FAILED` and leaves the request
+  PENDING (retryable) — an export is never half-produced. This mirrors
+  the blobstore convention: member-svc boot is already fail-closed on
+  partial S3 config or `BLOB_REQUIRED=true`, and dev falls back to the
+  filesystem store (so uploads still happen against `BLOB_FS_ROOT` in
+  dev). A nil store remains a test-only seam producing the pre-Wave-28
+  local-only bundle with empty blob keys.
+- Coverage: `cmd/member-svc/jobs_tbexport_test.go` Wave 28 block —
+  upload-called-on-approve against an FS blobstore (blob keys in the
+  manifest, object bytes re-hashed equal to the manifest sha256s),
+  fail-closed outage + retry-after-recovery, and the no-store
+  fallback. The pre-existing dual-control flow test stays green.
+
+### Wave 28 honest remaining gaps
+
+- The soak was 60 minutes (a destroyed 90-minute attempt aside), not
+  72 hours, at ~46 entries/s against 2 localhost replicas — the
+  production rerun on real hosts remains the only outstanding AC-05
+  item.
+- The sandbox host proved unstable under multi-hour memory pressure
+  (4 GiB RAM, 2 replicas statically ~1.38 GiB RSS each, external
+  processes competing); evidence generated here must be regenerated on
+  production hardware before adoption.
+- Blob-upload evidence is test-level (FS blobstore); a live
+  storage-svc/MinIO end-to-end export is future work.

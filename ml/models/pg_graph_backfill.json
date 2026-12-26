@@ -1,0 +1,52 @@
+{
+  "generated_at": 1798316688,
+  "wave": 28,
+  "item": "PG-mode graph backfill (device edges from Wave-27 device capture)",
+  "source": {
+    "db": "shared PG15 (port 55432), 86 tables through migration 0042",
+    "tenant": "wave28ml-fixture",
+    "note": "DB had no usable business data; a small honest fixture (60 persons/accounts, 10 months of remittance contributions, instant top-ups + micropension withdrawals with opaque device ids incl. 4 shared 'ring' devices, ~15% fail-open NULL device_id) was seeded in a scratch tenant and cleaned up after measurement. Production semantics kept: contribution.member_id = rsa_pin, instant_topup.member_id = person id, micropension_withdrawal.member_id = person id, members parquet keys rsa_account.id."
+  },
+  "extract": {
+    "transactions_rows": 740,
+    "members_rows": 60,
+    "rows_by_kind": {
+      "contribution": {
+        "rows": 600,
+        "with_device_id": 0
+      },
+      "instant_topup": {
+        "rows": 120,
+        "with_device_id": 106
+      },
+      "withdrawal": {
+        "rows": 20,
+        "with_device_id": 19
+      }
+    },
+    "rows_with_device_id": 125,
+    "unique_devices": 52
+  },
+  "graph_index": {
+    "tenant": "w28fix",
+    "member_nodes": 120,
+    "member_nodes_with_dimension_row": 60,
+    "phantom_person_id_member_nodes": 60,
+    "device_nodes": 52,
+    "member_device_edges": 60,
+    "device_edge_member_ids_aligned_with_dimension": 0,
+    "devices_with_shared_members_ge2": 4,
+    "ring_devices_3_members": [
+      "dvcw28-ring-0",
+      "dvcw28-ring-1",
+      "dvcw28-ring-2",
+      "dvcw28-ring-3"
+    ],
+    "note_dimension_rows": "60 rsa_account-keyed rows from members.parquet (PG extract carries no salary/employer columns, so attribute-poor but present) + 60 phantom person-id nodes created by observe_txn from device-carrying rows; the two id spaces never join (Wave-27 ID caveat)."
+  },
+  "honest_caveats": [
+    "instant_topup.member_id / micropension_withdrawal.person_id are person ids while members.parquet keys rsa_account.id: 0 of 60 device-edge member ids join the member dimension. Device-member edges therefore form on person-id nodes WITHOUT member attributes (salary/employer/agent); topological features (Wave-28 idx 9 max-device-sharing) still compute, attribute-join features (idx 7/8 diversity/homogeneity) honestly read 0 there.",
+    "contribution rows (employer remittance) carry rsa_pin as member_id and no device_id by design \u2014 they never form device edges.",
+    "Pre-Wave-26 rows and fail-open captures stay NULL (encoder's unknown bucket) \u2014 14 of 120 topups and 1 of 20 withdrawals in this fixture."
+  ]
+}

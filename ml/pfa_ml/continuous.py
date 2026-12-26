@@ -44,6 +44,7 @@ import os
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from pfa_ml import synthgen
@@ -119,7 +120,8 @@ def _save_guard_reference(work: Path, samples) -> None:
         pass
 
 
-def _champion_window_scores(champion: dict, val: dict):
+def _champion_window_scores(champion: dict, val: dict,
+                            data_dir: Path | None = None):
     """Score the CURRENT champion on the challenger's validation window —
     comparing recorded metrics across different datasets would be apples
     to oranges (v1 was recorded on the old easy synthetic distribution).
@@ -140,10 +142,33 @@ def _champion_window_scores(champion: dict, val: dict):
             "champion expects MORE tabular features than the current "
             "encoder provides — the append-only contract was broken")
         tab = tab[:, :model.tab_dim]
+    emb = val["emb"]
+    # Wave 28: with heterogeneous GNN towers the challenger's embedding
+    # array is NOT a fair input for the champion's fusion (it was
+    # trained on its OWN tower's embedding distribution — scoring it on
+    # the challenger's tower collapses its per-archetype recall to ~0).
+    # Re-embed the window's graph with the champion's OWN registered
+    # gnn.pt, applied inductively — the same computation the serving
+    # graph index and graph_eval's live gate perform. Falls back to the
+    # challenger embeddings only when the champion has no GNN artifact
+    # or the window data dir is unavailable.
+    gnn_p = Path(champion["path"]) / "gnn.pt"
+    if data_dir is not None and gnn_p.exists() and val.get("members"):
+        from pfa_ml.graph import FraudGraph
+        from pfa_ml.models.gnn import load_gnn
+        champ_gnn = load_gnn(torch.load(
+            gnn_p, map_location="cpu", weights_only=True))
+        g = FraudGraph.build(data_dir, feat_mode=champ_gnn.feat_mode)
+        with torch.no_grad():
+            e = champ_gnn.embed(torch.as_tensor(g.node_feat),
+                                torch.as_tensor(g.edge_index())).numpy()
+        emb = np.stack([e[g.member_idx[m]] if m in g.member_idx
+                        else np.zeros(32, np.float32)
+                        for m in val["members"]]).astype(np.float32)
     with torch.no_grad():
         probs = model(torch.as_tensor(tab),
                       torch.as_tensor(val["seq"]),
-                      torch.as_tensor(val["emb"])).numpy()
+                      torch.as_tensor(emb)).numpy()
     meta_p = Path(champion["path"]) / "meta.json"
     meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
     thr = float(meta.get("threshold",
@@ -242,7 +267,7 @@ def cycle(dsn: str | None, tenant: str, work: Path,
         new_auc = result["metrics"]["fusion_val_auc"]
         try:
             champ_auc, champ_probs, champ_thr = _champion_window_scores(
-                champion, result["val"])
+                champion, result["val"], data_dir=data_dir)
             gate = {"basis": "same-window",
                     "champion_window_auc": round(champ_auc, 4)}
             # Wave 19 small-n flip guard: the champion's per-archetype

@@ -559,6 +559,57 @@ class TestChampionPrefixScoring(unittest.TestCase):
         self.assertLessEqual(a, 1.0)
         self.assertEqual(thr, 0.5)
 
+    def test_champion_window_scores_uses_own_gnn(self):
+        """Wave 28: with heterogeneous GNN towers the champion must be
+        scored with embeddings from its OWN registered gnn.pt applied
+        inductively to the window graph — NOT the challenger's tower
+        embeddings (which collapse the champion's recall to ~0 and make
+        the same-window gate meaningless)."""
+        tmp = Path(tempfile.mkdtemp())
+        data = tmp / "data"
+        synthgen.Generator(seed=11, n_members=80, n_months=6).run(data)
+        reg = Registry(root=tmp / "reg")
+        art = tmp / "art"
+        art.mkdir()
+        champ_fusion = FraudFusion(tab_dim=27)
+        torch.save(champ_fusion.state_dict(), art / "fraudfusion.pt")
+        from pfa_ml.models.gnn import GraphSAGEFraud
+        champ_gnn = GraphSAGEFraud()
+        torch.save(champ_gnn.state_dict(), art / "gnn.pt")
+        (art / "meta.json").write_text(json.dumps({"threshold": 0.5}))
+        version = reg.register("fraudfusion", art, {"chosen_threshold": 0.5})
+        reg.promote("fraudfusion", version, "champion")
+        champ = reg.get("fraudfusion", "champion")
+        # a validation window whose rows are real members of the window
+        _, _, samples = load_samples(data)
+        val = {"tab": np.random.rand(len(samples), 27).astype(np.float32),
+               "seq": np.random.rand(len(samples), 16, 8).astype(np.float32),
+               "emb": np.full((len(samples), 32), 7.0, dtype=np.float32),
+               "members": [t["member_id"] for t, _ in samples],
+               "y": np.array([int(t.get("is_fraud", 0)) for t, _ in samples])}
+        _, probs_challenger_emb, _ = _champion_window_scores(champ, val)
+        _, probs_own_gnn, _ = _champion_window_scores(champ, val,
+                                                      data_dir=data)
+        self.assertEqual(probs_own_gnn.shape, (len(samples),))
+        # the champion's own-tower embedding path must produce DIFFERENT
+        # scores than the (degenerate) challenger-embedding input
+        self.assertFalse(np.allclose(probs_challenger_emb, probs_own_gnn))
+        # ...and the re-embedding must be the champion gnn's inductive
+        # output on the window graph, not random noise
+        from pfa_ml.graph import FraudGraph
+        g = FraudGraph.build(data, feat_mode="base")
+        with torch.no_grad():
+            e = champ_gnn.embed(torch.as_tensor(g.node_feat),
+                                torch.as_tensor(g.edge_index())).numpy()
+        ref_emb = np.stack([e[g.member_idx[m]]
+                            for m in val["members"]]).astype(np.float32)
+        champ_fusion.eval()
+        with torch.no_grad():
+            ref_probs = champ_fusion(
+                torch.as_tensor(val["tab"]), torch.as_tensor(val["seq"]),
+                torch.as_tensor(ref_emb)).numpy()
+        np.testing.assert_allclose(probs_own_gnn, ref_probs, rtol=1e-5)
+
     def test_older_champions_score_wider_prefix(self):
         """Champions trained on the Wave-20 (27-dim) and Wave-21 (31-dim)
         encoders must score a Wave-24 (33-dim) window on their matching

@@ -44,15 +44,27 @@ Exactly one instruction field is present per rail:
 | `opay` | `ussd_code` | Dials the USSD code — OPay's mass-market channel for savers without data. |
 | `nip` | `nip_instruction` | Transfers the exact amount from any bank app to the PFA's NIP collection account, quoting the `session_id` as narration; NIBSS settles instantly. |
 
-## Confirmation model (webhook-free, for now)
+## Confirmation model
 
-The response is **PENDING**: the PFA moves no money. When the member pays,
-the credit lands on the custodian statement and the **existing
-recon/settlement flow** matches it against the rail reference (for NIP, the
-deterministic session id in the narration). Signed-callback (webhook)
-confirmation is a documented follow-up — the reference and
-`contribution.InstantTopup` record are the idempotency/audit anchors
-already in place for it.
+The response is **PENDING**: the PFA moves no money. Two confirmation
+paths exist, and both are live:
+
+- **Signed rail callbacks (Wave 10)** — `POST /api/v1/webhooks/instant-rails`
+  (`cmd/member-svc/routes_webhooks.go`): a public but signature-verified
+  endpoint keyed by `INSTANT_RAIL_WEBHOOK_SECRET`
+  (`X-InstantRail-Signature: sha256=<hex HMAC-SHA256(body)>`). Unsigned or
+  mis-signed callbacks are 401; an unset secret fails closed with 503.
+  A CONFIRMED settlement posts the member-RSA credit under the idempotent
+  ledger reference `instant:{rail-reference}`; `event_id` replays are
+  duplicate no-ops and amount/state conflicts are 409.
+- **Recon fallback (Wave 9)** — when the member pays, the credit lands on
+  the custodian statement and the **existing recon/settlement flow**
+  matches it against the rail reference (for NIP, the deterministic
+  session id in the narration). This remains the safety net for anything
+  the webhook missed.
+
+The reference and `contribution.InstantTopup` record are the
+idempotency/audit anchors shared by both paths.
 
 ## Adapters (`internal/vendors/rails.go`)
 

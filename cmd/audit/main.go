@@ -51,6 +51,33 @@ func main() {
 		log.Printf("audit: DATABASE_URL unset — in-memory WORM chain only (state evaporates on restart)")
 	}
 
+	// Wave 28 (docs/PG-HA.md): optional read-replica routing. When
+	// READ_DATABASE_URL is set it points at a streaming read replica and a
+	// SECOND pool is opened for the read-only, lag-tolerant paths only:
+	// VerifyDB (POST /v1/audit/verify), Export (POST /v1/audit/export) and
+	// the reindex chain snapshot (POST /v1/audit/reindex read side).
+	// LAG CAVEAT: those reads may trail the primary by the replication
+	// lag. The WORM chain write-through (Append) and the projection
+	// fast-forward (Restore/refresh — the search fallback) stay on the
+	// primary pool: never route writes or read-your-own-write paths here.
+	// READ_DATABASE_URL unset => read paths share the primary repo
+	// (fallback-safe; single-DSN deployments are unaffected).
+	if rdsn := appx.Env("READ_DATABASE_URL", ""); rdsn != "" {
+		if db == nil {
+			// A replica without a primary write repo makes no sense:
+			// writes would be in-memory while durable reads hit Postgres.
+			log.Printf("audit: READ_DATABASE_URL ignored — DATABASE_URL unset (in-memory mode)")
+		} else {
+			rpool, err := store.Open(context.Background(), rdsn)
+			if err != nil {
+				log.Fatalf("audit: READ_DATABASE_URL set but store.Open failed: %v", err)
+			}
+			defer rpool.Close()
+			aud.AttachReadRepo(store.NewAuditRepo(rpool))
+			log.Printf("audit: READ_DATABASE_URL set — read-only verify/export/reindex reads routed to the read replica (replication-lag tolerant)")
+		}
+	}
+
 	// Search write-through (internal/audit/opensearch.go): when
 	// OPENSEARCH_URL is set, appended events are indexed into OpenSearch in
 	// parallel (fail-soft — chain append never blocks on it) and

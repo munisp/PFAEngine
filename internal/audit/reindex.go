@@ -97,9 +97,13 @@ func (s *Store) Reindex(ctx context.Context, idx *OSIndexer, batchSize int) (Rei
 // chainSnapshot returns the authoritative events to reindex: every
 // durable tenant chain (LoadChain per tenant) when a Repo is attached,
 // else the in-memory projection. It also reports the tenant count.
+// With a read replica attached (AttachReadRepo) the durable read goes
+// there: LAG CAVEAT — events appended within the replication-lag window
+// are re-picked on the next reindex run (the bulk index is idempotent by
+// event id, so a snapshot that trails the primary is safe).
 func (s *Store) chainSnapshot(ctx context.Context) ([]Event, int, error) {
 	s.mu.Lock()
-	repo := s.repo
+	repo := s.readRepoOr()
 	s.mu.Unlock()
 	if repo == nil {
 		events := s.Events()

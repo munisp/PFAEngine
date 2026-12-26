@@ -27,7 +27,7 @@ from torch import nn
 from pfa_ml.features import batch_encode, feature_version_hash
 from pfa_ml.graph import FraudGraph
 from pfa_ml.models.fraud_fusion import FraudFusion
-from pfa_ml.models.gnn import GraphSAGEFraud
+from pfa_ml.models.gnn import (DEFAULT_ARCH, GraphSAGEFraud, make_gnn)
 from pfa_ml.models.mcmc import ThresholdMCMC
 from pfa_ml.registry import Registry
 from pfa_ml.threshold_policy import recommend_threshold
@@ -59,11 +59,14 @@ def auc(scores: np.ndarray, labels: np.ndarray) -> float:
 
 def train_gnn(g: FraudGraph, epochs: int, lr: float = 5e-3,
               exclude: torch.Tensor | None = None,
-              verbose: bool = False) -> tuple[GraphSAGEFraud, float]:
-    """Train GraphSAGE. `exclude` (bool mask over member nodes) removes
-    members from BOTH training and its own validation — used for k-fold
-    out-of-fold embedding generation (prevents transductive label leak
-    into the fusion tower)."""
+              verbose: bool = False,
+              arch: str = DEFAULT_ARCH) -> tuple[GraphSAGEFraud, float]:
+    """Train the GNN tower (`arch` selects the architecture — Wave 28,
+    pfa_ml.models.gnn.make_gnn; the graph's feat_mode must match the
+    architecture's expected node-feature width). `exclude` (bool mask
+    over member nodes) removes members from BOTH training and its own
+    validation — used for k-fold out-of-fold embedding generation
+    (prevents transductive label leak into the fusion tower)."""
     x = torch.as_tensor(g.node_feat)
     ei = torch.as_tensor(g.edge_index())
     mi = torch.arange(len(g.member_idx))
@@ -75,7 +78,11 @@ def train_gnn(g: FraudGraph, epochs: int, lr: float = 5e-3,
         pool = mi
     n_val = max(1, len(pool) // 5)
     val_idx, tr_idx = pool[:n_val], pool[n_val:]
-    model = GraphSAGEFraud()
+    model = make_gnn(arch)
+    assert model.in_dim == x.shape[1], (
+        f"arch {arch!r} expects {model.in_dim}-dim node features "
+        f"({model.feat_mode} mode) but the graph carries {x.shape[1]} — "
+        "build the FraudGraph with the tower's feat_mode")
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     lossf = nn.BCELoss(reduction="none")
     best_auc, best_state = 0.0, None
@@ -162,14 +169,18 @@ def train_fusion(samples, member_emb: dict[str, np.ndarray],
     if best_state:
         model.load_state_dict(best_state)
     # per-row archetype labels for the validation window ("" for
-    # non-fraud rows) — aligned with the arrays from batch_encode(val)
+    # non-fraud rows) — aligned with the arrays from batch_encode(val);
+    # per-row member ids so the promotion gate can re-embed the window
+    # with the CHAMPION's own tower (Wave 28, heterogeneous towers).
     val_arch = [t.get("archetype") or "" for t, _ in val]
-    return model, best_auc, pv, vy, (Vtab, Vseq, Vemb), val_arch
+    val_mids = [t["member_id"] for t, _ in val]
+    return model, best_auc, pv, vy, (Vtab, Vseq, Vemb), val_arch, val_mids
 
 
 def out_of_fold_embeddings(g: FraudGraph, epochs: int, folds: int = 5,
                            verbose: bool = False,
-                           embed_graph: FraudGraph | None = None
+                           embed_graph: FraudGraph | None = None,
+                           arch: str = DEFAULT_ARCH
                            ) -> dict[str, np.ndarray]:
     """K-fold transductive-leakage control: for each fold, train a GNN with
     that fold's members EXCLUDED, then embed them. Fusion therefore trains
@@ -191,7 +202,7 @@ def out_of_fold_embeddings(g: FraudGraph, epochs: int, folds: int = 5,
     for f in range(folds):
         excl = torch.zeros(n, dtype=torch.bool)
         excl[fold_id == f] = True
-        model, _ = train_gnn(g, epochs=epochs, exclude=excl)
+        model, _ = train_gnn(g, epochs=epochs, exclude=excl, arch=arch)
         model.eval()
         with torch.no_grad():
             e = model.embed(x, ei).numpy()
@@ -283,17 +294,27 @@ def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
     members, txns, samples = load_samples(data_dir)
     cut = val_cut(t["day"] for t in txns)
     member_records = list(members.values())
-    g_full = FraudGraph.from_records(member_records, txns)
+    # Wave 28: the GNN tower's architecture (pfa_ml.models.gnn) fixes
+    # the node-feature layout; graphs for BOTH windows are built in the
+    # tower's feat_mode so train/serve never drift (serving derives the
+    # same mode from the registered gnn.pt — pfa_ml.graph_index).
+    gnn_arch = DEFAULT_ARCH
+    feat_mode = make_gnn(gnn_arch).feat_mode
+    g_full = FraudGraph.from_records(member_records, txns,
+                                     feat_mode=feat_mode)
     g_train = FraudGraph.from_records(
-        member_records, [t for t in txns if t["day"] < cut])
-    gnn, gnn_auc = train_gnn(g_train, epochs=epochs, verbose=verbose)
+        member_records, [t for t in txns if t["day"] < cut],
+        feat_mode=feat_mode)
+    gnn, gnn_auc = train_gnn(g_train, epochs=epochs, verbose=verbose,
+                             arch=gnn_arch)
     member_emb = out_of_fold_embeddings(g_train, epochs=max(3, epochs // 2),
-                                        verbose=verbose, embed_graph=g_full)
+                                        verbose=verbose, embed_graph=g_full,
+                                        arch=gnn_arch)
     val_emb = inductive_embeddings(gnn, g_full)
 
-    fusion, fusion_auc, val_probs, val_labels, val_arrays, val_arch = \
-        train_fusion(samples, member_emb, epochs=epochs, verbose=verbose,
-                     val_emb=val_emb)
+    fusion, fusion_auc, val_probs, val_labels, val_arrays, val_arch, \
+        val_mids = train_fusion(samples, member_emb, epochs=epochs,
+                                verbose=verbose, val_emb=val_emb)
 
     mcmc = ThresholdMCMC()
     cal = mcmc.sample(val_probs, val_labels)
@@ -334,7 +355,12 @@ def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
                # Wave 27: GNN tower trained on the train window only and
                # applied inductively (serve-consistent, leak-free) —
                # see docs/ML-V7.md.
-               "gnn_embedding_mode": "train-window-inductive"}
+               "gnn_embedding_mode": "train-window-inductive",
+               # Wave 28: GNN tower architecture + node-feature mode
+               # (docs/ML-V8.md) — the registry record pins exactly
+               # which representation tower produced this artifact.
+               "gnn_arch": gnn_arch,
+               "gnn_feat_mode": feat_mode}
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         torch.save(fusion.state_dict(), tmp / "fraudfusion.pt")
@@ -367,6 +393,7 @@ def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
     return {"version": version, "metrics": metrics, "threshold": cal,
             "threshold_policy": policy,
             "val": {"tab": Vtab, "seq": Vseq, "emb": Vemb,
+                    "members": val_mids,
                     "y": val_labels, "archetypes": val_arch}}
 
 

@@ -30,6 +30,15 @@ Design notes:
   `audit_event`, `kyc_record`, `statement_record`. The earlier
   `REVOKE ... FROM PUBLIC` statements in 0001/0002 remain in place for the
   non-owner roles but are no longer the enforcement mechanism.
+- **Read replicas (`READ_DATABASE_URL`, Wave 28).** Services with genuinely
+  read-only, replication-lag-tolerant SQL paths resolve `READ_DATABASE_URL`
+  when set, else `DATABASE_URL` (`appx.ReadDSN`, docs/PG-HA.md §6). Wired
+  today: `analytics-svc` (all queries — read-only marts) and `audit-svc`
+  (`VerifyDB` / dual-control `Export` / reindex snapshot reads). Point the
+  read DSN at a streaming replica with the `pfaengine_read` role
+  (SELECT-only); the write DSN keeps `pfaengine_app`. Never set
+  `READ_DATABASE_URL` on services with money, ledger-parity, WORM-write,
+  authn, or read-your-own-write paths.
 - **CDC** keeps working unchanged: the Debezium connector currently
   authenticates as `postgres` (superuser implies REPLICATION). The cleaner
   option is to point `database.user`/`database.password` in

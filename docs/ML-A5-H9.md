@@ -193,11 +193,15 @@ v6 remains challenger.** All numbers reproducible from
   built from the SAME data source the features come from — synthetic
   mode: the same window (`members.jsonl` / `transactions.jsonl`); PG
   mode: the lakehouse parquet from `pfa_ml.extract` (contribution /
-  rsa_account tables). **Documented PG caveat:** the current production
-  contribution extract carries NO `device_id` (contributions arrive via
-  employer remittance files — `extract.EXTRACTION_SQL`), so PG-mode
-  graph context starts member-only and device edges accrue from /score
-  traffic itself until device capture lands. Node/edge construction is
+  rsa_account tables). **PG caveat, updated:** device capture has since
+  LANDED (migration `0042_device_capture.sql`; see "Remaining work"
+  below) — the extract now UNIONs the member-facing money paths
+  (instant top-ups, micropension withdrawals) into
+  `transactions.parquet` with `device_id`, so PG-mode graph context
+  builds real member<->device edges where clients supply
+  `X-Device-ID`. The employer-remittance contribution stream still
+  carries no device context and stays member-only. Node/edge
+  construction is
   shared with training via `FraudGraph.from_records` (refactored out of
   `FraudGraph.build`) so train/serve cannot drift.
 - `serve.py`: loads the champion version's OWN `gnn.pt` alongside
@@ -293,12 +297,6 @@ A5-ring surface is now a MODEL problem, not a serving one.
   `ml/tests/test_extract.py` + `test_graph_index.py`). One honest ID
   caveat: `instant_topup.member_id` is the person id while the members
   parquet keys on `rsa_account.id` — edges form where the ids align.
-- Nightly re-embedding job: the serving index supports it
-  (`embeddings()` is cached and invalidated on change); wiring a
-  scheduled snapshot+embed publication is the ops follow-up.
-- If a future challenger is to beat v4 on A5 honestly, it must raise
-  A5's Wilson LB WITHOUT v4's H9 false-positive strategy — the
-  `h9_fp_rate` surface in `graph_context_eval.json` is the check.
 - Nightly re-embedding job: the serving index supports it
   (`embeddings()` is cached and invalidated on change); wiring a
   scheduled snapshot+embed publication is the ops follow-up.

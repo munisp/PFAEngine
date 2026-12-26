@@ -55,7 +55,8 @@ class GraphContextIndex:
         self.members: dict[tuple[str, str], dict] = {}
         self.device_members: dict[tuple[str, str], set[tuple[str, str]]] = {}
         self.member_devices: dict[tuple[str, str], set[tuple[str, str]]] = {}
-        self._emb_cache: dict[str, dict[str, np.ndarray]] = {}
+        # keyed by (tenant, feat_mode) since Wave 28
+        self._emb_cache: dict[tuple[str, str], dict[str, np.ndarray]] = {}
         self._dirty: set[str] = set()
 
     # ------------------------------------------------------------ ingest
@@ -163,34 +164,47 @@ class GraphContextIndex:
         return len(self.device_members.get((tenant, device_id), set()))
 
     # -------------------------------------------------------- embeddings
-    def build_graph(self, tenant: str = "dev") -> FraudGraph:
+    def build_graph(self, tenant: str = "dev",
+                    feat_mode: str = "base") -> FraudGraph:
         """Materialise this tenant's subgraph as a FraudGraph (same node
         features as training — construction is shared via
-        FraudGraph.from_records)."""
+        FraudGraph.from_records). feat_mode matches the GNN tower's
+        expected node-feature layout (Wave 28: legacy towers take
+        "base", structural towers take "struct")."""
         members = [dict(rec) for (t, _), rec in self.members.items()
                    if t == tenant]
         txns = [{"member_id": m, "device_id": d, "is_fraud": 0}
                 for (t, d), ms in self.device_members.items() if t == tenant
                 for _, m in ms]
-        return FraudGraph.from_records(members, txns)
+        return FraudGraph.from_records(members, txns, feat_mode=feat_mode)
 
     def embeddings(self, gnn, tenant: str = "dev"
                    ) -> dict[str, np.ndarray]:
         """Raw member id -> 32-dim GNN embedding for the live graph.
-        Cached per tenant; recomputed only after the index changed."""
-        if tenant in self._emb_cache and tenant not in self._dirty:
-            return self._emb_cache[tenant]
-        g = self.build_graph(tenant)
+        Cached per (tenant, feature mode); recomputed only after the
+        index changed. The feature mode comes from the tower itself
+        (`gnn.feat_mode`) so a legacy (7-dim) and a Wave-28 structural
+        (10-dim) tower can never be fed the wrong node features."""
+        mode = getattr(gnn, "feat_mode", "base")
+        key = (tenant, mode)
+        if key in self._emb_cache and tenant not in self._dirty:
+            return self._emb_cache[key]
+        if tenant in self._dirty:
+            # the graph changed: every cached mode for this tenant is
+            # stale, not just the one being recomputed
+            self._emb_cache = {k: v for k, v in self._emb_cache.items()
+                               if k[0] != tenant}
+        g = self.build_graph(tenant, feat_mode=mode)
         if not g.member_idx:
-            self._emb_cache[tenant] = {}
+            self._emb_cache[key] = {}
         else:
             with torch.no_grad():
                 e = gnn.embed(torch.as_tensor(g.node_feat),
                               torch.as_tensor(g.edge_index())).numpy()
-            self._emb_cache[tenant] = {
+            self._emb_cache[key] = {
                 mid: e[i] for mid, i in g.member_idx.items()}
         self._dirty.discard(tenant)
-        return self._emb_cache[tenant]
+        return self._emb_cache[key]
 
     def member_embedding(self, member_id: str, gnn, *,
                          tenant: str = "dev") -> tuple[np.ndarray, bool]:

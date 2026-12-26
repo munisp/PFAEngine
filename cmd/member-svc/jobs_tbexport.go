@@ -34,15 +34,27 @@ package main
 //	                        replay order (one JSON line per posting),
 //	                        the same artifact scripts/backup-tb.sh
 //	                        produces for off-box restore;
-//	manifest.json           {request, actors, files[]+sha256} — the
-//	                        manifest's own sha256 is pinned on the
+//	manifest.json           {request, actors, files[]+sha256+blob_key} —
+//	                        the manifest's own sha256 is pinned on the
 //	                        request and in the audit record.
+//
+// Wave 28: every artifact is additionally uploaded to the wired object
+// store (internal/blobstore — OpenDAL storage-svc / S3 / FS fallback,
+// boot fail-closed on partial config or BLOB_REQUIRED) under
+// tb-exports/<tenant>/<id>/<name>; the blob keys are recorded in
+// manifest.json BEFORE it is hashed, so the pinned manifest digest
+// covers both the bytes and their durable object-storage locations. The
+// local TB_EXPORT_DIR copy stays as a cache. A nil blob store (test
+// seam only — boot is fail-closed) skips the upload; an upload failure
+// fails the approve like any other bundle-build failure.
 // A bundle-build failure (evidence file unreadable, journal fetch
-// error, fs error) fails the approve call with 500 EXPORT_BUILD_FAILED
-// and leaves the request PENDING — an export is never half-produced.
+// error, fs error, blob upload error) fails the approve call with 500
+// EXPORT_BUILD_FAILED and leaves the request PENDING — an export is
+// never half-produced.
 
 import (
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -52,9 +64,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/blobstore"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/ledgerparity"
 	"github.com/munisp/pfaengine/internal/tbexport"
@@ -273,13 +287,22 @@ func (d *deps) buildTBExportBundle(r *http.Request, req tbexport.Request, approv
 		return nil, err
 	}
 
-	// sha256 every artifact, then write + hash the manifest.
+	// sha256 every artifact, upload each to the object store (Wave 28:
+	// the blob key is part of the manifest, so uploads happen BEFORE the
+	// manifest is written and hashed), then write + hash the manifest.
 	names := []string{"tb-gate-evidence.json", "parity-report.json", "journal-export.jsonl.gz"}
 	var files []tbexport.FileEntry
 	for _, name := range names {
 		fe, err := hashFile(dir, name)
 		if err != nil {
 			return nil, err
+		}
+		if d.blob != nil {
+			key, err := d.uploadTBExportArtifact(r.Context(), dir, req.TenantID, req.ID, fe)
+			if err != nil {
+				return nil, fmt.Errorf("blob upload: %w", err)
+			}
+			fe.BlobKey = key
 		}
 		files = append(files, fe)
 	}
@@ -303,13 +326,51 @@ func (d *deps) buildTBExportBundle(r *http.Request, req tbexport.Request, approv
 	if err != nil {
 		return nil, err
 	}
+	if d.blob != nil {
+		key, err := d.uploadTBExportArtifact(r.Context(), dir, req.TenantID, req.ID, mfe)
+		if err != nil {
+			return nil, fmt.Errorf("blob upload: %w", err)
+		}
+		mfe.BlobKey = key
+	}
 	files = append(files, mfe)
 	sum := sha256.Sum256(manifestJSON)
-	return &tbexport.Bundle{
+	bundle := &tbexport.Bundle{
 		Dir: dir, Files: files,
 		ManifestSHA256: hex.EncodeToString(sum[:]),
 		ProducedAt:     produced,
-	}, nil
+	}
+	if d.blob != nil {
+		bundle.BlobPrefix = "tb-exports/" + req.TenantID + "/" + req.ID + "/"
+	}
+	return bundle, nil
+}
+
+// uploadTBExportArtifact streams one bundle artifact into the wired
+// object store under tb-exports/<tenant>/<id>/<name> and returns the
+// canonical blob key recorded in the manifest. The local copy under
+// TB_EXPORT_DIR stays as a cache. Content type follows the artifact
+// (JSON vs gzip); a Put failure aborts the bundle build (the request
+// stays PENDING — an export is never half-produced).
+func (d *deps) uploadTBExportArtifact(ctx context.Context, dir, tenant, id string, fe tbexport.FileEntry) (string, error) {
+	key, err := blobstore.Key(tenant, id, fe.Name)
+	if err != nil {
+		return "", err
+	}
+	key = "tb-exports/" + key
+	f, err := os.Open(filepath.Join(dir, fe.Name))
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	contentType := "application/json"
+	if strings.HasSuffix(fe.Name, ".gz") {
+		contentType = "application/gzip"
+	}
+	if err := d.blob.Put(ctx, key, f, fe.Bytes, contentType); err != nil {
+		return "", err
+	}
+	return key, nil
 }
 
 // hashFile streams one artifact into sha256 (manifest convention shared

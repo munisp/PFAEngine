@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 
 from pfa_ml.graph import FraudGraph
-from pfa_ml.models.gnn import GraphSAGEFraud
+from pfa_ml.models.gnn import load_gnn
 from pfa_ml.registry import Registry
 
 
@@ -24,11 +24,12 @@ def compute_embeddings(data_dir: str | Path, out: str | Path) -> dict:
     rec = reg.get("fraudfusion", "champion")
     if rec is None:
         raise RuntimeError("no champion registered")
-    gnn = GraphSAGEFraud()
-    gnn.load_state_dict(torch.load(f"{rec['path']}/gnn.pt",
-                                   map_location="cpu", weights_only=True))
-    gnn.eval()
-    g = FraudGraph.build(data_dir)
+    # load_gnn infers the tower architecture from the checkpoint; the
+    # graph is built in the tower's feature mode (base vs Wave-28
+    # struct) so nightly embeddings match the serving path.
+    gnn = load_gnn(torch.load(f"{rec['path']}/gnn.pt",
+                              map_location="cpu", weights_only=True))
+    g = FraudGraph.build(data_dir, feat_mode=gnn.feat_mode)
     with torch.no_grad():
         emb = gnn.embed(torch.as_tensor(g.node_feat),
                         torch.as_tensor(g.edge_index())).numpy()

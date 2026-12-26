@@ -497,14 +497,22 @@ func routes(q Querier) *http.ServeMux {
 func main() {
 	// Read-only analytics: data comes from the `analytics` schema populated
 	// by analytics/run.py. Missing DSN or schema => 503s, never fake data.
+	//
+	// Wave 28 (docs/PG-HA.md): this service issues ONLY read-only SELECTs
+	// against the analytics marts, so it resolves appx.ReadDSN() —
+	// READ_DATABASE_URL (a streaming read replica) when set, else
+	// DATABASE_URL. LAG CAVEAT: mart rows may trail the primary by the
+	// replication lag; analytics consumers are explicitly freshness-
+	// tolerant (the /v1/analytics/cdc-status endpoint already surfaces
+	// pipeline lag), so this is a safe replica read path.
 	var q Querier
-	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
+	if dsn := appx.ReadDSN(); dsn != "" {
 		pq, err := newPGQuerier(context.Background(), dsn)
 		if err != nil {
-			log.Printf("analytics-svc: DATABASE_URL set but connection failed (%v) — serving 503 ANALYTICS_NOT_READY", err)
+			log.Printf("analytics-svc: read DSN set but connection failed (%v) — serving 503 ANALYTICS_NOT_READY", err)
 		} else {
 			q = pq
-			log.Printf("analytics-svc: serving from Postgres analytics schema")
+			log.Printf("analytics-svc: serving from Postgres analytics schema (read DSN: replica when READ_DATABASE_URL set, else primary)")
 		}
 	} else {
 		log.Printf("analytics-svc: DATABASE_URL unset — serving 503 ANALYTICS_NOT_READY")

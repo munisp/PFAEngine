@@ -110,8 +110,9 @@ POST :8090/v1/audit/verify → {"verified":true,"events":5}
 GET .../search?q=reassign → {"engine":"projection","count":3}   # logged fallback
 POST .../events           → 201 seq=6                            # hot path unaffected
 # recovery: engine returns to opensearch; the seq=6 doc written during the
-# outage is NOT in the index (see Gaps — no reindex yet). Chain verify
-# after a 2000-event load: {"verified":true,"events":2000}.
+# outage is NOT in the index until repaired (see Gaps — the Wave 26
+# reindex route, POST /v1/audit/reindex, closes exactly this hole). Chain
+# verify after a 2000-event load: {"verified":true,"events":2000}.
 ```
 
 ## Throughput sample (this sandbox, 1 GB heap, single node)

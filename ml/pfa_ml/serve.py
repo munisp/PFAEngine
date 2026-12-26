@@ -53,7 +53,7 @@ from pfa_ml.drift import psi
 from pfa_ml.features import encode_tabular, encode_sequence
 from pfa_ml.graph_index import GraphContextIndex
 from pfa_ml.models.fraud_fusion import FraudFusion
-from pfa_ml.models.gnn import GraphSAGEFraud
+from pfa_ml.models.gnn import load_gnn
 from pfa_ml.registry import Registry
 
 torch.set_num_threads(4)
@@ -300,10 +300,11 @@ def load_champion(reg: Registry | None = None) -> bool:
     gnn = None
     gnn_p = f"{path}/gnn.pt"
     if os.path.exists(gnn_p):
-        gnn = GraphSAGEFraud()
-        gnn.load_state_dict(torch.load(gnn_p, map_location="cpu",
-                                       weights_only=True))
-        gnn.eval()
+        # load_gnn infers the tower architecture from the checkpoint
+        # (legacy mean tower vs Wave-28 towers) so every registered
+        # version keeps loading through this one path.
+        gnn = load_gnn(torch.load(gnn_p, map_location="cpu",
+                                  weights_only=True))
     meta = json.loads(open(f"{path}/meta.json").read())
     with _lock:
         _state.update(model=model, threshold=meta["threshold"],

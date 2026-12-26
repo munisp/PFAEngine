@@ -1,0 +1,698 @@
+{
+  "generated_at": 1798316610,
+  "dataset": {
+    "members": 800,
+    "months": 10,
+    "seed": 4242
+  },
+  "protocol": "train-window GNN, inductive full-window embeddings (docs/ML-V7.md contract), band = A5-ring/A5-own/A5-all vs H9",
+  "band_support": {
+    "a5_ring": 11,
+    "a5_own": 7,
+    "h9": 74
+  },
+  "controls": {
+    "raw_member_max_sharing_idx9": {
+      "a5_ring": 0.9287,
+      "a5_own": 0.832
+    }
+  },
+  "candidates": [
+    {
+      "arch": "sage",
+      "pooling": "mean",
+      "feat_mode": "base",
+      "jk": false,
+      "init_seeds": [
+        4242,
+        7,
+        99
+      ],
+      "gnn_val_auc_train_window": 0.6886,
+      "head_band_auc": {
+        "a5_ring": 0.4087,
+        "a5_own": 0.2567,
+        "a5_all": 0.3496
+      },
+      "emb_band_auc": {
+        "a5_ring": 0.4247,
+        "a5_own": 0.4485,
+        "a5_all": 0.4449
+      },
+      "per_seed": [
+        {
+          "arch": "sage",
+          "pooling": "mean",
+          "feat_mode": "base",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.7381,
+          "head_band_auc": {
+            "a5_ring": 0.4361,
+            "a5_own": 0.2548,
+            "a5_all": 0.3656
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.4128,
+            "a5_own": 0.444,
+            "a5_all": 0.4242
+          }
+        },
+        {
+          "arch": "sage",
+          "pooling": "mean",
+          "feat_mode": "base",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.7394,
+          "head_band_auc": {
+            "a5_ring": 0.3907,
+            "a5_own": 0.2162,
+            "a5_all": 0.3228
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.4091,
+            "a5_own": 0.4479,
+            "a5_all": 0.4159
+          }
+        },
+        {
+          "arch": "sage",
+          "pooling": "mean",
+          "feat_mode": "base",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.5884,
+          "head_band_auc": {
+            "a5_ring": 0.3993,
+            "a5_own": 0.2992,
+            "a5_all": 0.3604
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.4521,
+            "a5_own": 0.4537,
+            "a5_all": 0.4947
+          }
+        }
+      ]
+    },
+    {
+      "arch": "sage_mps",
+      "pooling": "mps",
+      "feat_mode": "base",
+      "jk": false,
+      "init_seeds": [
+        4242,
+        7,
+        99
+      ],
+      "gnn_val_auc_train_window": 0.6606,
+      "head_band_auc": {
+        "a5_ring": 0.4607,
+        "a5_own": 0.4311,
+        "a5_all": 0.4492
+      },
+      "emb_band_auc": {
+        "a5_ring": 0.6122,
+        "a5_own": 0.7986,
+        "a5_all": 0.6819
+      },
+      "per_seed": [
+        {
+          "arch": "sage_mps",
+          "pooling": "mps",
+          "feat_mode": "base",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.6116,
+          "head_band_auc": {
+            "a5_ring": 0.3501,
+            "a5_own": 0.2181,
+            "a5_all": 0.2988
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.5885,
+            "a5_own": 0.7548,
+            "a5_all": 0.6997
+          }
+        },
+        {
+          "arch": "sage_mps",
+          "pooling": "mps",
+          "feat_mode": "base",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.7058,
+          "head_band_auc": {
+            "a5_ring": 0.5479,
+            "a5_own": 0.5946,
+            "a5_all": 0.5661
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.5491,
+            "a5_own": 0.834,
+            "a5_all": 0.6291
+          }
+        },
+        {
+          "arch": "sage_mps",
+          "pooling": "mps",
+          "feat_mode": "base",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.6645,
+          "head_band_auc": {
+            "a5_ring": 0.484,
+            "a5_own": 0.4807,
+            "a5_all": 0.4827
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.699,
+            "a5_own": 0.8069,
+            "a5_all": 0.717
+          }
+        }
+      ]
+    },
+    {
+      "arch": "sage_attn",
+      "pooling": "attn",
+      "feat_mode": "base",
+      "jk": false,
+      "init_seeds": [
+        4242,
+        7,
+        99
+      ],
+      "gnn_val_auc_train_window": 0.6249,
+      "head_band_auc": {
+        "a5_ring": 0.5053,
+        "a5_own": 0.4459,
+        "a5_all": 0.4823
+      },
+      "emb_band_auc": {
+        "a5_ring": 0.4185,
+        "a5_own": 0.4575,
+        "a5_all": 0.4492
+      },
+      "per_seed": [
+        {
+          "arch": "sage_attn",
+          "pooling": "attn",
+          "feat_mode": "base",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.4348,
+          "head_band_auc": {
+            "a5_ring": 0.5,
+            "a5_own": 0.3996,
+            "a5_all": 0.461
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.3956,
+            "a5_own": 0.4633,
+            "a5_all": 0.4587
+          }
+        },
+        {
+          "arch": "sage_attn",
+          "pooling": "attn",
+          "feat_mode": "base",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.6774,
+          "head_band_auc": {
+            "a5_ring": 0.5627,
+            "a5_own": 0.5521,
+            "a5_all": 0.5586
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.4251,
+            "a5_own": 0.473,
+            "a5_all": 0.4377
+          }
+        },
+        {
+          "arch": "sage_attn",
+          "pooling": "attn",
+          "feat_mode": "base",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.7626,
+          "head_band_auc": {
+            "a5_ring": 0.4533,
+            "a5_own": 0.3861,
+            "a5_all": 0.4272
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.4349,
+            "a5_own": 0.4363,
+            "a5_all": 0.4512
+          }
+        }
+      ]
+    },
+    {
+      "arch": "sage_struct",
+      "pooling": "mean",
+      "feat_mode": "struct",
+      "jk": false,
+      "init_seeds": [
+        4242,
+        7,
+        99
+      ],
+      "gnn_val_auc_train_window": 0.7084,
+      "head_band_auc": {
+        "a5_ring": 0.5016,
+        "a5_own": 0.3926,
+        "a5_all": 0.4592
+      },
+      "emb_band_auc": {
+        "a5_ring": 0.5737,
+        "a5_own": 0.4646,
+        "a5_all": 0.5195
+      },
+      "per_seed": [
+        {
+          "arch": "sage_struct",
+          "pooling": "mean",
+          "feat_mode": "struct",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.7058,
+          "head_band_auc": {
+            "a5_ring": 0.7678,
+            "a5_own": 0.5116,
+            "a5_all": 0.6682
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.6388,
+            "a5_own": 0.5039,
+            "a5_all": 0.5781
+          }
+        },
+        {
+          "arch": "sage_struct",
+          "pooling": "mean",
+          "feat_mode": "struct",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.7239,
+          "head_band_auc": {
+            "a5_ring": 0.4165,
+            "a5_own": 0.3456,
+            "a5_all": 0.3889
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.5749,
+            "a5_own": 0.4942,
+            "a5_all": 0.53
+          }
+        },
+        {
+          "arch": "sage_struct",
+          "pooling": "mean",
+          "feat_mode": "struct",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.6955,
+          "head_band_auc": {
+            "a5_ring": 0.3206,
+            "a5_own": 0.3205,
+            "a5_all": 0.3206
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.5074,
+            "a5_own": 0.3958,
+            "a5_all": 0.4505
+          }
+        }
+      ]
+    },
+    {
+      "arch": "sage_mps_struct",
+      "pooling": "mps",
+      "feat_mode": "struct",
+      "jk": false,
+      "init_seeds": [
+        4242,
+        7,
+        99
+      ],
+      "gnn_val_auc_train_window": 0.68,
+      "head_band_auc": {
+        "a5_ring": 0.4501,
+        "a5_own": 0.2645,
+        "a5_all": 0.3779
+      },
+      "emb_band_auc": {
+        "a5_ring": 0.683,
+        "a5_own": 0.814,
+        "a5_all": 0.7503
+      },
+      "per_seed": [
+        {
+          "arch": "sage_mps_struct",
+          "pooling": "mps",
+          "feat_mode": "struct",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.5806,
+          "head_band_auc": {
+            "a5_ring": 0.1929,
+            "a5_own": 0.2799,
+            "a5_all": 0.2267
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.6818,
+            "a5_own": 0.8166,
+            "a5_all": 0.7538
+          }
+        },
+        {
+          "arch": "sage_mps_struct",
+          "pooling": "mps",
+          "feat_mode": "struct",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.7329,
+          "head_band_auc": {
+            "a5_ring": 0.4472,
+            "a5_own": 0.11,
+            "a5_all": 0.3161
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.7076,
+            "a5_own": 0.834,
+            "a5_all": 0.7432
+          }
+        },
+        {
+          "arch": "sage_mps_struct",
+          "pooling": "mps",
+          "feat_mode": "struct",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.7265,
+          "head_band_auc": {
+            "a5_ring": 0.7101,
+            "a5_own": 0.4035,
+            "a5_all": 0.5908
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.6597,
+            "a5_own": 0.7915,
+            "a5_all": 0.7538
+          }
+        }
+      ]
+    },
+    {
+      "arch": "sage_attn_struct",
+      "pooling": "attn",
+      "feat_mode": "struct",
+      "jk": false,
+      "init_seeds": [
+        4242,
+        7,
+        99
+      ],
+      "gnn_val_auc_train_window": 0.6848,
+      "head_band_auc": {
+        "a5_ring": 0.4595,
+        "a5_own": 0.3713,
+        "a5_all": 0.4252
+      },
+      "emb_band_auc": {
+        "a5_ring": 0.5717,
+        "a5_own": 0.4813,
+        "a5_all": 0.5253
+      },
+      "per_seed": [
+        {
+          "arch": "sage_attn_struct",
+          "pooling": "attn",
+          "feat_mode": "struct",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.5755,
+          "head_band_auc": {
+            "a5_ring": 0.2678,
+            "a5_own": 0.4093,
+            "a5_all": 0.3228
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.5135,
+            "a5_own": 0.473,
+            "a5_all": 0.494
+          }
+        },
+        {
+          "arch": "sage_attn_struct",
+          "pooling": "attn",
+          "feat_mode": "struct",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.7923,
+          "head_band_auc": {
+            "a5_ring": 0.7752,
+            "a5_own": 0.3842,
+            "a5_all": 0.6231
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.6278,
+            "a5_own": 0.4768,
+            "a5_all": 0.5518
+          }
+        },
+        {
+          "arch": "sage_attn_struct",
+          "pooling": "attn",
+          "feat_mode": "struct",
+          "jk": false,
+          "gnn_val_auc_train_window": 0.6865,
+          "head_band_auc": {
+            "a5_ring": 0.3354,
+            "a5_own": 0.3205,
+            "a5_all": 0.3296
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.5737,
+            "a5_own": 0.4942,
+            "a5_all": 0.53
+          }
+        }
+      ]
+    },
+    {
+      "arch": "sage_struct_jk",
+      "pooling": "mean",
+      "feat_mode": "struct",
+      "jk": true,
+      "init_seeds": [
+        4242,
+        7,
+        99
+      ],
+      "gnn_val_auc_train_window": 0.6955,
+      "head_band_auc": {
+        "a5_ring": 0.3624,
+        "a5_own": 0.2381,
+        "a5_all": 0.314
+      },
+      "emb_band_auc": {
+        "a5_ring": 0.4988,
+        "a5_own": 0.4794,
+        "a5_all": 0.5155
+      },
+      "per_seed": [
+        {
+          "arch": "sage_struct_jk",
+          "pooling": "mean",
+          "feat_mode": "struct",
+          "jk": true,
+          "gnn_val_auc_train_window": 0.6697,
+          "head_band_auc": {
+            "a5_ring": 0.3403,
+            "a5_own": 0.3571,
+            "a5_all": 0.3468
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.4779,
+            "a5_own": 0.4498,
+            "a5_all": 0.4992
+          }
+        },
+        {
+          "arch": "sage_struct_jk",
+          "pooling": "mean",
+          "feat_mode": "struct",
+          "jk": true,
+          "gnn_val_auc_train_window": 0.6465,
+          "head_band_auc": {
+            "a5_ring": 0.3133,
+            "a5_own": 0.2085,
+            "a5_all": 0.2725
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.5688,
+            "a5_own": 0.4807,
+            "a5_all": 0.5638
+          }
+        },
+        {
+          "arch": "sage_struct_jk",
+          "pooling": "mean",
+          "feat_mode": "struct",
+          "jk": true,
+          "gnn_val_auc_train_window": 0.7703,
+          "head_band_auc": {
+            "a5_ring": 0.4337,
+            "a5_own": 0.1486,
+            "a5_all": 0.3228
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.4496,
+            "a5_own": 0.5077,
+            "a5_all": 0.4835
+          }
+        }
+      ]
+    },
+    {
+      "arch": "sage_mps_struct_jk",
+      "pooling": "mps",
+      "feat_mode": "struct",
+      "jk": true,
+      "init_seeds": [
+        4242,
+        7,
+        99
+      ],
+      "gnn_val_auc_train_window": 0.6512,
+      "head_band_auc": {
+        "a5_ring": 0.4095,
+        "a5_own": 0.2799,
+        "a5_all": 0.3591
+      },
+      "emb_band_auc": {
+        "a5_ring": 0.6757,
+        "a5_own": 0.7857,
+        "a5_all": 0.6917
+      },
+      "per_seed": [
+        {
+          "arch": "sage_mps_struct_jk",
+          "pooling": "mps",
+          "feat_mode": "struct",
+          "jk": true,
+          "gnn_val_auc_train_window": 0.6916,
+          "head_band_auc": {
+            "a5_ring": 0.4115,
+            "a5_own": 0.3012,
+            "a5_all": 0.3686
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.6646,
+            "a5_own": 0.7664,
+            "a5_all": 0.6899
+          }
+        },
+        {
+          "arch": "sage_mps_struct_jk",
+          "pooling": "mps",
+          "feat_mode": "struct",
+          "jk": true,
+          "gnn_val_auc_train_window": 0.6426,
+          "head_band_auc": {
+            "a5_ring": 0.4435,
+            "a5_own": 0.2915,
+            "a5_all": 0.3844
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.7101,
+            "a5_own": 0.8263,
+            "a5_all": 0.6914
+          }
+        },
+        {
+          "arch": "sage_mps_struct_jk",
+          "pooling": "mps",
+          "feat_mode": "struct",
+          "jk": true,
+          "gnn_val_auc_train_window": 0.6194,
+          "head_band_auc": {
+            "a5_ring": 0.3735,
+            "a5_own": 0.2471,
+            "a5_all": 0.3243
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.6523,
+            "a5_own": 0.7645,
+            "a5_all": 0.6937
+          }
+        }
+      ]
+    },
+    {
+      "arch": "sage_attn_struct_jk",
+      "pooling": "attn",
+      "feat_mode": "struct",
+      "jk": true,
+      "init_seeds": [
+        4242,
+        7,
+        99
+      ],
+      "gnn_val_auc_train_window": 0.6847,
+      "head_band_auc": {
+        "a5_ring": 0.4775,
+        "a5_own": 0.6718,
+        "a5_all": 0.5533
+      },
+      "emb_band_auc": {
+        "a5_ring": 0.5119,
+        "a5_own": 0.4434,
+        "a5_all": 0.5138
+      },
+      "per_seed": [
+        {
+          "arch": "sage_attn_struct_jk",
+          "pooling": "attn",
+          "feat_mode": "struct",
+          "jk": true,
+          "gnn_val_auc_train_window": 0.6232,
+          "head_band_auc": {
+            "a5_ring": 0.3759,
+            "a5_own": 0.5695,
+            "a5_all": 0.4512
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.4668,
+            "a5_own": 0.4421,
+            "a5_all": 0.4887
+          }
+        },
+        {
+          "arch": "sage_attn_struct_jk",
+          "pooling": "attn",
+          "feat_mode": "struct",
+          "jk": true,
+          "gnn_val_auc_train_window": 0.76,
+          "head_band_auc": {
+            "a5_ring": 0.6511,
+            "a5_own": 0.8185,
+            "a5_all": 0.717
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.4926,
+            "a5_own": 0.4749,
+            "a5_all": 0.5068
+          }
+        },
+        {
+          "arch": "sage_attn_struct_jk",
+          "pooling": "attn",
+          "feat_mode": "struct",
+          "jk": true,
+          "gnn_val_auc_train_window": 0.671,
+          "head_band_auc": {
+            "a5_ring": 0.4054,
+            "a5_own": 0.6274,
+            "a5_all": 0.4917
+          },
+          "emb_band_auc": {
+            "a5_ring": 0.5762,
+            "a5_own": 0.4131,
+            "a5_all": 0.5458
+          }
+        }
+      ]
+    }
+  ],
+  "seconds": 9.1
+}

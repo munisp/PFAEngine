@@ -1,0 +1,283 @@
+# =====================================================================
+# live-stack.yml — full live dependency stack + gated live test suites.
+#
+# AUTHORSHIP NOTE: this workflow was authored in an environment WITHOUT
+# docker (Wave 28). The YAML is syntax-validated and every image tag, env
+# gate, and script reference below was statically verified against the
+# repo (deploy/docker-compose.yml, the live *_test.go headers, go.mod),
+# but the FIRST REAL RUN happens on CI. Treat the first run as a shakeout
+# and expect container-tuning fixes, not logic fixes.
+#
+# Gated live suites (each gate surveyed from the test source):
+#   TEST_DATABASE_URL   — internal/store + ~40 packages (live PG)
+#   TB_ADDRESSES / TB_CLUSTER_ID — internal/tbledger/smoke_test.go (TB 0.17.0)
+#   PERMIFY_LIVE_URL    — internal/permify/live_test.go     (permify v1.7.2)
+#   TEST_KAFKA_BROKERS  — internal/stream/kafka_integration_test.go
+#
+# Deliberately NOT set globally (unit tests assert their unset behaviour
+# or use httptest fakes — surveyed in Wave 28):
+#   TEMPORAL_HOST_PORT (cmd/transfer nil-starter test), KEYCLOAK_ISSUER,
+#   DAPR_HTTP_PORT, OPENSEARCH_URL. Temporal/Keycloak/Dapr/OpenSearch run
+#   here for stack-parity smoke checks only.
+#
+# Keycloak, Dapr, and TigerBeetle run as docker steps (GitHub `services:`
+# cannot pass container commands/args; TB needs format-then-start).
+# =====================================================================
+
+name: live-stack
+
+on:
+  workflow_dispatch: # heavy job: run on demand
+  schedule:
+    - cron: "0 3 * * 1" # weekly Monday 03:00 UTC
+
+jobs:
+  live-stack:
+    name: Live dependency stack + gated suites
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    services:
+      # Postgres 15 — the version the repo is tested on (docs/PG-HA.md).
+      # postgis variant (compose uses postgis/postgis:16-3.4) so migration
+      # 0010_postgis.sql applies too; cmd/migrate runs the full set.
+      postgres:
+        image: postgis/postgis:15-3.4
+        env:
+          POSTGRES_PASSWORD: pfaengine
+          POSTGRES_DB: pfaengine
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pfaengine"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+
+      # Kafka 3.8.0 KRaft single-node (mirrors deploy/docker-compose.yml;
+      # advertised listener repointed at localhost for the runner network).
+      kafka:
+        image: apache/kafka:3.8.0
+        ports: ["9092:9092"]
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          CLUSTER_ID: pfaengine-kraft-cluster-001
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"
+          --health-interval 10s --health-timeout 10s --health-retries 12
+          --health-start-period 20s
+
+      # Permify v1.7.2 (pinned in compose). Memory engine here: the live
+      # test covers schema write / relationship write-delete / set-
+      # exclusion, all of which the memory engine supports; compose runs
+      # the postgres engine with its own `permify` database.
+      permify:
+        image: permify/permify:v1.7.2
+        ports: ["3476:3476", "3478:3478"]
+        env:
+          PERMIFY_DATABASE_ENGINE: memory
+        options: >-
+          --health-cmd "wget -qO- http://localhost:3476/healthz || exit 1"
+          --health-interval 10s --health-timeout 3s --health-retries 12
+          --health-start-period 15s
+
+      # OpenSearch 2 single-node, security disabled (compose parity).
+      opensearch:
+        image: opensearchproject/opensearch:2
+        ports: ["9200:9200"]
+        env:
+          discovery.type: single-node
+          DISABLE_SECURITY_PLUGIN: "true"
+          DISABLE_INSTALL_DEMO_CONFIG: "true"
+          OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+        options: >-
+          --health-cmd "bash -c 'exec 3<>/dev/tcp/127.0.0.1/9200'"
+          --health-interval 15s --health-timeout 5s --health-retries 12
+          --health-start-period 30s
+
+      # Temporal 1.25 auto-setup on the postgres service (compose parity).
+      # Stack-parity smoke only: no Go live-test gate exists (Wave 28
+      # survey); TEMPORAL_HOST_PORT must NOT be set for go test (header).
+      # auto-setup retries the DB connection until postgres is healthy.
+      temporal:
+        image: temporalio/auto-setup:1.25
+        ports: ["7233:7233", "8233:8233"]
+        env:
+          DB: postgresql
+          DB_PORT: 5432
+          POSTGRES_USER: postgres
+          POSTGRES_PWD: pfaengine
+          POSTGRES_SEEDS: postgres
+          DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+        options: >-
+          --health-cmd "bash -c 'exec 3<>/dev/tcp/127.0.0.1/7233'"
+          --health-interval 15s --health-timeout 5s --health-retries 20
+          --health-start-period 60s
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23" # matches ci.yml / go.mod toolchain line
+          cache: true # Go module cache
+
+      # Keycloak 26.0 start-dev (DEV ONLY — never production; compose note).
+      # Runs as a step: GH `services:` cannot pass the kc.sh `start-dev`
+      # command. --network host reaches it at localhost from later steps.
+      - name: Start Keycloak (start-dev, dev only)
+        run: |
+          docker run -d --name keycloak --network host \
+            -e KEYCLOAK_ADMIN=admin -e KEYCLOAK_ADMIN_PASSWORD=admin \
+            -e KC_HEALTH_ENABLED=true \
+            quay.io/keycloak/keycloak:26.0 start-dev
+          for i in $(seq 1 60); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:9000/health/ready || true)
+            [ "$code" = "200" ] && { echo "keycloak ready"; exit 0; }
+            sleep 2
+          done
+          echo "keycloak did not become ready" >&2; exit 1
+
+      # Dapr placement + one standalone sidecar (compose parity,
+      # docs/DAPR.md). No app behind the sidecar — metadata smoke only.
+      - name: Start Dapr (placement + sidecar)
+        run: |
+          docker run -d --name placement --network host \
+            daprio/placement:1.14.4 ./placement --port 50005
+          docker run -d --name daprd --network host \
+            daprio/daprd:1.14.4 \
+            ./daprd --app-id=ci --dapr-http-port=3500 \
+              --placement-host-address=127.0.0.1:50005 --log-level=warn
+          sleep 5
+          curl -sf http://localhost:3500/v1.0/metadata >/dev/null && echo "daprd up"
+
+      # TigerBeetle 0.17.0 — pinned to tigerbeetle-go v0.17.0 (go.mod).
+      # Single-node dev cluster per internal/tbledger/smoke_test.go header.
+      - name: Start TigerBeetle 0.17.0 (single-node)
+        run: |
+          docker volume create tbdata
+          docker run --rm -v tbdata:/data \
+            ghcr.io/tigerbeetle/tigerbeetle:0.17.0 \
+            format --cluster=0 --replica=0 --replica-count=1 \
+            /data/pfaengine_0_0.tigerbeetle
+          docker run -d --name tigerbeetle -p 3001:3000 -v tbdata:/data \
+            ghcr.io/tigerbeetle/tigerbeetle:0.17.0 \
+            start --addresses=0.0.0.0:3000 /data/pfaengine_0_0.tigerbeetle
+          sleep 3
+          docker logs tigerbeetle 2>&1 | tail -5
+
+      # Caddy edge: build the repo's pinned image (Caddy 2.11.4 +
+      # ratelimit; WAF module off by default, deploy/caddy/Dockerfile) and
+      # validate the shipped Caddyfile.
+      - name: Build + validate Caddy edge image
+        run: |
+          docker build -t pfaengine/caddy-ci deploy/caddy
+          mkdir -p apps/staff-portal/dist apps/member-pwa/dist
+          docker run --rm \
+            -v "$PWD/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -e DOMAIN=localhost \
+            pfaengine/caddy-ci \
+            caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      # Run the edge with the openappsec agent sharing its IPC namespace
+      # (compose `waf` profile parity, docs/OPENAPPSEC.md). The Caddyfile
+      # WAF block stays commented (stock posture); the agent runs in local
+      # standalone mode with the repo policy (deploy/openappsec/).
+      - name: Run Caddy + openappsec agent (WAF profile parity)
+        run: |
+          docker run -d --name caddy --ipc shareable \
+            -p 8081:80 \
+            -v "$PWD/deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            -v "$PWD/apps/staff-portal/dist:/srv/staff-portal:ro" \
+            -v "$PWD/apps/member-pwa/dist:/srv/member-pwa:ro" \
+            -e DOMAIN=localhost -e TLS_EMAIL= \
+            pfaengine/caddy-ci
+          docker run -d --name openappsec-agent \
+            --ipc container:caddy \
+            -v "$PWD/deploy/openappsec:/ext/appsec" \
+            -e autoPolicyLoad=true \
+            -e registered_server="Caddy Server" \
+            ghcr.io/openappsec/agent:1.1.31@sha256:e101ff04e5cd3f9a3096f10151228868c86a8d32830b426c9b00d955da25c669 \
+            /cp-nano-agent --no-upgrade
+          sleep 10
+          docker exec caddy wget -q -O /dev/null http://127.0.0.1:2019/config/
+          echo "caddy admin API healthy"
+
+      # Migrations via the repo's own runner (superuser DSN — DDL).
+      - name: Apply migrations (cmd/migrate)
+        run: go run ./cmd/migrate
+        env:
+          DATABASE_URL: postgres://postgres:pfaengine@localhost:5432/pfaengine?sslmode=disable
+          MIGRATIONS_DIR: db/migrations
+
+      - name: gofmt check
+        run: |
+          out="$(gofmt -l cmd internal)"
+          if [ -n "$out" ]; then
+            echo "gofmt needed on:"; echo "$out"; exit 1
+          fi
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      # Full suite against live Postgres. Gate vars for the OTHER stacks
+      # are scoped to their own steps below (see header for why
+      # TEMPORAL_HOST_PORT / KEYCLOAK_ISSUER / DAPR_HTTP_PORT stay unset).
+      - name: Go test (live Postgres)
+        run: go test ./...
+        env:
+          TEST_DATABASE_URL: postgres://postgres:pfaengine@localhost:5432/pfaengine?sslmode=disable
+
+      - name: TigerBeetle live smoke (internal/tbledger)
+        run: go test ./internal/tbledger/ -run TestSmokeRealCluster -v
+        env:
+          TB_ADDRESSES: "3001"
+          TB_CLUSTER_ID: "0"
+
+      - name: Permify live smoke (internal/permify)
+        run: go test ./internal/permify/ -run TestLivePermifySmoke -v
+        env:
+          PERMIFY_LIVE_URL: http://localhost:3476
+
+      - name: Kafka integration (internal/stream)
+        run: go test ./internal/stream/ -run TestKafkaKeyedOrderingIntegration -v
+        env:
+          TEST_KAFKA_BROKERS: localhost:9092
+
+      # Stack-parity smoke for the services without Go live-test gates.
+      - name: Stack smoke (temporal / keycloak / opensearch)
+        run: |
+          echo "== temporal grpc port =="; (exec 3<>/dev/tcp/127.0.0.1/7233) && echo up
+          echo "== keycloak realm =="; curl -sf http://localhost:8080/realms/master >/dev/null && echo up
+          echo "== opensearch =="; curl -sf http://localhost:9200 >/dev/null && echo up
+
+      # Wave 28 seam: live proof that READ_DATABASE_URL routes read-only
+      # paths to a second instance (internal/store/read_replica_routing_test.go).
+      - name: Read-replica routing live proof (second PG instance)
+        run: |
+          docker run -d --name pg-replica -p 55437:5432 \
+            -e POSTGRES_PASSWORD=pfaengine -e POSTGRES_DB=pfaengine \
+            postgres:15
+          for i in $(seq 1 30); do
+            docker exec pg-replica pg_isready -U postgres -d pfaengine && break
+            sleep 2
+          done
+          MIGRATIONS_DIR=db/migrations \
+          DATABASE_URL='postgres://postgres:pfaengine@localhost:55437/pfaengine?sslmode=disable' \
+            go run ./cmd/migrate
+          TEST_DATABASE_URL='postgres://postgres:pfaengine@localhost:5432/pfaengine?sslmode=disable' \
+          TEST_READ_DATABASE_URL='postgres://postgres:pfaengine@localhost:55437/pfaengine?sslmode=disable' \
+            go test ./internal/store/ -run TestReadReplicaRouting -v
+
+      - name: Tear down ad-hoc containers
+        if: always()
+        run: |
+          docker rm -f pg-replica tigerbeetle caddy openappsec-agent keycloak placement daprd 2>/dev/null || true
+          docker volume rm tbdata 2>/dev/null || true

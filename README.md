@@ -14,21 +14,48 @@ and a regulator adapter framework covering Nigeria (PenCom), Ghana, Kenya,
 South Africa, and Egypt.
 
 ```
-cmd/                 15 service binaries (§4 of the Architecture Report)
+cmd/                 service binaries + ops tooling (§4 of the Architecture Report)
 internal/            domain packages — all business logic, unit-tested
 ledger-core/         Rust hot path: deterministic double-entry (AR-11)
 api/openapi.yaml     API contract (§6 API inventory)
-db/migrations/       PostgreSQL schema — tenant-scoped, no floats (§5, DA-01..07)
+db/migrations/       PostgreSQL schema — tenant-scoped, no floats (§5, DA-01..07; 0042 latest)
 deploy/              docker-compose full stack + k8s base (§3.2, NFR-11)
 rules/               versioned rule packs (NFR-19, SCM-15, REG-08)
-docs/                traceability matrix and completion report
+docs/                traceability matrix, scorecard, runbooks, live-verification transcripts
 ```
+
+## Current status (Wave 28 — final)
+
+The platform is **production-shaped and production-honest**: every
+component is scored in [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md)
+with an explicit verification tier — live-verified (real server,
+transcript in-repo), simulator/hermetic-verified, or unrun/external-only.
+Highlights:
+
+- **Ledger**: Postgres WORM journal (HA live-drilled — streaming
+  replication, RPO=0 failover) with TigerBeetle adopted behind the
+  fail-closed AC-05 gate (5/6 capabilities evidenced; only the full 72h
+  soak outstanding — `cmd/tbsoak`).
+- **Live-verified**: Temporal workflows, Permify staff policy plane
+  (per-pack claimsfast), Keycloak OIDC (real 26.0.8), APISIX API plane
+  (load-tested), Kafka (KRaft, acks=-1 on the wire), Dapr sidecar,
+  OpenSearch audit search (+ reindex), MLflow tracking.
+- **Member surface**: PWA (store-ready for TWA), Flutter app, WhatsApp /
+  USSD / SMS channels, staff portal; device_id capture feeding the
+  fraud stack (champion v4, four honest challenger gate rejections).
+- **Rails**: Mojaloop DFSP connector (simulator-verified), Paystack /
+  OPay / NIP instant top-ups with signed settlement webhooks, Remita —
+  all fail-closed when credentials are absent.
+- **What remains is external, not code**: PenCom bilateral specs, vendor
+  credentials, store enrollment, Mojaloop hub onboarding, the TB 72h
+  soak, the first CI live-stack run, and Postgres ops hardening — the
+  single runbook is [docs/GO-LIVE.md](docs/GO-LIVE.md).
 
 ## Quick start
 
 ```bash
 go test ./...            # all domain logic incl. golden rule tests
-go build ./...           # 16 services
+go build ./...           # all service binaries + tooling
 (cd ledger-core && cargo test)   # Rust hot path
 docker compose -f deploy/docker-compose.yml up   # full stack
 ```
@@ -352,5 +379,70 @@ Any rules-engine change that alters these numbers fails CI.
   `flutter pub get && flutter run` on any machine with the SDK.
 - Remaining Postgres repos: transfer/recon/ledger hot path.
 
-See `docs/TRACEABILITY.md` for requirement-ID → code mapping and
-`docs/COMPLETION.md` for the completion score.
+## Documentation index
+
+Orientation and readiness:
+
+- [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md) — final
+  component scorecard with live / simulator / unrun verification tiers
+- [docs/GO-LIVE.md](docs/GO-LIVE.md) — runbook for every remaining
+  external-only item
+- [docs/TRACEABILITY.md](docs/TRACEABILITY.md) — requirement-ID → code
+  mapping
+- [docs/COMPLETION.md](docs/COMPLETION.md) — historical completion
+  report (v1, wave-stamped)
+- [docs/ADDITIONAL-REQUIREMENTS.md](docs/ADDITIONAL-REQUIREMENTS.md),
+  [docs/T18-READINESS.md](docs/T18-READINESS.md)
+
+Core platform:
+
+- Ledger & data: [docs/TIGERBEETLE.md](docs/TIGERBEETLE.md),
+  [docs/PG-HA.md](docs/PG-HA.md), [docs/LEDGER-BACKUP.md](docs/LEDGER-BACKUP.md),
+  [docs/RUNBOOK-DB.md](docs/RUNBOOK-DB.md), [docs/DR.md](docs/DR.md),
+  [docs/CDC.md](docs/CDC.md), [docs/EVENTS.md](docs/EVENTS.md),
+  [docs/OBJECT-STORAGE.md](docs/OBJECT-STORAGE.md), [docs/OPENDAL.md](docs/OPENDAL.md)
+- Regulatory & money rails: [docs/PENCOM-RAILS.md](docs/PENCOM-RAILS.md),
+  [docs/RAILS.md](docs/RAILS.md), [docs/MOJALOOP.md](docs/MOJALOOP.md),
+  [docs/PAYROLL-PSSP.md](docs/PAYROLL-PSSP.md), [docs/FCY.md](docs/FCY.md),
+  [docs/PROJECTION.md](docs/PROJECTION.md), [docs/SECLEND-IAMALIVE.md](docs/SECLEND-IAMALIVE.md),
+  [docs/LIVENESS.md](docs/LIVENESS.md), [docs/GEOSPATIAL.md](docs/GEOSPATIAL.md)
+- Workflows: [docs/SCHEDULER-WORKFLOWS.md](docs/SCHEDULER-WORKFLOWS.md),
+  [docs/TEMPORAL-LIVE.md](docs/TEMPORAL-LIVE.md)
+
+Infrastructure, security, live verifications:
+
+- [docs/INFRA-TUNING.md](docs/INFRA-TUNING.md) (Wave-17 scorecard,
+  superseded), [docs/CADDY.md](docs/CADDY.md), [docs/APISIX.md](docs/APISIX.md),
+  [docs/OPENAPPSEC.md](docs/OPENAPPSEC.md), [docs/KEYCLOAK.md](docs/KEYCLOAK.md),
+  [docs/PERMIFY.md](docs/PERMIFY.md), [docs/DAPR.md](docs/DAPR.md),
+  [docs/KAFKA-LIVE.md](docs/KAFKA-LIVE.md),
+  [docs/OPENSEARCH-LIVE.md](docs/OPENSEARCH-LIVE.md),
+  [docs/OBSERVABILITY.md](docs/OBSERVABILITY.md),
+  [docs/SECURITY.md](docs/SECURITY.md), [docs/TLS.md](docs/TLS.md),
+  [docs/CILIUM-EBPF.md](docs/CILIUM-EBPF.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md)
+
+ML / analytics:
+
+- [docs/T18-AIML.md](docs/T18-AIML.md), [docs/ML-A2-A4-EVASION.md](docs/ML-A2-A4-EVASION.md),
+  [docs/ML-A5-H9.md](docs/ML-A5-H9.md), [docs/ML-V7.md](docs/ML-V7.md),
+  [docs/MLFLOW.md](docs/MLFLOW.md), [docs/ANALYTICS.md](docs/ANALYTICS.md)
+
+Member channels, apps, vendors:
+
+- [docs/MEMBER-CHANNELS.md](docs/MEMBER-CHANNELS.md), [docs/MOBILE-APP.md](docs/MOBILE-APP.md),
+  [docs/USSD.md](docs/USSD.md), [docs/UX-MOBILE.md](docs/UX-MOBILE.md),
+  [docs/UX-PWA.md](docs/UX-PWA.md), [docs/UX-STAFF.md](docs/UX-STAFF.md),
+  [docs/UX-WHATSAPP.md](docs/UX-WHATSAPP.md),
+  [docs/APP-STORE-RELEASE.md](docs/APP-STORE-RELEASE.md),
+  [docs/VENDOR-ADAPTERS.md](docs/VENDOR-ADAPTERS.md),
+  [docs/INTEGRATION-analytics.md](docs/INTEGRATION-analytics.md),
+  [docs/INTEGRATION-geo.md](docs/INTEGRATION-geo.md)
+
+Domain wave reports (wave-stamped):
+
+- [docs/T20-CASEMGMT-CRM.md](docs/T20-CASEMGMT-CRM.md),
+  [docs/T21-REGULATORY-SURFACE.md](docs/T21-REGULATORY-SURFACE.md),
+  [docs/T22-EKYC-KYB.md](docs/T22-EKYC-KYB.md),
+  [docs/WAVE9-APA-CSSA-FUNDVII.md](docs/WAVE9-APA-CSSA-FUNDVII.md),
+  [docs/WAVE13-PPP-CHILD-RSA.md](docs/WAVE13-PPP-CHILD-RSA.md),
+  [docs/PRICING-PARTNERS.md](docs/PRICING-PARTNERS.md)

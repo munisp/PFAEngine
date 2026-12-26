@@ -29,10 +29,12 @@ def distributed_train(data_dir: str, epochs: int = 8,
     Falls back to plain training when Ray is unavailable.
     """
     from pfa_ml.graph import FraudGraph
+    from pfa_ml.models.gnn import DEFAULT_ARCH, make_gnn
     from pfa_ml.train import train_gnn
 
     if not _HAS_RAY:
-        g = FraudGraph.build(data_dir)
+        g = FraudGraph.build(data_dir,
+                             feat_mode=make_gnn(DEFAULT_ARCH).feat_mode)
         _, auc = train_gnn(g, epochs=epochs)
         return {"mode": "local-fallback", "gnn_val_auc": auc}
 
@@ -43,8 +45,10 @@ def distributed_train(data_dir: str, epochs: int = 8,
     def _worker(dd: str, ep: int):
         import torch
         from pfa_ml.graph import FraudGraph
+        from pfa_ml.models.gnn import DEFAULT_ARCH, make_gnn
         from pfa_ml.train import train_gnn
-        g = FraudGraph.build(dd)
+        g = FraudGraph.build(dd,
+                             feat_mode=make_gnn(DEFAULT_ARCH).feat_mode)
         model, auc = train_gnn(g, epochs=ep)
         return ({k: v.numpy() for k, v in model.state_dict().items()}, auc)
 

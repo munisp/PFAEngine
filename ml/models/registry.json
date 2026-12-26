@@ -418,12 +418,88 @@
           },
           "registered_at": 1798308386,
           "tracking": "file"
+        },
+        {
+          "version": 8,
+          "path": "/mnt/agents/output/PFAEngine/ml/models/fraudfusion/v8",
+          "metrics": {
+            "gnn_val_auc": 0.5554,
+            "fusion_val_auc": 0.9756,
+            "mcmc_threshold": 0.2225,
+            "cost_threshold": 0.0001,
+            "chosen_threshold": 0.2225,
+            "threshold_policy": "max(mcmc_threshold, cost_threshold)",
+            "precision": 0.2801,
+            "recall": 0.9116,
+            "per_archetype_recall": {
+              "A1": {
+                "support": 50,
+                "recall": 0.76,
+                "wilson95": [
+                  0.6259,
+                  0.857
+                ]
+              },
+              "A2": {
+                "support": 41,
+                "recall": 0.9756,
+                "wilson95": [
+                  0.874,
+                  0.9957
+                ]
+              },
+              "A3": {
+                "support": 30,
+                "recall": 0.9667,
+                "wilson95": [
+                  0.8333,
+                  0.9941
+                ]
+              },
+              "A4": {
+                "support": 30,
+                "recall": 0.9333,
+                "wilson95": [
+                  0.7868,
+                  0.9815
+                ]
+              },
+              "A5": {
+                "support": 30,
+                "recall": 1.0,
+                "wilson95": [
+                  0.8865,
+                  1.0
+                ]
+              }
+            },
+            "min_archetype_recall": 0.76,
+            "train_seconds": 24.6,
+            "gnn_embedding_mode": "train-window-inductive",
+            "gnn_arch": "sage_mps_struct",
+            "gnn_feat_mode": "struct",
+            "adversarial_evasion_rate": 0.5748
+          },
+          "meta": {
+            "data_source": "synthetic",
+            "dataset": "e0908e8f747fc13734c331e749648cff303db6c7e0982af88eeb8a0ada3c79b8",
+            "evasion_by_archetype": {
+              "A1": 0.7407,
+              "A2": 0.3,
+              "A3": 0.7647,
+              "A4": 0.9667,
+              "A5": 0.2778,
+              "overall": 0.5748
+            }
+          },
+          "registered_at": 1798316692,
+          "tracking": "file"
         }
       ],
       "stages": {
         "champion": 4,
         "archived": 3,
-        "challenger": 7
+        "challenger": 8
       }
     }
   }

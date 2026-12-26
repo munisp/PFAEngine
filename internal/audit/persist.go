@@ -69,6 +69,31 @@ func (s *Store) AttachRepo(r Repo) {
 	s.repo = r
 }
 
+// AttachReadRepo wires an OPTIONAL read-only repo — typically a pool
+// opened against READ_DATABASE_URL (a streaming read replica, see
+// docs/PG-HA.md). Only read-only, replication-lag-tolerant paths use it:
+// VerifyDB (nightly chain verification), Export (dual-control inspection
+// read) and the reindex chain snapshot. Append, Restore and the
+// read-through projection refresh keep using the primary repo — the
+// projection backs the search fallback and must never read a lagging
+// replica (read-your-own-write). Passing nil detaches it; read paths then
+// fall back to the primary repo. LAG CAVEAT: callers accept that reads
+// may trail the primary by the replication lag.
+func (s *Store) AttachReadRepo(r Repo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readRepo = r
+}
+
+// readRepoOr returns the read repo when attached, else the primary repo.
+// Callers hold s.mu.
+func (s *Store) readRepoOr() Repo {
+	if s.readRepo != nil {
+		return s.readRepo
+	}
+	return s.repo
+}
+
 // Restore replays the durable chain of one tenant into the projection.
 // Events already projected (by durable seq) are skipped, so Restore is
 // idempotent and safe to call on boot and repeatedly. It returns the
@@ -167,9 +192,13 @@ func (s *Store) mergeLocked(tenantID string, chain []Event) int {
 // maintenance path, migration 0017) rewrites prev/hash linkage or payload
 // bytes and is detected here. Without an attached Repo it falls back to
 // the in-memory VerifyAt (tenant/seq of the first bad projected event).
+// With a read replica attached (AttachReadRepo) verification reads the
+// replica: LAG CAVEAT — a chain verified there may be a prefix of the
+// primary's chain, which is fine for tamper detection (linkage is
+// checked, not freshness) but the newest events may not be covered yet.
 func (s *Store) VerifyDB(ctx context.Context) (string, uint64, error) {
 	s.mu.Lock()
-	repo := s.repo
+	repo := s.readRepoOr()
 	s.mu.Unlock()
 	if repo == nil {
 		idx, err := s.VerifyAt()
