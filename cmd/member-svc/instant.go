@@ -93,6 +93,10 @@ func (d *deps) instantTopup(w http.ResponseWriter, r *http.Request) {
 		AmountKobo     money.Kobo `json:"amount_kobo"`
 		Rail           string     `json:"rail"`
 		IdempotencyKey string     `json:"idempotency_key,omitempty"`
+		// DeviceID is the OPTIONAL opaque client device id (Wave 26;
+		// X-Device-ID header wins — see device.go). Fail-open: never
+		// required, recorded when present.
+		DeviceID string `json:"device_id,omitempty"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
@@ -163,17 +167,26 @@ func (d *deps) instantTopup(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusBadGateway, "RAIL_ERROR", err)
 		return
 	}
+	// Wave 26: OPTIONAL device capture (fail-open). The member-facing
+	// rails are where honest device context exists; recorded on the
+	// top-up record and in the member_device registry (0042).
+	deviceID := deviceIDFrom(r, in.DeviceID)
 	topup := contribution.InstantTopup{
 		Reference: ref, TenantID: tenant, MemberID: in.MemberID,
 		Rail: in.Rail, Amount: in.AmountKobo, Status: contribution.InstantPending,
 		EFCCReportable: efccReportable, InitiatedAt: time.Now().UTC(),
+		DeviceID: deviceID,
 	}
 	instantTopups.Put(topup, in.IdempotencyKey)
+	d.registerDevice(r.Context(), tenant, in.MemberID, deviceID)
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc",
 		Action: "contribution.instant.initiated", EntityType: "instant_topup", EntityID: ref,
 		After: map[string]any{
 			"member_id": in.MemberID, "rail": in.Rail, "amount_kobo": int64(in.AmountKobo),
 			"efcc_reportable": efccReportable, "idempotency_key": in.IdempotencyKey != "",
+			// Only the capture fact is audited, never the raw id (opaque
+			// client token; keep the audit surface PII-free).
+			"device_captured": deviceID != "",
 		}})
 	writeInstant(w, http.StatusCreated, topup, resp, false)
 }

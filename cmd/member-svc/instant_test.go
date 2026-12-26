@@ -165,3 +165,50 @@ func TestInstantTopupCapsAndFailures(t *testing.T) {
 		t.Fatalf("rail error code = %d, want 502", code)
 	}
 }
+
+// TestInstantTopupDeviceCapture covers the Wave 26 OPTIONAL device
+// capture (ML-A5-H9 §6): the X-Device-ID header wins over the body
+// field, the id lands on the stored top-up (the write-through anchor),
+// and a missing id is fail-open (never an error, no device recorded).
+func TestInstantTopupDeviceCapture(t *testing.T) {
+	paystack := &fakeRail{name: "paystack", resp: vendors.RailResponse{AuthorizationURL: "https://checkout.paystack.com/x"}}
+	stubRails(t, map[string]vendors.Rail{"paystack": paystack})
+	h := newTestDeps().handler()
+	memberID := onboardMemberC(t, h,
+		`{"full_name":"Dev Capture","dob":"1992-01-01","nin":"12345678910","phone":"+2348000000009"}`)
+	self := map[string]string{"X-Actor": memberID}
+
+	// Header wins over the body field.
+	hdr := map[string]string{"X-Actor": memberID, "X-Device-ID": "dev-hdr-1"}
+	rr := doHdr(t, h, http.MethodPost, "/api/v1/contributions/instant", "t1",
+		`{"member_id":"`+memberID+`","amount_kobo":100000,"rail":"paystack","device_id":"dev-body-1"}`, hdr)
+	if rr.Code != 201 {
+		t.Fatalf("status = %d (%s)", rr.Code, rr.Body.String())
+	}
+	topup, ok := instantTopups.ByReference(decodeInstant(t, rr.Body.Bytes()).Reference)
+	if !ok || topup.DeviceID != "dev-hdr-1" {
+		t.Fatalf("header capture = %+v, %v", topup, ok)
+	}
+
+	// Body field alone is captured too.
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/contributions/instant", "t1",
+		`{"member_id":"`+memberID+`","amount_kobo":200000,"rail":"paystack","device_id":"dev-body-2"}`, self)
+	if rr.Code != 201 {
+		t.Fatalf("status = %d (%s)", rr.Code, rr.Body.String())
+	}
+	topup, ok = instantTopups.ByReference(decodeInstant(t, rr.Body.Bytes()).Reference)
+	if !ok || topup.DeviceID != "dev-body-2" {
+		t.Fatalf("body capture = %+v, %v", topup, ok)
+	}
+
+	// Fail-open: no device id is never an error and records ''.
+	rr = doHdr(t, h, http.MethodPost, "/api/v1/contributions/instant", "t1",
+		`{"member_id":"`+memberID+`","amount_kobo":300000,"rail":"paystack"}`, self)
+	if rr.Code != 201 {
+		t.Fatalf("fail-open status = %d (%s)", rr.Code, rr.Body.String())
+	}
+	topup, ok = instantTopups.ByReference(decodeInstant(t, rr.Body.Bytes()).Reference)
+	if !ok || topup.DeviceID != "" {
+		t.Fatalf("device-less top-up = %+v, %v", topup, ok)
+	}
+}

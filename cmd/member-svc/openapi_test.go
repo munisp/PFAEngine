@@ -67,6 +67,10 @@ var documentedElsewhere = map[string]string{
 	"GET /v1/funds/{id}/nav":                 "cmd/fund-pricing",
 	"POST /v1/funds/{id}/nav":                "cmd/fund-pricing",
 	"POST /v1/webhooks":                      "cmd/api-gateway (BFF route)",
+	// Wave 26: OpenSearch repair path (durable-chain reindex) lives on
+	// the audit service; the gateway mounts it via the /api/v1/audit
+	// subtree.
+	"POST /v1/audit/reindex": "cmd/audit",
 }
 
 // TestOpenAPIContract asserts the member-svc route table and

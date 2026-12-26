@@ -103,6 +103,7 @@ import (
 	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/stream"
 	"github.com/munisp/pfaengine/internal/succession"
+	"github.com/munisp/pfaengine/internal/tbexport"
 	"github.com/munisp/pfaengine/internal/tenancy"
 	"github.com/munisp/pfaengine/internal/vendors"
 )
@@ -169,6 +170,11 @@ type deps struct {
 	microSplitPct *int
 	microRepo     *store.MicropensionRepo
 	microAcctRepo micropension.MicroRepo
+	// deviceRepo is the Wave 26 member_device registry (0042): the
+	// OPTIONAL opaque device id captured on the member-facing money
+	// routes (X-Device-ID / device_id body field, fail-open — see
+	// device.go). Nil unless DATABASE_URL is set.
+	deviceRepo *store.DeviceRepo
 	// Tranche 15a: MPG (₦52,500 minimum pension guarantee, PRA s.84) +
 	// PPF contribution ledger. mpgRepo is nil unless DATABASE_URL is set;
 	// mpgAssess caches assessments for the in-memory read path.
@@ -202,6 +208,10 @@ type deps struct {
 	literacy   *literacy.Engine
 	mortgage   *mortgage.Engine
 	claimsfast *claimsfast.Engine
+	// Wave 27: AC-05 dual-control-export — TigerBeetle evidence export
+	// requires two distinct staff actors (routes in jobs_tbexport.go;
+	// durable via the shared snapRepo like every pending-state engine).
+	tbexport   *tbexport.Engine
 	succession *succession.Engine
 	fraud      *fraud.Engine
 	readiness  *readiness.Engine
@@ -396,6 +406,8 @@ func main() {
 	var instantRepo *store.InstantRepo
 	// --- Wave 13 Track B: PPP + child RSA ---
 	var microRepo *store.MicropensionRepo
+	// Wave 26: member_device registry (0042, ML-A5-H9 §6 device capture).
+	var deviceRepo *store.DeviceRepo
 	// --- end Wave 13 Track B ---
 	// --- Wave 20 Track A: durable PPP account registry ---
 	var microAcctRepo micropension.MicroRepo
@@ -443,6 +455,7 @@ func main() {
 		instantRepo = store.NewInstantRepo(db)
 		// --- Wave 13 Track B: PPP + child RSA ---
 		microRepo = store.NewMicropensionRepo(db)
+		deviceRepo = store.NewDeviceRepo(db) // Wave 26: member_device registry (0042)
 		// --- end Wave 13 Track B ---
 		// --- Wave 20 Track A: durable PPP account registry ---
 		microAcctRepo = store.NewMicroRepo(db)
@@ -506,6 +519,8 @@ func main() {
 		// --- Wave 13 Track B: PPP + child RSA ---
 		microSplitPct: microSplitPct,
 		microRepo:     microRepo,
+		// Wave 26: member_device registry (0042).
+		deviceRepo: deviceRepo,
 		// --- Wave 20 Track A: durable PPP account registry ---
 		microAcctRepo:  microAcctRepo,
 		mpgEngine:      mpgEngine,
@@ -520,6 +535,7 @@ func main() {
 		literacy:       literacyEngine,
 		mortgage:       mortgage.NewEngine(),
 		claimsfast:     claimsfast.NewEngine(),
+		tbexport:       tbexport.NewEngine(),
 		succession:     succession.NewEngine(365 * 24 * time.Hour),
 		fraud:          fraud.NewEngine(),
 		readiness:      readiness.NewEngine(),
@@ -1047,6 +1063,8 @@ func main() {
 		d.glidepath.AttachSink(snapRepo)
 		d.literacy.AttachSink(snapRepo)
 		d.claimsfast.AttachSink(snapRepo)
+		// Wave 27: AC-05 dual-control-export requests survive restarts.
+		d.tbexport.AttachSink(snapRepo)
 		d.readiness.AttachSink(snapRepo)
 		d.diaspora.AttachSink(snapRepo)
 		d.fcy.AttachSink(snapRepo)
@@ -1078,6 +1096,7 @@ func main() {
 				"tenancy": d.tenants.Restore, "ekyc": d.ekyc.Restore, "kyb": d.kyb.Restore,
 				"roundup": d.roundup.Restore, "glidepath": d.glidepath.Restore,
 				"literacy": d.literacy.Restore, "claimsfast": d.claimsfast.Restore,
+				"tbexport":  d.tbexport.Restore,
 				"readiness": d.readiness.Restore, "diaspora": d.diaspora.Restore,
 				"fcy":     d.fcy.Restore,
 				"regfile": d.regfile.Restore, "esg": d.esg.Restore,
@@ -1630,6 +1649,11 @@ var apiRoutes = []routeEntry{
 	// cmd/scheduler — daily 07:17).
 	{"POST", "/api/v1/jobs/esign-expire", func(d *deps) http.HandlerFunc { return d.jobESignExpire }},
 	{"POST", "/api/v1/jobs/tb-parity", func(d *deps) http.HandlerFunc { return d.jobTBParity }},
+	// --- Wave 27: TigerBeetle dual-control evidence export (AC-05) ---
+	{"POST", "/api/v1/jobs/tb-evidence-export/request", func(d *deps) http.HandlerFunc { return d.jobTBEvidenceExportRequest }},
+	{"POST", "/api/v1/jobs/tb-evidence-export/{id}/approve", func(d *deps) http.HandlerFunc { return d.jobTBEvidenceExportApprove }},
+	{"GET", "/api/v1/jobs/tb-evidence-export/{id}", func(d *deps) http.HandlerFunc { return d.jobTBEvidenceExportGet }},
+	// --- end Wave 27: TigerBeetle dual-control evidence export (AC-05) ---
 	// --- end Wave 14 Track B: e-sign expiry job ---
 	// --- Wave 15 Track A: RBBRFA ---
 	// Retirement Benefits Bond Redemption Fund Account (routes_rbbrfa.go):

@@ -78,6 +78,13 @@ func (d *deps) autopayPlanCreate(w http.ResponseWriter, r *http.Request) {
 		Monthday   *int       `json:"monthday,omitempty"`
 		Rail       string     `json:"rail"`
 		RailRef    string     `json:"rail_ref,omitempty"`
+		// DeviceID is the OPTIONAL opaque client device id (Wave 26;
+		// X-Device-ID header wins — see device.go). Plan registration is
+		// the member-facing moment: the scheduled debit runs themselves
+		// are server-side (no client request exists at debit time), so
+		// the member-device edge is recorded in the member_device
+		// registry (0042), never on the autopay_run row. Fail-open.
+		DeviceID string `json:"device_id,omitempty"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
@@ -108,12 +115,18 @@ func (d *deps) autopayPlanCreate(w http.ResponseWriter, r *http.Request) {
 		autopayPlanError(w, err)
 		return
 	}
+	// Wave 26: OPTIONAL device capture (fail-open) at the member-facing
+	// registration moment — see the DeviceID field comment.
+	deviceID := deviceIDFrom(r, in.DeviceID)
+	d.registerDevice(r.Context(), tenant, memberID, deviceID)
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc",
 		Action: "autopay.plan_created", EntityType: "autopay_plan", EntityID: plan.ID,
 		After: map[string]any{
 			"member_id": plan.MemberID, "amount_kobo": int64(plan.AmountKobo),
 			"frequency": plan.Frequency, "rail": plan.Rail,
 			"next_run_on": plan.NextRunOn.Format("2006-01-02"),
+			// Only the capture fact is audited, never the raw id.
+			"device_captured": deviceID != "",
 		}})
 	httpsrv.WriteJSON(w, http.StatusCreated, map[string]any{"plan": plan})
 }

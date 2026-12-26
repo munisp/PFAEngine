@@ -71,13 +71,17 @@ func (d *deps) microAccount(personID string) (*micropension.Account, bool) {
 
 // persistMicroWithdrawal write-throughs one SLA row (best-effort: a
 // persistence failure is logged, never fatal to the payout flow).
-func (d *deps) persistMicroWithdrawal(ctx context.Context, tenant, personID string, w micropension.Withdrawal) {
+// deviceID is the OPTIONAL opaque client device id captured at the
+// withdrawal request (Wave 26, 0042; ” when the client omitted it or on
+// the settle re-save, which never clobbers the stored value).
+func (d *deps) persistMicroWithdrawal(ctx context.Context, tenant, personID string, w micropension.Withdrawal, deviceID string) {
 	if d.microRepo == nil {
 		return
 	}
 	rec := store.MicropensionWithdrawal{
 		ID: w.ID, TenantID: tenant, PersonID: personID, Amount: w.Amount,
 		RequestedAt: w.RequestedAt, DueAt: w.DueAt, PaidAt: w.PaidAt, Breach: w.Breach,
+		DeviceID: deviceID,
 	}
 	if err := d.microRepo.SaveWithdrawal(ctx, rec); err != nil {
 		log.Printf("member-svc: micropension withdrawal %s write-through: %v", w.ID, err)
@@ -194,6 +198,9 @@ func (d *deps) microWithdraw(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		AmountKobo     int64  `json:"amount_kobo"`
 		LivenessTicket string `json:"liveness_ticket,omitempty"`
+		// DeviceID is the OPTIONAL opaque client device id (Wave 26;
+		// X-Device-ID header wins — see device.go). Fail-open capture.
+		DeviceID string `json:"device_id,omitempty"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_JSON", err)
@@ -247,12 +254,18 @@ func (d *deps) microWithdraw(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenant := httpsrv.TenantOf(r)
-	d.persistMicroWithdrawal(r.Context(), tenant, id, rec)
+	// Wave 26: OPTIONAL device capture (fail-open) — the withdrawal leg
+	// is where A5 strikes, so it honestly carries device context.
+	deviceID := deviceIDFrom(r, in.DeviceID)
+	d.persistMicroWithdrawal(r.Context(), tenant, id, rec, deviceID)
+	d.registerDevice(r.Context(), tenant, id, deviceID)
 	d.persistMicroAccount(r.Context(), tenant, id, acctCopy) // Wave 20 Track A
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "micropension.withdrawal.requested",
 		EntityType: "micropension_withdrawal", EntityID: rec.ID,
 		After: map[string]any{"person_id": id, "amount_kobo": int64(rec.Amount),
-			"requested_at": rec.RequestedAt, "due_at": rec.DueAt}})
+			"requested_at": rec.RequestedAt, "due_at": rec.DueAt,
+			// Only the capture fact is audited, never the raw id.
+			"device_captured": deviceID != ""}})
 	httpsrv.WriteJSON(w, http.StatusCreated, rec)
 }
 
@@ -292,7 +305,9 @@ func (d *deps) microMarkPaid(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusConflict, "ALREADY_PAID", markErr)
 		return
 	}
-	d.persistMicroWithdrawal(r.Context(), tenant, ownerID, *settled)
+	// Settle re-save carries no device id (''): the upsert only advances
+	// paid_at/breach, so the request-time capture is never clobbered.
+	d.persistMicroWithdrawal(r.Context(), tenant, ownerID, *settled, "")
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "micropension.withdrawal.paid",
 		EntityType: "micropension_withdrawal", EntityID: id,
 		After: map[string]any{"person_id": ownerID, "paid_at": settled.PaidAt, "breach": settled.Breach}})
