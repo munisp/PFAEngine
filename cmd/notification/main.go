@@ -97,7 +97,8 @@ func main() {
 		d.ux.memberFor = memberPrefs.MemberForPhone
 		if base := os.Getenv("MEMBER_SVC_URL"); base != "" {
 			d.ux.escalate = httpEscalator(base, nil)
-			log.Printf("[notification] whatsapp human escalation -> %s (casemgmt COMPLAINT)", base)
+			d.ux.caseStatus = httpCaseStatus(base, nil)
+			log.Printf("[notification] whatsapp human escalation + case lookup -> %s (casemgmt)", base)
 		}
 	}
 	if wa.AccessToken != "" {

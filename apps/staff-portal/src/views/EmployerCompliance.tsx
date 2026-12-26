@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { Api, GroupLifeCoverage, GroupLifePolicy, GroupLifeRegisterInput, PCCApplication, PenaltySettleResult } from '../api';
 import { naira } from '../api';
+import { Badge, Empty, ErrMsg, parseApiErr } from '../ui';
 
 // EmployerCompliance (Wave 13 Track G): the staff UI for the Wave-12
 // employer-compliance surfaces — the PenCom PCC evidence-pack lifecycle
@@ -16,6 +17,7 @@ export default function EmployerCompliance({ api }: { api: Api }) {
   const [employerId, setEmployerId] = useState('');
   const [actor, setActor] = useState('staff-1');
   const [apps, setApps] = useState<PCCApplication[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState<PCCApplication>();
   const [year, setYear] = useState(defaultPeriodYear);
   const [rejectReason, setRejectReason] = useState('');
@@ -23,10 +25,17 @@ export default function EmployerCompliance({ api }: { api: Api }) {
   const [coverage, setCoverage] = useState<GroupLifeCoverage>();
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
+  // pending names the in-flight action — review/submit buttons show an
+  // unmistakable pending state so a dual-control decision can never be
+  // double-fired by a double-click.
+  const [pending, setPending] = useState('');
 
-  async function guard(fn: () => Promise<void>) {
-    setBusy(true); setMsg('');
-    try { await fn(); } catch (e) { setMsg(String(e)); } finally { setBusy(false); }
+  async function guard(fn: () => Promise<void>, pendingKey = '') {
+    setBusy(true); setPending(pendingKey); setMsg('');
+    try { await fn(); } catch (e) {
+      const err = parseApiErr(e);
+      setMsg(`${err.status ? `${err.status} ` : ''}${err.code ? `${err.code}: ` : ''}${err.detail}`);
+    } finally { setBusy(false); setPending(''); }
   }
 
   async function loadAll() {
@@ -37,10 +46,11 @@ export default function EmployerCompliance({ api }: { api: Api }) {
         api.groupLifeCoverage(employerId, actor),
       ]);
       setApps(a.applications ?? []);
+      setLoaded(true);
       setSelected(undefined);
       setGl({ current: g.current, history: g.history ?? [] });
       setCoverage(c);
-    });
+    }, 'load');
   }
 
   // Refetch just the PCC applications (the evidence packs carry the
@@ -51,13 +61,13 @@ export default function EmployerCompliance({ api }: { api: Api }) {
     setApps(list.applications ?? []);
   }
 
-  async function pccAction(fn: () => Promise<{ application: PCCApplication }>) {
+  async function pccAction(key: string, fn: () => Promise<{ application: PCCApplication }>) {
     await guard(async () => {
       const r = await fn();
       setSelected(r.application);
       const list = await api.pccApplications(employerId);
       setApps(list.applications ?? []);
-    });
+    }, key);
   }
 
   async function downloadPdf(appId: string) {
@@ -69,7 +79,7 @@ export default function EmployerCompliance({ api }: { api: Api }) {
       a.download = `pcc-pack-${appId}.pdf`;
       a.click();
       URL.revokeObjectURL(url);
-    });
+    }, `pdf-${appId}`);
   }
 
   const ev = selected?.evidence;
@@ -81,70 +91,110 @@ export default function EmployerCompliance({ api }: { api: Api }) {
   return (
     <section>
       <h2>Employer compliance — PCC &amp; group life</h2>
-      <p>
+      <p className="muted">
         PenCom Pension Clearance Certificate evidence packs (remittance record + PRA s.4(5)
         group life) and the group-life register. Reviews run under dual control — the
         checker must differ from the submitter.
       </p>
-      <p>
-        Employer ID:{' '}
-        <input value={employerId} onChange={e => setEmployerId(e.target.value)} placeholder="emp-1" />
-        {' '}Staff actor:{' '}
-        <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
-        {' '}<button disabled={busy || !employerId.trim()} onClick={() => void loadAll()}>Load</button>
-      </p>
-      {msg && <p style={{ color: 'crimson', whiteSpace: 'pre-wrap' }}>{msg}</p>}
+      <div className="toolbar">
+        <label>
+          Employer ID:{' '}
+          <input value={employerId} onChange={e => setEmployerId(e.target.value)} placeholder="emp-1" />
+        </label>
+        <label>
+          Staff actor:{' '}
+          <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
+        </label>
+        <button className="primary" disabled={busy || !employerId.trim()} onClick={() => void loadAll()}>
+          {pending === 'load' ? 'Loading…' : 'Load'}
+        </button>
+      </div>
+      <ErrMsg msg={msg} />
+      {!loaded && !busy && (
+        <Empty
+          title="Nothing loaded yet"
+          hint="Enter an employer ID and press Load to fetch the PCC applications and group-life register."
+        />
+      )}
 
       {apps.length > 0 && (
         <>
           <h3>PCC applications</h3>
-          <p>
-            New application, period year:{' '}
-            <input value={year} onChange={e => setYear(e.target.value)} style={{ width: 80 }} />
-            {' '}<button disabled={busy} onClick={() => void pccAction(() => api.pccCreate(employerId, actor, parseInt(year, 10)))}>
-              Open DRAFT
+          <div className="toolbar">
+            <label>
+              New application, period year:{' '}
+              <input value={year} onChange={e => setYear(e.target.value)} style={{ width: 80 }} inputMode="numeric" />
+            </label>
+            <button disabled={busy} onClick={() => void pccAction('create', () => api.pccCreate(employerId, actor, parseInt(year, 10)))}>
+              {pending === 'create' ? 'Opening…' : 'Open DRAFT'}
             </button>
-          </p>
-          <table style={{ width: '100%', borderCollapse: 'collapse' }} border={1} cellPadding={4}>
+          </div>
+          <table className="table">
             <thead>
               <tr>
                 <th>ID</th><th>Year</th><th>Status</th><th>Contributions</th><th>Group life</th>
-                <th>Penalties</th><th>Cert ref</th><th>Actions</th>
+                <th className="num">Penalties</th><th>Cert ref</th><th>Actions</th>
               </tr>
             </thead>
             <tbody>
               {apps.map(a => (
-                <tr key={a.id}>
-                  <td><button onClick={() => setSelected(a)}>{a.id}</button></td>
+                <tr key={a.id} className={selected?.id === a.id ? 'selected' : undefined}>
+                  <td>
+                    <button className="ghost" onClick={() => setSelected(a)}>{a.id}</button>
+                  </td>
                   <td>{a.period_year}</td>
-                  <td>{a.status}</td>
-                  <td>{a.contributions_clear ? 'CLEAR' : 'ARREARS'}</td>
-                  <td>{a.group_life_valid ? 'VALID' : 'INVALID'}</td>
-                  <td>{naira(a.penalties_outstanding_kobo)}</td>
+                  <td><Badge label={a.status} /></td>
+                  <td><Badge label={a.contributions_clear ? 'CLEAR' : 'ARREARS'} /></td>
+                  <td><Badge label={a.group_life_valid ? 'VALID' : 'INVALID'} /></td>
+                  <td className="num">{naira(a.penalties_outstanding_kobo)}</td>
                   <td>{a.cert_ref ?? '-'}</td>
-                  <td style={{ whiteSpace: 'nowrap' }}>
-                    {(a.status === 'DRAFT' || a.status === 'EVIDENCE_READY') && (
-                      <button disabled={busy} onClick={() => void pccAction(() => api.pccRefresh(employerId, a.id, actor))}>Refresh</button>
-                    )}
-                    {a.status === 'EVIDENCE_READY' && (
-                      <button disabled={busy} onClick={() => void pccAction(() => api.pccSubmit(employerId, a.id, actor))}>Submit</button>
-                    )}
-                    {a.status === 'SUBMITTED' && (
-                      <>
-                        <button disabled={busy} onClick={() => void pccAction(() => api.pccReview(employerId, a.id, actor, 'APPROVE', ''))}>Approve</button>
-                        <button disabled={busy || !rejectReason.trim()} onClick={() => void pccAction(() => api.pccReview(employerId, a.id, actor, 'REJECT', rejectReason))}>Reject</button>
-                      </>
-                    )}
-                    <button disabled={busy} onClick={() => void downloadPdf(a.id)}>pack.pdf</button>
+                  <td>
+                    <span className="row-actions">
+                      {(a.status === 'DRAFT' || a.status === 'EVIDENCE_READY') && (
+                        <button disabled={busy} onClick={() => void pccAction(`refresh-${a.id}`, () => api.pccRefresh(employerId, a.id, actor))}>
+                          {pending === `refresh-${a.id}` ? 'Refreshing…' : 'Refresh'}
+                        </button>
+                      )}
+                      {a.status === 'EVIDENCE_READY' && (
+                        <button className="primary" disabled={busy} onClick={() => void pccAction(`submit-${a.id}`, () => api.pccSubmit(employerId, a.id, actor))}>
+                          {pending === `submit-${a.id}` ? 'Submitting…' : 'Submit'}
+                        </button>
+                      )}
+                      {a.status === 'SUBMITTED' && (
+                        <>
+                          <button
+                            className="primary"
+                            disabled={busy}
+                            title="Dual control: the reviewer must differ from the submitter"
+                            onClick={() => void pccAction(`approve-${a.id}`, () => api.pccReview(employerId, a.id, actor, 'APPROVE', ''))}
+                          >
+                            {pending === `approve-${a.id}` ? 'Approving…' : 'Approve'}
+                          </button>
+                          <button
+                            className="danger"
+                            disabled={busy || !rejectReason.trim()}
+                            title={rejectReason.trim() ? 'Dual control: the reviewer must differ from the submitter' : 'Enter a reject reason first'}
+                            onClick={() => void pccAction(`reject-${a.id}`, () => api.pccReview(employerId, a.id, actor, 'REJECT', rejectReason))}
+                          >
+                            {pending === `reject-${a.id}` ? 'Rejecting…' : 'Reject'}
+                          </button>
+                        </>
+                      )}
+                      <button disabled={busy} onClick={() => void downloadPdf(a.id)}>
+                        {pending === `pdf-${a.id}` ? 'Downloading…' : 'pack.pdf'}
+                      </button>
+                    </span>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
-          <p>
-            Reject reason:{' '}
-            <input value={rejectReason} onChange={e => setRejectReason(e.target.value)} style={{ width: 320 }} />
-          </p>
+          <div className="toolbar">
+            <label>
+              Reject reason:{' '}
+              <input value={rejectReason} onChange={e => setRejectReason(e.target.value)} style={{ width: 320 }} />
+            </label>
+          </div>
         </>
       )}
 
@@ -152,18 +202,18 @@ export default function EmployerCompliance({ api }: { api: Api }) {
         <>
           <h3>Evidence pack — {selected.id}</h3>
           {ev ? (
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
+            <div className="panel" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
               <div>
                 <h4>Remittance findings ({ev.remittance.source})</h4>
                 <ul>
-                  <li>Clear: {ev.remittance.clear ? 'YES' : 'NO'}</li>
+                  <li>Clear: <Badge label={ev.remittance.clear ? 'YES' : 'NO'} /></li>
                   <li>Outstanding penalty charges: {ev.remittance.outstanding_penalty_charges}</li>
                   <li>Penalties outstanding: {naira(ev.remittance.penalties_outstanding_kobo)}</li>
                   <li>Periods with arrears: {ev.remittance.periods_with_arrears}</li>
                 </ul>
                 <h4>Group life ({ev.group_life.source})</h4>
                 <ul>
-                  <li>Valid: {ev.group_life.valid ? 'YES' : 'NO'}</li>
+                  <li>Valid: <Badge label={ev.group_life.valid ? 'YES' : 'NO'} /></li>
                   {ev.group_life.detail && <li>{ev.group_life.detail}</li>}
                 </ul>
               </div>
@@ -180,12 +230,12 @@ export default function EmployerCompliance({ api }: { api: Api }) {
                 <h4>Findings</h4>
                 <ul>
                   {(ev.findings ?? []).map((f, i) => <li key={i}>{f}</li>)}
-                  {(ev.findings ?? []).length === 0 && <li>none</li>}
+                  {(ev.findings ?? []).length === 0 && <li className="muted">none</li>}
                 </ul>
               </div>
             </div>
           ) : (
-            <p>No evidence pack generated yet — refresh the application first.</p>
+            <p className="muted">No evidence pack generated yet — refresh the application first.</p>
           )}
         </>
       )}
@@ -214,7 +264,7 @@ export default function EmployerCompliance({ api }: { api: Api }) {
               await api.groupLifeRegister(employerId, actor, body);
               const g = await api.groupLifeGet(employerId, actor);
               setGl({ current: g.current, history: g.history ?? [] });
-            })}
+            }, 'gl-register')}
           />
           {gl.current ? (
             <p>
@@ -227,38 +277,39 @@ export default function EmployerCompliance({ api }: { api: Api }) {
                   <>
                     {' '}
                     <button
+                      className="primary"
                       disabled={busy}
                       onClick={() => void guard(async () => {
                         await api.groupLifeVerify(employerId, gl.current!.id, actor);
                         const g = await api.groupLifeGet(employerId, actor);
                         setGl({ current: g.current, history: g.history ?? [] });
-                      })}
+                      }, 'gl-verify')}
                     >
-                      Verify certificate
+                      {pending === 'gl-verify' ? 'Verifying…' : 'Verify certificate'}
                     </button>
                   </>
                 )}
             </p>
           ) : (
-            <p>No ACTIVE group life policy on record.</p>
+            <Empty title="No ACTIVE group life policy on record." />
           )}
           {coverage && (
             <p>
               Statutory 3x coverage: annual emolument {naira(coverage.annual_emolument_kobo)},
               required {naira(coverage.required_kobo)} —{' '}
-              <strong style={{ color: coverage.covered ? 'green' : 'crimson' }}>
-                {coverage.covered ? 'COVERED' : `SHORTFALL ${naira(coverage.shortfall_kobo)}`}
-              </strong>
-              {coverage.data_gap && ' (no payroll emolument data — fails closed)'}
-              {' '}· employer compliance: {coverage.compliance_state}
+              {coverage.covered
+                ? <Badge label="COVERED" />
+                : <Badge label={`SHORTFALL ${naira(coverage.shortfall_kobo)}`} tone="err" />}
+              {coverage.data_gap && <span className="muted"> (no payroll emolument data — fails closed)</span>}
+              {' '}· employer compliance: <Badge label={coverage.compliance_state} />
             </p>
           )}
           {gl.history.length > 0 && (
-            <table style={{ width: '100%', borderCollapse: 'collapse' }} border={1} cellPadding={4}>
+            <table className="table">
               <thead>
                 <tr>
-                  <th>Policy</th><th>Insurer</th><th>Cover</th><th>Premium</th>
-                  <th>Employees</th><th>Starts</th><th>Expires</th><th>Status</th><th>Verified</th>
+                  <th>Policy</th><th>Insurer</th><th className="num">Cover</th><th className="num">Premium</th>
+                  <th className="num">Employees</th><th>Starts</th><th>Expires</th><th>Status</th><th>Verified</th>
                 </tr>
               </thead>
               <tbody>
@@ -266,12 +317,12 @@ export default function EmployerCompliance({ api }: { api: Api }) {
                   <tr key={p.id}>
                     <td>{p.policy_number}</td>
                     <td>{p.insurer_name}</td>
-                    <td>{naira(p.coverage_kobo)}</td>
-                    <td>{naira(p.premium_kobo)}</td>
-                    <td>{p.employees_covered}</td>
+                    <td className="num">{naira(p.coverage_kobo)}</td>
+                    <td className="num">{naira(p.premium_kobo)}</td>
+                    <td className="num">{p.employees_covered}</td>
                     <td>{p.starts_on.slice(0, 10)}</td>
                     <td>{p.expires_on.slice(0, 10)}</td>
-                    <td>{p.status}</td>
+                    <td><Badge label={p.status} /></td>
                     <td>{p.verified_by ?? '-'}</td>
                   </tr>
                 ))}
@@ -311,21 +362,6 @@ function PenaltySettleForm({ busy, employerId, actor, api, evidenceOutstanding, 
   const [status, setStatus] = useState<{ kind: 'ok' | 'info' | 'error'; text: string }>();
   const [result, setResult] = useState<PenaltySettleResult['settlement']>();
   const [running, setRunning] = useState(false);
-
-  // api errors arrive as "<status>: <body>"; the employer-portal body is
-  // {error, code} JSON. Pull both out for the mapped notices below.
-  function parseApiErr(e: unknown): { status: number; code: string; detail: string } {
-    const m = /^(\d{3}):\s*(.*)$/s.exec(String(e));
-    if (!m) return { status: 0, code: '', detail: String(e) };
-    let code = '';
-    let detail = m[2];
-    try {
-      const j = JSON.parse(m[2]) as { code?: string; error?: string };
-      code = j.code ?? '';
-      detail = j.error ?? m[2];
-    } catch { /* non-JSON body — keep the raw text */ }
-    return { status: Number(m[1]), code, detail };
-  }
 
   async function settle() {
     const amountKobo = Number(amount) || 0;
@@ -376,7 +412,7 @@ function PenaltySettleForm({ busy, employerId, actor, api, evidenceOutstanding, 
 
   const disabled = busy || running || !period.trim() || !(Number(amount) > 0) || !bankRef.trim();
   return (
-    <div style={{ border: '1px solid #ccc', padding: 12, marginBottom: 16 }}>
+    <div className="panel">
       <p style={{ marginTop: 0 }}>
         Outstanding penalty figure:{' '}
         {evidenceOutstanding !== undefined ? (
@@ -388,33 +424,35 @@ function PenaltySettleForm({ busy, employerId, actor, api, evidenceOutstanding, 
         <button type="button" onClick={() => setAmount(String(evidenceOutstanding ?? listOutstanding))}>
           Use as amount
         </button>
-        . The server recomputes the true outstanding total from the ledger — a short amount is
-        rejected with the exact expected figure (full settlement only).
+        . <span className="muted">The server recomputes the true outstanding total from the ledger — a short
+        amount is rejected with the exact expected figure (full settlement only).</span>
       </p>
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         <input placeholder="Period YYYY-MM" value={period} onChange={e => setPeriod(e.target.value)} style={{ width: 110 }} />
         <input placeholder="Month (optional)" type="number" min={1} max={120} value={month} onChange={e => setMonth(e.target.value)} style={{ width: 130 }} title="Leave blank to settle the whole period" />
         <input placeholder="Amount (kobo)" type="number" min={1} value={amount} onChange={e => setAmount(e.target.value)} style={{ width: 140 }} />
         <input placeholder="Bank payment ref" value={bankRef} onChange={e => setBankRef(e.target.value)} style={{ width: 200 }} />
-        <button disabled={disabled} onClick={() => void settle()}>Settle penalties</button>
-        {Number(amount) > 0 && <span>= {naira(Number(amount))}</span>}
+        <button className="primary" disabled={disabled} onClick={() => void settle()}>
+          {running ? 'Settling…' : 'Settle penalties'}
+        </button>
+        {Number(amount) > 0 && <span className="muted">= {naira(Number(amount))}</span>}
       </p>
       {status && (
-        <p style={{ color: status.kind === 'error' ? 'crimson' : status.kind === 'ok' ? 'green' : '#8a6d00', whiteSpace: 'pre-wrap' }}>
+        <p className={status.kind === 'error' ? 'err' : status.kind === 'ok' ? 'ok' : 'muted'} role={status.kind === 'error' ? 'alert' : 'status'}>
           {status.text}
         </p>
       )}
       {result && (
-        <table style={{ width: '100%', borderCollapse: 'collapse' }} border={1} cellPadding={4}>
+        <table className="table">
           <thead>
-            <tr><th>Settle reference</th><th>Ledger entry</th><th>Amount</th></tr>
+            <tr><th>Settle reference</th><th>Ledger entry</th><th className="num">Amount</th></tr>
           </thead>
           <tbody>
             {result.entries.map(en => (
               <tr key={en.entry_id}>
                 <td>{en.reference}</td>
                 <td>{en.entry_id}</td>
-                <td>{naira(en.amount_kobo)}</td>
+                <td className="num">{naira(en.amount_kobo)}</td>
               </tr>
             ))}
           </tbody>
@@ -438,7 +476,7 @@ function GroupLifeRegisterForm({ busy, onRegister }: {
   const set = (k: keyof GroupLifeRegisterInput, v: string) =>
     setF(prev => ({ ...prev, [k]: k.endsWith('kobo') || k === 'employees_covered' ? Number(v) || 0 : v }));
   return (
-    <details style={{ marginBottom: 8 }}>
+    <details>
       <summary>Register a new policy</summary>
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
         <input placeholder="Insurer name" value={f.insurer_name} onChange={e => set('insurer_name', e.target.value)} />
@@ -451,10 +489,11 @@ function GroupLifeRegisterForm({ busy, onRegister }: {
         <input placeholder="Expires YYYY-MM-DD" value={f.expires_on} onChange={e => set('expires_on', e.target.value)} />
         <input placeholder="Evidence doc ref" value={f.evidence_ref} onChange={e => set('evidence_ref', e.target.value)} />
         <button
+          className="primary"
           disabled={busy || !f.insurer_name.trim() || !f.policy_number.trim() || !f.starts_on || !f.expires_on}
           onClick={() => onRegister(f)}
         >
-          Register policy
+          {busy ? 'Working…' : 'Register policy'}
         </button>
       </p>
     </details>

@@ -332,3 +332,204 @@ processed on resume.
 
 All four behaviors match the code's documented semantics; **no code
 changes**. All processes started for this pass were killed by PID at the end.
+
+---
+
+## Remaining workflows (live) — third pass, 2026-12-26 (same sandbox, fresh env)
+
+This pass extended the live verification to **every remaining registered
+workflow** (`ClaimWorkflow`, `DeathClaimWorkflow`, `FCYReturnWorkflow`, and
+the per-retiree mode of `LivenessCampaignWorkflow`) plus the **SLA-breach
+branch of every workflow** (`TransferWorkflow` included). Environment was
+rebuilt from scratch after a `/tmp` wipe: Go 1.23.4, fresh PG15 cluster
+(`:55432`, migrations `0001`–`0041`, `0010_postgis` skipped, no `0042`
+present), Temporal CLI 1.11.0 dev server (in-memory sqlite) on
+`127.0.0.1:7233`. Services: `cmd/worker`, `cmd/benefit` (:8092),
+`cmd/member-svc` (:8096), `cmd/notification` (:8089), `cmd/transfer`
+(:8093) — all with `DATABASE_URL` + `AUTH_DEV_MODE=true`; benefit-svc also
+with `PENCAS_URL=http://127.0.0.1:8099` / `PENCAS_KEY` / `PENCAS_PFA_CODE`
+pointed at a **local PenCas stub** (python http.server returning a
+spec-shaped `ACCEPTED` receipt echoing the envelope SHA-256 — the
+fail-closed receipt validation in `internal/pencomrails` passed against
+it). RSA balances were seeded straight into `ledger_entry`/`ledger_posting`
+(+ `ledger_account`, mirroring member-svc's `OpenAccount` write-through).
+
+### LIVE-FOUND BUG (fixed): benefit payout path dead on any fresh process
+
+The very first `ClaimWorkflow` run (`claim-live-1`) **FAILED** with
+`PAYMENT_FAILED_COMPENSATED` — `InstructCustodianPayment` returned
+`HTTP_422` (non-retryable, Attempt 1, correct classification):
+
+```
+POST http://localhost:8092/v1/claims/clm-1/instruct-payment -> 422:
+{"error":"benefit: member RSA balance insufficient for payout: have 0.00,
+need 50000.00","code":"INSUFFICIENT_BALANCE"}
+```
+
+despite `member-rsa:rsa-live-1` carrying a funded balance in the durable
+journal (`benefit: ledger restore: merged 2 durable entries` in the same
+request). Root cause: `AttachAccountRecorder` (Wave 5, 0017) writes every
+`OpenAccount` through to `ledger_account`, but **no service ever reads the
+registry back** — `LedgerAccountRepo.Accounts()` had zero callers outside
+`cmd/ledger`'s read API. The journal is shared; the chart of accounts was
+process-local. On any fresh benefit process `Balance(member-rsa:…)`
+returned 0 (account unknown to the in-memory engine) →
+`INSUFFICIENT_BALANCE`; had the check passed, `Post` would have failed
+`ErrNoAccount`. Every payout (`InstructPayment`, and the death-claim
+clearing path built on it) was fail-closed dead code until the process
+happened to open the account itself. Unit tests never caught it because
+they pre-open accounts in-process.
+
+**Fix (minimal, reported prominently per the track rules):**
+`cmd/benefit/main.go` now rehydrates the durable account registry into the
+engine at boot, per tenant, right after the claim snapshot restore and
+before the server accepts traffic (`acctRepo.Accounts` → `lg.OpenAccount`,
+`ErrAccountExist` ignored — same idempotent convention as
+`ensurePayoutAccounts`). `gofmt`/`go vet` clean; `go build ./...` green;
+`go test ./cmd/benefit/... ./internal/workflow/...` green. After the fix
+the identical flow completed end-to-end (see `claim-live-2` below).
+
+**Residual risk / follow-up (not fixed here):** the same read-back gap
+exists in `cmd/member-svc` and `cmd/contribution` — after a restart their
+in-memory engines also forget `member-rsa:*` accounts, so contribution
+posting / balance reads will fail closed (`ErrNoAccount` / zero balances)
+until accounts are re-opened in-process. Recommend the same boot
+rehydration there (or a shared `ledger.RestoreAccounts` helper). Out of
+scope for this verification track.
+
+### Verification-enabling change (no production behavior change)
+
+The SLA timers are hardcoded (7d docs, 30d PenCom/RTS, 48h FCY, 365d
+liveness cycle + 90d grace) and the CLI dev server has no time-skipping
+(libfaketime was built and tested — it does **not** intercept Go binaries'
+vDSO clock, confirmed with a test program, so faked-wall-clock was not an
+option). Per the task's "shrink it" allowance, `internal/workflow/
+workflows.go` gained optional **seconds override fields** on the workflow
+inputs (`SettlementSLASec`, `DocsSLASec`, `PenComSLASec`, `ReturnWindowSec`,
+`CycleSec`, `GraceSec`) via one `slaOr(default, overrideSec)` helper:
+**zero or absent = the production default**, positive = override.
+`internal/workflow` tests (testsuite, defaults untouched) stay green; the
+override is a verification hook, not a behavior change. Histories below
+show the default `604800s`/`720h` timers firing on the unmodified paths.
+
+### Verdict
+
+| Workflow (ID) | Result | Evidence |
+|---|---|---|
+| `ClaimWorkflow` (`claim-live-2`) | **COMPLETED** `"PAYMENT_INSTRUCTED"` | `InstructCustodianPayment`→`NotifyMember`, Attempt 1 each; claim `clm-2` → `PAYMENT_INSTRUCTED`, ledger `le-1` (`member-rsa:rsa-live-1` dr 5,000,000 / `PAYOUT-CLEARING` cr), audit `claim.payment_instructed` |
+| `ClaimWorkflow` reject (`claim-live-reject`) | **COMPLETED** `"REJECTED"` | decision `Approve:false` → `NotifyMember` only, no payment activity |
+| `ClaimWorkflow` docs-SLA breach (`claim-live-sla`, `DocsSLASec:20`) | **COMPLETED** `"ESCALATED_DOCS_PENDING"` | `TIMER_FIRED` (no `docs-verified` signal) → `EscalateClaim` Attempt 1 |
+| `DeathClaimWorkflow` (`death-live-1`) | **COMPLETED** `"NOK_NOTIFIED"` | full PenCom stage live: `SubmitDeathClaimToPenCas` (PenCas stub receipt `PC-LIVE-0001`, claim → `PENCOM_SUBMITTED`) → `pencom-decision` signal → `PayDeathBenefit` → `NotifyNOK` |
+| `DeathClaimWorkflow` PenCom-SLA breach (`death-live-sla`, `PenComSLASec:20`) | **COMPLETED** `"ESCALATED_PENCOM_PENDING"` | application lodged (`PENCOM_SUBMITTED`), no decision → `TIMER_FIRED` → `EscalateDeathClaim` |
+| `FCYReturnWorkflow` (`fcy-live-1`) | **COMPLETED** `"RETURNED"` | `InitiateFCYReturn` → member-svc return `INITIATED` + ledger `le-3` → `fcy-returned` signal → `NotifyMember` |
+| `FCYReturnWorkflow` SLA breach (`fcy-live-sla`, `ReturnWindowSec:20`) | **COMPLETED** `"SLA_BREACHED"` | `TIMER_FIRED` → `RaiseFCYSLAAlarm`; ledger `le-4` posted, return left `INITIATED` (fail-closed) |
+| `LivenessCampaignWorkflow` per-retiree (`liveness-retiree-live-1`, `CycleSec:15,GraceSec:20`) | full cycle + **CONTINUED_AS_NEW** | `Sleep`→`SendLivenessReminder`→grace `TIMER_FIRED`→`SuspendRetiree`→`liveness-done` signal→`ReinstateRetiree`→`ContinueAsNew`; run 2 repeated the cycle (terminated after evidence capture) |
+| `TransferWorkflow` RTS-SLA breach (`transfer-live-sla`, `SettlementSLASec:20`) | **FAILED** `"transfer trf-1 exceeded RTS SLA"` | `ValidateTransfer`→`AwaitRTSWindow`→`SubmitToRTS`→`TIMER_FIRED`→`RaiseSLAAlarm`→error return; transfer stays `QUEUED_FOR_CYCLE` (never settled — fail-closed) |
+
+Every activity in every run completed on **Attempt 1** (zero retries, zero
+workflow-task failures) except the intentionally-failed pre-fix run.
+
+### Activity chains (event histories)
+
+`claim-live-2` (26 events — default 7-day timer visible on the unmodified
+path):
+
+```
+ 5  TimerStarted startToFire=604800s
+ 6  Signal docs-verified
+10  Signal claim-decision {Approver:bob Approve:true}
+14  ActivityTaskScheduled InstructCustodianPayment → Completed
+20  ActivityTaskScheduled NotifyMember             → Completed
+26  WorkflowExecutionCompleted  Result "PAYMENT_INSTRUCTED"
+```
+
+`claim-live-sla` (breach branch):
+
+```
+ 5  TimerStarted startToFire=20s      (DocsSLASec override)
+ 6  TimerFired                        (no docs-verified signal)
+10  ActivityTaskScheduled EscalateClaim → Completed
+16  WorkflowExecutionCompleted  Result "ESCALATED_DOCS_PENDING"
+```
+
+`death-live-1` (37 events — full s.8(2) stage):
+
+```
+ 6  Signal docs-verified          10  Signal claim-decision (approve)
+14  Activity SubmitDeathClaimToPenCas → Completed   (PenCas stub accepted
+    /v1/pencas/death-benefit-approvals ref=dcl-000001; claim →
+    PENCOM_SUBMITTED, receipt PC-LIVE-0001)
+21  Signal pencom-decision {Ref:PENCOM-2026-0042 Approved:true}
+25  Activity PayDeathBenefit → Completed
+31  Activity NotifyNOK → Completed
+37  WorkflowExecutionCompleted  Result "NOK_NOTIFIED"
+```
+
+Ordering note: the service-side `POST /v1/death-claims/{id}/pencom-decision`
+(recorded by carol — dual control vs internal approver bob) executes the
+payout inline (`clm-4`, ledger `le-2`, ₦30,000 dr `member-rsa:rsa-dead-1`).
+The workflow's `PayDeathBenefit` therefore hit the **409 ALREADY_PAID_OUT →
+read-back idempotent path** — worker log:
+`[activity] death.payout id=dcl-000001 (idempotent replay,
+benefit_claim_id=clm-4)`, Attempt 1. The 4xx-reconciliation logic is
+live-proven, exactly as designed for at-least-once delivery.
+
+`fcy-live-sla` / `transfer-live-sla` (breach branches):
+
+```
+fcy-live-sla:        InitiateFCYReturn → TimerStarted 20s → TimerFired
+                     → RaiseFCYSLAAlarm → Completed Result "SLA_BREACHED"
+transfer-live-sla:   ValidateTransfer → AwaitRTSWindow → SubmitToRTS
+                     → TimerStarted 20s → TimerFired → RaiseSLAAlarm
+                     → WorkflowExecutionFailed "transfer trf-1 exceeded RTS SLA"
+```
+
+`liveness-retiree-live-1` run 1 (`--run-id 01a2b31e-…`):
+
+```
+ 5  TimerStarted 15s (CycleSec)   6  TimerFired
+10  Activity SendLivenessReminder → Completed
+16  TimerStarted 20s (GraceSec)  17  TimerFired      (no liveness signal)
+21  Activity SuspendRetiree → Completed
+27  Signal liveness-done
+31  Activity ReinstateRetiree → Completed
+37  ContinuedAsNew newRun=c554d8a8-…  ← run 2 repeated sleep→remind→
+    grace-expiry→suspend (terminated after capture — the cycle is endless
+    by design; each run is one 12-month cycle)
+```
+
+### Service-side durable evidence (Postgres, tenant t1)
+
+`audit_event` (WORM): full death-claim lifecycle
+`death_claim.submitted → docs_verified → approved → pencom_submitted →
+pencom_approved` (dcl-000001), `fcy.return.initiated` ×2,
+`claim.payment_instructed` (clm-2), and `job.retiree-campaign` ×3 — the
+`SuspendRetiree`/`ReinstateRetiree` activities driving the member-svc
+campaign engine in executor mode (service-token authenticated, as in Wave
+22). Ledger journal: `le-1` (clm-2 payout), `le-2` (death payout clm-4),
+`le-3`/`le-4` (FCY returns `fcy:t1|returns|fcyref-{1,2}` — the documented
+service-side idempotency keys), all balanced double-entries.
+
+### Deviations / notes
+
+- **One code fix** (ledger account registry rehydration, above) and the
+  zero-default SLA-override verification hooks are the only code changes.
+  All gates green: `gofmt` clean, `go vet` clean, `go build ./...` green,
+  `go test ./cmd/benefit/... ./internal/workflow/...` green.
+- SLA escalations/alarms land on notification-svc's in-memory dispatch
+  (no provider keys in the sandbox, no notification table) — recorded
+  evidence is the completed activity (Attempt 1) + event history; the
+  workflows deliberately ignore alarm failures (best-effort).
+- The PenCas channel was a local stub, not PenCom; the client's
+  fail-closed receipt validation (2xx + receipt_id + ACCEPTED + echoed
+  envelope SHA-256) was exercised against it. A 503 `RAIL_UNCONFIGURED`
+  run was not repeated here (documented fail-closed path, and the retry
+  semantics of 5xx were already proven live in the failure-mode pass).
+- `claim-live-1` (pre-fix failure) and `clm-1` (its claim, still
+  `APPROVED` with the compensation alert sent) were left as-is — the
+  fail-closed behavior preserved all state for ops replay, as designed.
+- Builds were taken from the shared workspace; concurrent tracks had
+  unrelated in-flight edits (frontend/notification/transfer), none in
+  `cmd/benefit` or `internal/workflow` beyond this pass's changes.
+- All processes (dev server, worker, services, PenCas stub) were started
+  and killed by PID for this pass.

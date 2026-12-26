@@ -793,6 +793,23 @@ func main() {
 		d.ledger.AttachAccountRecorder(ledgerAcctRepo)
 		ledger.OnError = func(err error) { log.Printf("member-svc: ledger write-through: %v", err) }
 		log.Printf("member-svc: ledger write-through to Postgres (single ledger authority)")
+		// Wave 25 (live-found in Wave 25 temporal verification, fixed in
+		// cmd/benefit first): the account registry wrote through but was
+		// never read back, so a fresh process fails closed on money paths
+		// (ErrNoAccount on Post → INSUFFICIENT_BALANCE) even though the
+		// journal is durable. Restore the chart of accounts before serving.
+		for _, t := range strings.Split(httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo")), ",") {
+			accts, err := ledgerAcctRepo.Accounts(context.Background(), t)
+			if err != nil {
+				log.Printf("member-svc: ledger account restore %s: %v", t, err)
+				continue
+			}
+			for _, a := range accts {
+				if err := d.ledger.OpenAccount(a); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+					log.Printf("member-svc: ledger account restore %s: %v", a.ID, err)
+				}
+			}
+		}
 	} else {
 		log.Printf("member-svc: DATABASE_URL unset — ledger is in-memory only (state evaporates on restart)")
 	}

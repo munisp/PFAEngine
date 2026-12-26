@@ -14,6 +14,11 @@
 //   - human escalation ("agent" / "human" / "person") into casemgmt
 //     (COMPLAINT case via member-svc when MEMBER_SVC_URL is wired, with a
 //     graceful documented fallback when the seam is unwired);
+//   - typed case lookup: a case reference (cs-000123) is answered with
+//     the live casemgmt status/last-update/next-step via the member-svc
+//     self-service case list, scoped to the member mapped to this phone
+//     (another member's case reads as not-found; the canned reply is the
+//     fail-soft fallback when member-svc is unreachable);
 //   - safety: balance replies never carry amounts (the balance journey
 //     points at the authenticated app/USSD channels, matching the existing
 //     auth gate), member-supplied digits (PIN/OTP-looking) are masked
@@ -35,6 +40,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -84,9 +90,13 @@ type waUX struct {
 
 	// memberFor resolves a WhatsApp sender (E.164 digits) to a member ID
 	// via the shared prefs phone mapping. escalate opens a human-handoff
-	// case; both are injectable seams (wired in main).
-	memberFor func(from string) (string, bool)
-	escalate  func(ctx context.Context, memberID, from, summary string) (caseRef string, err error)
+	// case; caseStatus reads back a typed case reference. Both are
+	// injectable seams (wired in main); the case lookup is scoped to the
+	// member mapped to this phone, so another member's case is
+	// indistinguishable from a typo (never a cross-member leak).
+	memberFor  func(from string) (string, bool)
+	escalate   func(ctx context.Context, memberID, from, summary string) (caseRef string, err error)
+	caseStatus func(ctx context.Context, memberID, ref string) (info waCaseInfo, found bool, err error)
 
 	mu       sync.Mutex
 	sessions map[string]*waSession
@@ -144,6 +154,20 @@ var defaultWACopy = map[string]string{
 	// flow (Home -> I-Am-Alive -> /api/v1/liveness/challenges); it is
 	// never reimplemented in chat.
 	"wa.next_alive": "Finish it in the app: Home > I-Am-Alive.",
+
+	// Typed case lookup (Wave 24): a member who sends a case reference
+	// gets the live status, last update and next step; the not-found copy
+	// deliberately never confirms whether the reference exists on someone
+	// else's profile.
+	"wa.case_status_line":     "Case %s is %s. Last update: %s. %s",
+	"wa.case_updated_unknown": "just now",
+	"wa.case_not_found": "I couldn't find case %s on your profile. Check the number and try again, " +
+		"or see all your cases in the app under Support.",
+	"wa.case_next_open":     "Next step: our team will pick it up — you don't need to do anything.",
+	"wa.case_next_progress": "Next step: an agent is working on it and will reach out if anything is needed.",
+	"wa.case_next_member":   "Next step: it's waiting on you — open the app under Support to continue.",
+	"wa.case_next_third":    "Next step: we're waiting on a third party; we'll keep you posted.",
+	"wa.case_next_done":     "Next step: this case is closed — reply AGENT if anything is still unresolved.",
 
 	"wa.support_body": "You're through to support. A human agent is one tap away — or track a case you already opened.",
 	"wa.agent_handoff": "Done — I've passed you to our support team. Your case number is %s. " +
@@ -405,6 +429,11 @@ var waAgentKeywords = []string{
 	"follow person talk", "person wey sabi",
 }
 
+// waCaseRefRe detects a typed case reference (cs-000123) anywhere in the
+// message — bare or embedded in a phrase ("wetin happen to cs-000123").
+// Three digits minimum keeps casual chat ("cs-5") out of the lookup path.
+var waCaseRefRe = regexp.MustCompile(`\bcs-\d{3,}\b`)
+
 func (u *waUX) dispatch(ctx context.Context, from, text string, loc i18n.Locale) waReply {
 	low := strings.ToLower(strings.TrimSpace(text))
 	switch {
@@ -417,6 +446,10 @@ func (u *waUX) dispatch(ctx context.Context, from, text string, loc i18n.Locale)
 		return u.supportMenu(loc, from)
 	case containsAny(low, waAgentKeywords):
 		return u.escalateReply(ctx, from, text, loc)
+	case waCaseRefRe.MatchString(low):
+		// Typed case reference: live status lookup (member-scoped), with
+		// the canned reply as the fail-soft fallback.
+		return u.caseReply(ctx, from, waCaseRefRe.FindString(low), loc)
 	default:
 		intent := chatbot.Classify(text)
 		if intent == chatbot.IntentUnknown {
@@ -535,6 +568,86 @@ func (u *waUX) escalateReply(ctx context.Context, from, text string, loc i18n.Lo
 		// Fall through to the offline copy: never surface technical detail.
 	}
 	return u.closing(loc, from, u.t(loc, "wa.agent_offline"))
+}
+
+// waCaseInfo is the member-safe projection of a casemgmt case: the
+// canonical reference, the lifecycle status and the last-update time.
+// Nothing else (descriptions, comments, internal queue data) ever leaves
+// member-svc through this seam.
+type waCaseInfo struct {
+	Ref       string
+	Status    string
+	UpdatedAt time.Time
+}
+
+// caseReply answers a typed case reference with the live casemgmt status
+// when the member↔phone mapping and the member-svc seam are both wired.
+// Everything fails SOFT: an unknown sender, an unwired seam or an
+// unreachable member-svc fall back to the canned case-status journey
+// (which points at the app); a reference not found FOR THIS MEMBER
+// (absent or someone else's — the lookup is member-scoped, so the two
+// are indistinguishable by design) gets the not-found copy, which never
+// confirms whether the reference exists on another profile.
+func (u *waUX) caseReply(ctx context.Context, from, ref string, loc i18n.Locale) waReply {
+	memberID, known := "", false
+	if u.memberFor != nil {
+		memberID, known = u.memberFor(from)
+	}
+	if known && u.caseStatus != nil {
+		info, found, err := u.caseStatus(ctx, memberID, ref)
+		switch {
+		case err != nil:
+			// member-svc unreachable: fall through to the canned reply.
+		case !found:
+			return u.caseClosing(loc, from, u.t(loc, "wa.case_not_found", ref))
+		default:
+			return u.caseClosing(loc, from, u.caseLine(loc, info))
+		}
+	}
+	return u.journeyReply(loc, "case status", from, "j:case")
+}
+
+// caseClosing renders a case-lookup turn with the two next-best actions:
+// talk to an agent, or back to the menu.
+func (u *waUX) caseClosing(loc i18n.Locale, from, body string) waReply {
+	choices := []waChoice{
+		{ID: "wa:agent", Title: u.t(loc, "wa.btn_agent"), Text: "agent"},
+		{ID: "wa:menu", Title: u.t(loc, "wa.btn_menu"), Text: "menu"},
+	}
+	iv := notify.ReplyButtons(body, u.t(loc, "wa.footer_menu"), buttonsOf(choices)...)
+	u.setOptions(from, choices)
+	return waReply{Text: iv.TextFallback(), Interactive: &iv}
+}
+
+// caseLine renders the human status summary: status, last update and the
+// next step derived from the status.
+func (u *waUX) caseLine(loc i18n.Locale, info waCaseInfo) string {
+	status := strings.ToLower(strings.ReplaceAll(info.Status, "_", " "))
+	if status == "" {
+		status = "open"
+	}
+	updated := u.t(loc, "wa.case_updated_unknown")
+	if !info.UpdatedAt.IsZero() {
+		updated = info.UpdatedAt.Format("2 Jan 2006, 3:04 PM MST")
+	}
+	return u.t(loc, "wa.case_status_line", info.Ref, status, updated, u.t(loc, waCaseNextKey(info.Status)))
+}
+
+// waCaseNextKey maps the casemgmt lifecycle status onto the member-facing
+// next-step copy key.
+func waCaseNextKey(status string) string {
+	switch strings.ToUpper(status) {
+	case "TRIAGED", "IN_PROGRESS", "ESCALATED":
+		return "wa.case_next_progress"
+	case "PENDING_MEMBER":
+		return "wa.case_next_member"
+	case "PENDING_THIRD_PARTY":
+		return "wa.case_next_third"
+	case "RESOLVED", "CLOSED":
+		return "wa.case_next_done"
+	default: // OPEN, REOPENED, anything new
+		return "wa.case_next_open"
+	}
 }
 
 // closing renders a terminal turn with just the Main menu affordance.
@@ -792,5 +905,52 @@ func httpEscalator(base string, hc *http.Client) func(ctx context.Context, membe
 			return "", fmt.Errorf("escalation: unreadable case response")
 		}
 		return out.Case.ID, nil
+	}
+}
+
+// httpCaseStatus wires typed case lookups to member-svc casemgmt reads:
+// GET {MEMBER_SVC_URL}/api/v1/members/{id}/cases — the member
+// self-service case list, same endpoint family and transport as the
+// escalation POST above (tenant header only, no member PII beyond the
+// path). The typed reference is matched within THAT member's case list:
+// scoping the read to the member mapped to the phone IS the ownership
+// check, so a case belonging to someone else is indistinguishable from a
+// typo (found=false) and nothing ever leaks across members.
+func httpCaseStatus(base string, hc *http.Client) func(ctx context.Context, memberID, ref string) (waCaseInfo, bool, error) {
+	if hc == nil {
+		hc = &http.Client{Timeout: 10 * time.Second}
+	}
+	return func(ctx context.Context, memberID, ref string) (waCaseInfo, bool, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			strings.TrimSuffix(base, "/")+"/api/v1/members/"+url.PathEscape(memberID)+"/cases", nil)
+		if err != nil {
+			return waCaseInfo{}, false, err
+		}
+		req.Header.Set("X-Tenant-ID", "default")
+		resp, err := hc.Do(req)
+		if err != nil {
+			return waCaseInfo{}, false, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(resp.Body)
+			return waCaseInfo{}, false, fmt.Errorf("case lookup: %s: %s", resp.Status, string(raw))
+		}
+		var out struct {
+			Cases []struct {
+				ID        string    `json:"id"`
+				Status    string    `json:"status"`
+				UpdatedAt time.Time `json:"updated_at"`
+			} `json:"cases"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			return waCaseInfo{}, false, fmt.Errorf("case lookup: unreadable response")
+		}
+		for _, c := range out.Cases {
+			if strings.EqualFold(c.ID, ref) {
+				return waCaseInfo{Ref: c.ID, Status: c.Status, UpdatedAt: c.UpdatedAt}, true, nil
+			}
+		}
+		return waCaseInfo{}, false, nil
 	}
 }

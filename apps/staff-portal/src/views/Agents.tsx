@@ -1,39 +1,50 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
+import { Empty, ErrMsg, Loading, humanApiErr } from '../ui';
 
 // Agent network oversight: accreditation status, enrolment counts,
 // commission leaderboard (agents engine).
 export default function Agents({ api }: { api: Api }) {
-  const [board, setBoard] = useState<any[]>([]);
+  const [board, setBoard] = useState<{ agent: string; count: number }[]>([]);
   const [msg, setMsg] = useState('');
+  const [loading, setLoading] = useState(true);
 
-  function load() {
+  const load = useCallback(() => {
+    setLoading(true); setMsg('');
     api.agentsLeaderboard().then(r => {
       const rows = Object.entries(r.leaderboard ?? {}).map(([agent, count]) => ({ agent, count }));
       rows.sort((a, b) => b.count - a.count);
       setBoard(rows);
-    }).catch(e => setMsg(String(e)));
-  }
-  useEffect(load, []);
+    }).catch(e => setMsg(humanApiErr(e)))
+      .finally(() => setLoading(false));
+  }, [api]);
+  useEffect(() => { load(); }, [load]);
 
   return (
     <section>
       <h2>Agent network</h2>
-      <button onClick={load}>Refresh</button>
-      {board.length === 0 && <p>No agents yet.</p>}
-      <table style={{ width: '100%', marginTop: 12 }}>
-        <thead><tr><th>#</th><th>Agent</th><th>Enrolments</th></tr></thead>
-        <tbody>
-          {board.map((a: any, i: number) => (
-            <tr key={a.agent}>
-              <td>{i + 1}</td>
-              <td>{a.agent}</td>
-              <td>{a.count}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {msg && <p>{msg}</p>}
+      <div className="toolbar">
+        <button onClick={load} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh'}</button>
+      </div>
+      <ErrMsg msg={msg} />
+      {loading && <Loading label="Loading the leaderboard…" />}
+      {!loading && board.length === 0 && !msg && (
+        <Empty title="No agents yet" hint="Accredited agents appear here once they start enrolling members." />
+      )}
+      {!loading && board.length > 0 && (
+        <table className="table">
+          <thead><tr><th>#</th><th>Agent</th><th className="num">Enrolments</th></tr></thead>
+          <tbody>
+            {board.map((a, i) => (
+              <tr key={a.agent}>
+                <td>{i + 1}</td>
+                <td>{a.agent}</td>
+                <td className="num">{a.count}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
     </section>
   );
 }

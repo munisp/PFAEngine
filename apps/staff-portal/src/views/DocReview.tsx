@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
 import type { StaffDoc } from '../api';
+import { Badge, Empty, ErrMsg, Loading, Td, Th, humanApiErr } from '../ui';
 
 // Document review — maker-checker queue for member-uploaded KYC/claim
 // documents. Review decision posts back and removes the item from the queue.
@@ -10,16 +11,22 @@ export default function DocReview({ api }: { api: Api }) {
   const [note, setNote] = useState('');
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<'approve' | 'reject' | ''>('');
 
   const refresh = useCallback(async () => {
     try { setDocs((await api.docsPending()).documents); setErr(''); }
-    catch (e: any) { setErr(e.message); }
+    catch (e) { setErr(humanApiErr(e)); }
+    finally { setLoading(false); }
   }, [api]);
 
-  useEffect(() => { refresh(); }, [refresh]);
+  useEffect(() => { void refresh(); }, [refresh]);
 
+  // One decision at a time: the buttons disable and show their pending
+  // state so a double-click can never file two conflicting reviews.
   const review = async (approve: boolean) => {
     if (!sel) return;
+    setBusy(approve ? 'approve' : 'reject');
     try {
       await api.docReview(sel.id, approve, note);
       setToast(`Document ${sel.filename} ${approve ? 'approved' : 'rejected'}.`);
@@ -27,64 +34,77 @@ export default function DocReview({ api }: { api: Api }) {
       setNote('');
       setErr('');
       await refresh();
-    } catch (e: any) { setErr(e.message); }
+    } catch (e) { setErr(humanApiErr(e)); }
+    finally { setBusy(''); }
   };
 
   return (
     <section>
       <h2>Document review</h2>
-      {err && <p style={{ color: 'crimson' }}>{err}</p>}
-      {toast && <p style={{ background: '#f0fdf4', padding: 8, borderRadius: 6 }}>{toast}</p>}
-      {docs.length === 0 && !err && <p style={{ color: '#6b7280' }}>No documents pending review.</p>}
-      <div style={{ display: 'flex', gap: 16 }}>
-        {docs.length > 0 && (
-          <table style={{ flex: 1, borderCollapse: 'collapse' }}>
+      <ErrMsg msg={err} />
+      {toast && <p className="ok" role="status">{toast}</p>}
+      {loading && <Loading label="Loading the review queue…" />}
+      {!loading && docs.length === 0 && !err && (
+        <Empty title="Queue clear" hint="Member-uploaded documents will appear here for review." />
+      )}
+      {!loading && docs.length > 0 && (
+        <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
+          <table className="table" style={{ flex: 1 }}>
             <thead><tr>
-              <Th>Member</Th><Th>Kind</Th><Th>Filename</Th><Th>Size</Th><Th>Submitted</Th>
+              <Th>Member</Th><Th>Kind</Th><Th>Filename</Th><Th num>Size</Th><Th>Submitted</Th>
             </tr></thead>
             <tbody>
               {docs.map(d => (
-                <tr key={d.id} onClick={() => { setSel(d); setNote(''); setToast(''); }}
-                  style={{ cursor: 'pointer', background: sel?.id === d.id ? '#f3f4f6' : undefined }}>
+                <tr
+                  key={d.id}
+                  onClick={() => { setSel(d); setNote(''); setToast(''); }}
+                  className={sel?.id === d.id ? 'selected' : undefined}
+                  style={{ cursor: 'pointer' }}
+                >
                   <Td>{d.member_id}</Td>
-                  <Td><span style={{ background: '#eef2ff', borderRadius: 4, padding: '2px 6px' }}>{d.kind}</span></Td>
+                  <Td><Badge label={d.kind} tone="info" /></Td>
                   <Td>{d.filename}</Td>
-                  <Td>{(d.size / 1024).toFixed(1)} KB</Td>
+                  <Td num>{(d.size / 1024).toFixed(1)} KB</Td>
                   <Td>{new Date(d.submitted_at).toLocaleString()}</Td>
                 </tr>
               ))}
             </tbody>
           </table>
-        )}
-        {sel && (
-          <aside style={{ width: 380, border: '1px solid #e5e7eb', borderRadius: 8, padding: 12 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-              <h3 style={{ margin: 0 }}>{sel.filename}</h3>
-              <button onClick={() => setSel(null)}>×</button>
-            </div>
-            <p style={{ fontSize: 13, margin: '4px 0' }}>
-              {sel.id} · {sel.kind} · {sel.mime} · {(sel.size / 1024).toFixed(1)} KB
-            </p>
-            <p style={{ fontSize: 13, margin: '4px 0' }}>Member: {sel.member_id}</p>
-            <p style={{ fontSize: 13, margin: '4px 0' }}>Submitted: {new Date(sel.submitted_at).toLocaleString()}</p>
-            <p style={{ fontSize: 13, margin: '4px 0' }}>
-              Ref: <a href={sel.ref} target="_blank" rel="noreferrer">{sel.ref}</a>
-            </p>
-            <p style={{ fontSize: 12, margin: '4px 0', wordBreak: 'break-all', color: '#6b7280' }}>SHA-256: {sel.sha256}</p>
-            <h4>Decision</h4>
-            <input placeholder="Review note" value={note} onChange={e => setNote(e.target.value)} style={{ width: '100%', marginBottom: 8 }} />
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button onClick={() => review(true)} style={{ background: '#16a34a', color: 'white', border: 0, borderRadius: 4, padding: '6px 12px' }}>Approve</button>
-              <button onClick={() => review(false)} style={{ background: '#dc2626', color: 'white', border: 0, borderRadius: 4, padding: '6px 12px' }}>Reject</button>
-            </div>
-          </aside>
-        )}
-      </div>
+          {sel && (
+            <aside className="panel" style={{ width: 380, flex: 'none' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
+                <h3 style={{ margin: 0 }}>{sel.filename}</h3>
+                <button className="ghost" onClick={() => setSel(null)} aria-label="Close detail">×</button>
+              </div>
+              <p className="muted">
+                {sel.id} · {sel.kind} · {sel.mime} · {(sel.size / 1024).toFixed(1)} KB
+              </p>
+              <p className="muted">Member: {sel.member_id}</p>
+              <p className="muted">Submitted: {new Date(sel.submitted_at).toLocaleString()}</p>
+              <p className="muted">
+                Ref: <a href={sel.ref} target="_blank" rel="noreferrer">{sel.ref}</a>
+              </p>
+              <p className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>SHA-256: {sel.sha256}</p>
+              <h4>Decision</h4>
+              <input
+                placeholder="Review note"
+                value={note}
+                onChange={e => setNote(e.target.value)}
+                style={{ width: '100%', marginBottom: 8 }}
+                aria-label="Review note"
+              />
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button className="primary" disabled={busy !== ''} onClick={() => void review(true)}>
+                  {busy === 'approve' ? 'Approving…' : 'Approve'}
+                </button>
+                <button className="danger" disabled={busy !== ''} onClick={() => void review(false)}>
+                  {busy === 'reject' ? 'Rejecting…' : 'Reject'}
+                </button>
+              </div>
+            </aside>
+          )}
+        </div>
+      )}
     </section>
   );
 }
-
-const Th = ({ children }: { children: React.ReactNode }) =>
-  <th style={{ textAlign: 'left', borderBottom: '2px solid #e5e7eb', padding: 6 }}>{children}</th>;
-const Td = ({ children }: { children: React.ReactNode }) =>
-  <td style={{ borderBottom: '1px solid #f3f4f6', padding: 6 }}>{children}</td>;

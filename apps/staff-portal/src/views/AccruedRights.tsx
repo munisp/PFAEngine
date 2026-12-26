@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { AccruedCreateInput, AccruedRight, AccruedRun, Api, BondFundStatus } from '../api';
 import { naira } from '../api';
+import { Badge, Empty, ErrMsg, Notice, parseApiErr } from '../ui';
 
 // AccruedRights (Wave 15 Track B): the actuary/staff UI for the
 // accrued-rights actuarial valuation runs — pre-CPS Defined Benefits
@@ -18,27 +19,6 @@ import { naira } from '../api';
 // goes in the X-Actor header (honoured via the AUTH_DEV_MODE bridge;
 // production takes the verified claims actor).
 
-const statusColor: Record<string, string> = {
-  COMPUTED: '#8a6d00',
-  REVIEWED: '#0b5cad',
-  SUBMITTED: 'green',
-};
-
-// api errors arrive as "<status>: <body>" with a {error, code} JSON body
-// (httpsrv.WriteError) — same convention as PenaltySettleForm.
-function parseApiErr(e: unknown): { status: number; code: string; detail: string } {
-  const m = /^(\d{3}):\s*(.*)$/s.exec(String(e));
-  if (!m) return { status: 0, code: '', detail: String(e) };
-  let code = '';
-  let detail = m[2];
-  try {
-    const j = JSON.parse(m[2]) as { code?: string; error?: string };
-    code = j.code ?? '';
-    detail = j.error ?? m[2];
-  } catch { /* non-JSON body — keep the raw text */ }
-  return { status: Number(m[1]), code, detail };
-}
-
 export default function AccruedRights({ api }: { api: Api }) {
   const [actor, setActor] = useState('staff-1');
   const [runs, setRuns] = useState<AccruedRun[]>([]);
@@ -48,9 +28,13 @@ export default function AccruedRights({ api }: { api: Api }) {
   const [outstanding, setOutstanding] = useState<{ kobo: number; note: string }>();
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
+  // pending names the in-flight action so dual-control steps (Review,
+  // Submit) show an unmistakable pending state — an approval can never be
+  // double-fired by a double-click.
+  const [pending, setPending] = useState('');
 
-  async function guard(fn: () => Promise<void>) {
-    setBusy(true); setMsg('');
+  async function guard(fn: () => Promise<void>, pendingKey = '') {
+    setBusy(true); setPending(pendingKey); setMsg('');
     try { await fn(); } catch (e) {
       const err = parseApiErr(e);
       if (err.status === 422 && /dual control/i.test(err.detail)) {
@@ -60,7 +44,7 @@ export default function AccruedRights({ api }: { api: Api }) {
       } else {
         setMsg(`${err.status ? `${err.status} ` : ''}${err.code ? `${err.code}: ` : ''}${err.detail}`);
       }
-    } finally { setBusy(false); }
+    } finally { setBusy(false); setPending(''); }
   }
 
   // Funded ratio per employer (RBBRFA projection, Wave 15 Track A): null
@@ -86,10 +70,10 @@ export default function AccruedRights({ api }: { api: Api }) {
       setSelected(undefined);
       setRights([]);
       await loadFunded(list);
-    });
+    }, 'reload');
   }
 
-  useEffect(() => { void loadRuns(); }, []);
+  useEffect(() => { void loadRuns(); /* eslint-disable-line react-hooks/exhaustive-deps */ }, []);
 
   async function openDetail(run: AccruedRun) {
     await guard(async () => {
@@ -107,10 +91,10 @@ export default function AccruedRights({ api }: { api: Api }) {
           ? { kobo: 0, note: 'no SUBMITTED run — liability unverified (fails closed, never a silent zero)' }
           : { kobo: 0, note: `unavailable: ${err.detail}` });
       }
-    });
+    }, `detail-${run.id}`);
   }
 
-  async function lifecycle(fn: () => Promise<{ run: AccruedRun }>) {
+  async function lifecycle(key: string, fn: () => Promise<{ run: AccruedRun }>) {
     await guard(async () => {
       const r = await fn();
       setRuns(prev => prev.map(x => (x.id === r.run.id ? r.run : x)));
@@ -119,7 +103,7 @@ export default function AccruedRights({ api }: { api: Api }) {
         setSelected(d.run);
         setRights(d.rights ?? []);
       }
-    });
+    }, key);
   }
 
   async function exportCsv(runId: string) {
@@ -131,18 +115,18 @@ export default function AccruedRights({ api }: { api: Api }) {
       a.download = `accrued-${runId}.csv`;
       a.click();
       URL.revokeObjectURL(url);
-    });
+    }, `csv-${runId}`);
   }
 
   function fundedCell(employer: string) {
     const st = funded[employer];
-    if (!st) return '…';
-    if (st === 'unavailable') return 'n/a';
+    if (!st) return <span className="muted">…</span>;
+    if (st === 'unavailable') return <span className="muted">n/a</span>;
     if (st.funded_ratio_mille == null) {
-      return <span title={st.liability_note ?? 'liability unverified'}>unverified</span>;
+      return <span className="muted" title={st.liability_note ?? 'liability unverified'}>unverified</span>;
     }
     return (
-      <strong style={{ color: st.underfunded ? 'crimson' : 'green' }}>
+      <strong className={st.underfunded ? 'err' : 'ok'}>
         {st.funded_ratio_mille}‰{st.underfunded ? ' UNDERFUNDED' : ''}
       </strong>
     );
@@ -151,8 +135,8 @@ export default function AccruedRights({ api }: { api: Api }) {
   return (
     <section>
       <h2>Accrued rights — actuarial valuation</h2>
-      <div style={{ border: '2px solid #b3261e', background: '#fdecea', padding: 12, marginBottom: 16 }}>
-        <strong style={{ color: '#b3261e' }}>ACTUARIAL REVIEW REQUIRED — ASSUMED-MODEL.</strong>
+      <Notice tone="danger">
+        <strong>ACTUARIAL REVIEW REQUIRED — ASSUMED-MODEL.</strong>
         <p style={{ margin: '6px 0 0' }}>
           Every valuation below is computed from per-run assumed parameters with deterministic
           factor math. These figures are bond-documentation inputs <em>pending actuary sign-off</em> —
@@ -160,56 +144,73 @@ export default function AccruedRights({ api }: { api: Api }) {
           every response with <code>actuarial_review_required=true</code>; only a dual-controlled
           SUBMITTED run feeds the funded-ratio liability.
         </p>
+      </Notice>
+      <div className="toolbar">
+        <label>
+          Staff actor:{' '}
+          <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
+        </label>
+        <button disabled={busy} onClick={() => void loadRuns()}>
+          {pending === 'reload' ? 'Reloading…' : 'Reload runs'}
+        </button>
       </div>
-      <p>
-        Staff actor:{' '}
-        <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
-        {' '}<button disabled={busy} onClick={() => void loadRuns()}>Reload runs</button>
-      </p>
-      {msg && <p style={{ color: 'crimson', whiteSpace: 'pre-wrap' }}>{msg}</p>}
+      <ErrMsg msg={msg} />
 
       <h3>Valuation runs</h3>
       {runs.length === 0 ? (
-        <p>No valuation runs yet — stage one below from the legacy ingestion books.</p>
+        <Empty
+          title="No valuation runs yet"
+          hint="Stage one below from the legacy ingestion books."
+        />
       ) : (
-        <table style={{ width: '100%', borderCollapse: 'collapse' }} border={1} cellPadding={4}>
+        <table className="table">
           <thead>
             <tr>
-              <th>ID</th><th>Employer</th><th>Status</th><th>Members</th>
-              <th>Total accrued</th><th>Funded ratio</th><th>Computed by</th><th>Reviewed by</th><th>Actions</th>
+              <th>ID</th><th>Employer</th><th>Status</th><th className="num">Members</th>
+              <th className="num">Total accrued</th><th>Funded ratio</th><th>Computed by</th><th>Reviewed by</th><th>Actions</th>
             </tr>
           </thead>
           <tbody>
             {runs.map(r => (
               <tr key={r.id}>
-                <td><button onClick={() => void openDetail(r)}>{r.id}</button></td>
+                <td>
+                  <button className="ghost" disabled={busy} onClick={() => void openDetail(r)}>
+                    {pending === `detail-${r.id}` ? 'Opening…' : r.id}
+                  </button>
+                </td>
                 <td>{r.employer_id}</td>
-                <td><strong style={{ color: statusColor[r.status] ?? 'inherit' }}>{r.status}</strong></td>
-                <td>{r.members}</td>
-                <td>{naira(r.total_accrued_kobo)}</td>
+                <td><Badge label={r.status} /></td>
+                <td className="num">{r.members}</td>
+                <td className="num">{naira(r.total_accrued_kobo)}</td>
                 <td>{fundedCell(r.employer_id)}</td>
-                <td>{r.computed_by}<br /><small>{r.computed_at.slice(0, 10)}</small></td>
+                <td>{r.computed_by}<br /><small className="muted">{r.computed_at.slice(0, 10)}</small></td>
                 <td>{r.reviewed_by ?? '-'}</td>
-                <td style={{ whiteSpace: 'nowrap' }}>
-                  {r.status === 'COMPUTED' && (
-                    <button
-                      disabled={busy || actor.trim() === r.computed_by}
-                      title={actor.trim() === r.computed_by ? 'Dual control: the reviewer must differ from the computer' : 'Sign off COMPUTED -> REVIEWED'}
-                      onClick={() => void lifecycle(() => api.accruedReview(r.id, actor.trim()))}
-                    >
-                      Review
+                <td>
+                  <span className="row-actions">
+                    {r.status === 'COMPUTED' && (
+                      <button
+                        className="primary"
+                        disabled={busy || actor.trim() === r.computed_by}
+                        title={actor.trim() === r.computed_by ? 'Dual control: the reviewer must differ from the computer' : 'Sign off COMPUTED -> REVIEWED'}
+                        onClick={() => void lifecycle(`review-${r.id}`, () => api.accruedReview(r.id, actor.trim()))}
+                      >
+                        {pending === `review-${r.id}` ? 'Reviewing…' : 'Review'}
+                      </button>
+                    )}
+                    {r.status === 'REVIEWED' && (
+                      <button
+                        className="primary"
+                        disabled={busy}
+                        title="Terminal: REVIEWED -> SUBMITTED (feeds the funded-ratio liability)"
+                        onClick={() => void lifecycle(`submit-${r.id}`, () => api.accruedSubmit(r.id, actor.trim()))}
+                      >
+                        {pending === `submit-${r.id}` ? 'Submitting…' : 'Submit'}
+                      </button>
+                    )}
+                    <button disabled={busy} onClick={() => void exportCsv(r.id)}>
+                      {pending === `csv-${r.id}` ? 'Exporting…' : 'CSV'}
                     </button>
-                  )}
-                  {r.status === 'REVIEWED' && (
-                    <button
-                      disabled={busy}
-                      title="Terminal: REVIEWED -> SUBMITTED (feeds the funded-ratio liability)"
-                      onClick={() => void lifecycle(() => api.accruedSubmit(r.id, actor.trim()))}
-                    >
-                      Submit
-                    </button>
-                  )}
-                  <button disabled={busy} onClick={() => void exportCsv(r.id)}>CSV</button>
+                  </span>
                 </td>
               </tr>
             ))}
@@ -218,7 +219,7 @@ export default function AccruedRights({ api }: { api: Api }) {
       )}
       {runs.some(r => r.status === 'COMPUTED') && (
         <p>
-          <small>
+          <small className="muted">
             Review is dual-controlled: the reviewer must differ from the run's computer
             (the button is disabled while the actor matches; the engine rejects a violation with
             422 regardless).
@@ -235,25 +236,25 @@ export default function AccruedRights({ api }: { api: Api }) {
           await loadFunded(list.runs ?? []);
           setSelected(r.run);
           setRights(r.rights ?? []);
-        })}
+        }, 'create')}
       />
 
       {selected && (
         <>
           <h3>Run {selected.id} — {selected.employer_id}</h3>
           <p>
-            Status <strong style={{ color: statusColor[selected.status] ?? 'inherit' }}>{selected.status}</strong>
+            Status <Badge label={selected.status} />
             {' '}· {selected.members} members · total accrued <strong>{naira(selected.total_accrued_kobo)}</strong>
             {outstanding && (
               <>
                 {' '}· outstanding liability:{' '}
                 {outstanding.note.startsWith('submitted')
                   ? <strong>{naira(outstanding.kobo)}</strong>
-                  : <em>{outstanding.note}</em>}
+                  : <em className="muted">{outstanding.note}</em>}
               </>
             )}
             <br />
-            <small>
+            <small className="muted">
               Params: accrual {selected.params.accrual_rate_mille}‰ · salary escalation{' '}
               {selected.params.salary_escalation_bps} bps · discount {selected.params.discount_bps} bps ·
               retirement age {selected.params.retirement_age} · life expectancy{' '}
@@ -262,11 +263,12 @@ export default function AccruedRights({ api }: { api: Api }) {
             </small>
           </p>
           {rights.length > 0 && (
-            <table style={{ width: '100%', borderCollapse: 'collapse' }} border={1} cellPadding={4}>
+            <table className="table">
               <thead>
                 <tr>
-                  <th>Member ref</th><th>Hire</th><th>Transition</th><th>Service years (‰)</th>
-                  <th>Terminal salary</th><th>Annual pension</th><th>Accrued right</th><th>Redeemed</th>
+                  <th>Member ref</th><th>Hire</th><th>Transition</th><th className="num">Service years (‰)</th>
+                  <th className="num">Terminal salary</th><th className="num">Annual pension</th>
+                  <th className="num">Accrued right</th><th className="num">Redeemed</th>
                   <th>Factors (‰)</th>
                 </tr>
               </thead>
@@ -276,13 +278,13 @@ export default function AccruedRights({ api }: { api: Api }) {
                     <td>{rt.member_ref}</td>
                     <td>{rt.hire_date.slice(0, 10)}</td>
                     <td>{rt.transition_date.slice(0, 10)}</td>
-                    <td>{rt.service_years_mille}</td>
-                    <td>{naira(rt.terminal_annual_salary_kobo)}</td>
-                    <td>{naira(rt.annual_pension_kobo)}</td>
-                    <td>{naira(rt.accrued_kobo)}</td>
-                    <td>{naira(rt.redeemed_kobo)}</td>
+                    <td className="num">{rt.service_years_mille}</td>
+                    <td className="num">{naira(rt.terminal_annual_salary_kobo)}</td>
+                    <td className="num">{naira(rt.annual_pension_kobo)}</td>
+                    <td className="num">{naira(rt.accrued_kobo)}</td>
+                    <td className="num">{naira(rt.redeemed_kobo)}</td>
                     <td>
-                      <small>
+                      <small className="muted">
                         annuity {rt.factors.annuity_factor_mille} · esc {rt.factors.escalation_factor_mille} ·
                         disc {rt.factors.discount_factor_mille}
                       </small>
@@ -356,7 +358,7 @@ function NewRunForm({ busy, onCreate }: {
   }
 
   return (
-    <details style={{ margin: '16px 0', border: '1px solid #ccc', padding: 12 }}>
+    <details className="panel">
       <summary><strong>New valuation run</strong> (assumed-model parameters — actuary sign-off pending)</summary>
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         <input placeholder="Employer ID" value={employerId} onChange={e => setEmployerId(e.target.value)} />
@@ -367,7 +369,7 @@ function NewRunForm({ busy, onCreate }: {
         <input placeholder="Life expectancy (y)" type="number" value={lifeExp} onChange={e => setLifeExp(e.target.value)} style={{ width: 130 }} />
         <input placeholder="Notes (optional)" value={notes} onChange={e => setNotes(e.target.value)} style={{ width: 220 }} />
       </p>
-      <p style={{ margin: '4px 0' }}>
+      <p style={{ margin: '4px 0' }} className="muted">
         Member rows — one per line: <code>member_ref,dob,hire_date,transition_date,terminal_annual_salary_kobo</code>{' '}
         (dates YYYY-MM-DD; staged from the legacy ingestion books)
       </p>
@@ -375,15 +377,15 @@ function NewRunForm({ busy, onCreate }: {
         value={rowsText}
         onChange={e => setRowsText(e.target.value)}
         rows={6}
-        style={{ width: '100%', fontFamily: 'monospace' }}
+        aria-label="Member rows"
         placeholder={'prs-1,1968-03-14,1990-01-06,2004-07-01,360000000'}
       />
       <p>
-        <button disabled={busy || !employerId.trim() || !rowsText.trim()} onClick={submit}>
-          Compute run (COMPUTED)
+        <button className="primary" disabled={busy || !employerId.trim() || !rowsText.trim()} onClick={submit}>
+          {busy ? 'Computing…' : 'Compute run (COMPUTED)'}
         </button>
       </p>
-      {err && <p style={{ color: 'crimson' }}>{err}</p>}
+      <ErrMsg msg={err} />
     </details>
   );
 }

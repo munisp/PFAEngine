@@ -41,6 +41,15 @@ var activityOpts = workflow.ActivityOptions{
 	RetryPolicy:         &temporal.RetryPolicy{MaximumAttempts: 5}, // idempotent retries (INT-02)
 }
 
+// slaOr returns the production default SLA duration unless a positive
+// seconds override was supplied (tests / live-verification harnesses only).
+func slaOr(def time.Duration, overrideSec int) time.Duration {
+	if overrideSec > 0 {
+		return time.Duration(overrideSec) * time.Second
+	}
+	return def
+}
+
 // ---------- RTS Transfer workflow (FR-402, INT-01) ----------
 
 type TransferInput struct {
@@ -49,6 +58,11 @@ type TransferInput struct {
 	RSAPIN     string
 	ValueKobo  int64
 	Quarter    string
+	// SettlementSLASec optionally overrides the 30-day RTS settlement SLA
+	// (seconds). Zero keeps the production default; set only by tests /
+	// live-verification harnesses that need the SLA-breach branch to fire
+	// in observable time.
+	SettlementSLASec int `json:",omitempty"`
 }
 
 // TransferWorkflow: initiate → validate → wait for RTS quarterly window
@@ -85,7 +99,7 @@ func TransferWorkflow(ctx workflow.Context, ti TransferInput) (string, error) {
 		c.Receive(ctx, nil)
 		settled = true
 	})
-	slaTimer := workflow.NewTimer(ctx, 30*24*time.Hour)
+	slaTimer := workflow.NewTimer(ctx, slaOr(30*24*time.Hour, ti.SettlementSLASec))
 	sel.AddFuture(slaTimer, func(f workflow.Future) { /* SLA breach */ })
 	sel.Select(ctx)
 	if !settled {
@@ -109,6 +123,9 @@ type ClaimInput struct {
 	ClaimID    string
 	RSAID      string
 	AmountKobo int64
+	// DocsSLASec optionally overrides the 7-day docs-verification SLA
+	// (seconds). Zero keeps the production default; verification hook only.
+	DocsSLASec int `json:",omitempty"`
 }
 
 type ClaimDecision struct {
@@ -133,7 +150,7 @@ func ClaimWorkflow(ctx workflow.Context, ci ClaimInput) (string, error) {
 		c.Receive(ctx, nil)
 		docsOK = true
 	})
-	sel.AddFuture(workflow.NewTimer(ctx, 7*24*time.Hour), func(f workflow.Future) {})
+	sel.AddFuture(workflow.NewTimer(ctx, slaOr(7*24*time.Hour, ci.DocsSLASec)), func(f workflow.Future) {})
 	sel.Select(ctx)
 	if !docsOK {
 		_ = workflow.ExecuteActivity(ao, "EscalateClaim", ci.TenantID, ci.ClaimID).Get(ctx, nil)
@@ -170,6 +187,11 @@ func ClaimWorkflow(ctx workflow.Context, ci ClaimInput) (string, error) {
 type LivenessInput struct {
 	TenantID string
 	RSAID    string
+	// CycleSec / GraceSec optionally override the 12-month verification
+	// cycle and the 3-month grace window (seconds, per-retiree mode only).
+	// Zero keeps the production defaults; verification hooks only.
+	CycleSec int `json:",omitempty"`
+	GraceSec int `json:",omitempty"`
 }
 
 // LivenessCampaignWorkflow has two modes:
@@ -196,7 +218,7 @@ func LivenessCampaignWorkflow(ctx workflow.Context, li LivenessInput) error {
 	}
 
 	// 12-month timer (durable); remind at due date.
-	if err := workflow.Sleep(ctx, 365*24*time.Hour); err != nil {
+	if err := workflow.Sleep(ctx, slaOr(365*24*time.Hour, li.CycleSec)); err != nil {
 		return err
 	}
 	_ = workflow.ExecuteActivity(ao, "SendLivenessReminder", li.TenantID, li.RSAID).Get(ctx, nil)
@@ -208,7 +230,7 @@ func LivenessCampaignWorkflow(ctx workflow.Context, li LivenessInput) error {
 		c.Receive(ctx, nil)
 		verified = true
 	})
-	sel.AddFuture(workflow.NewTimer(ctx, 90*24*time.Hour), func(f workflow.Future) {})
+	sel.AddFuture(workflow.NewTimer(ctx, slaOr(90*24*time.Hour, li.GraceSec)), func(f workflow.Future) {})
 	sel.Select(ctx)
 
 	if !verified {
@@ -232,6 +254,11 @@ type DeathClaimInput struct {
 	RSAID      string
 	NOKID      string
 	AmountKobo int64
+	// DocsSLASec / PenComSLASec optionally override the 7-day docs SLA and
+	// the 30-day PenCom-decision SLA (seconds). Zero keeps the production
+	// defaults; verification hooks only.
+	DocsSLASec   int `json:",omitempty"`
+	PenComSLASec int `json:",omitempty"`
 }
 
 // DeathClaimWorkflow: await docs-verified signal (Will/LoA, death
@@ -253,7 +280,7 @@ func DeathClaimWorkflow(ctx workflow.Context, di DeathClaimInput) (string, error
 		c.Receive(ctx, nil)
 		docsOK = true
 	})
-	sel.AddFuture(workflow.NewTimer(ctx, 7*24*time.Hour), func(f workflow.Future) {})
+	sel.AddFuture(workflow.NewTimer(ctx, slaOr(7*24*time.Hour, di.DocsSLASec)), func(f workflow.Future) {})
 	sel.Select(ctx)
 	if !docsOK {
 		_ = workflow.ExecuteActivity(ao, "EscalateDeathClaim", di.TenantID, di.ClaimID).Get(ctx, nil)
@@ -291,7 +318,7 @@ func DeathClaimWorkflow(ctx workflow.Context, di DeathClaimInput) (string, error
 	sel3.AddReceive(workflow.GetSignalChannel(ctx, SignalPenComDecision), func(c workflow.ReceiveChannel, more bool) {
 		c.Receive(ctx, &pcDecision)
 	})
-	sel3.AddFuture(workflow.NewTimer(ctx, 30*24*time.Hour), func(f workflow.Future) {})
+	sel3.AddFuture(workflow.NewTimer(ctx, slaOr(30*24*time.Hour, di.PenComSLASec)), func(f workflow.Future) {})
 	sel3.Select(ctx)
 	if pcDecision.Ref == "" {
 		_ = workflow.ExecuteActivity(ao, "EscalateDeathClaim", di.TenantID, di.ClaimID).Get(ctx, nil)
@@ -324,6 +351,10 @@ type FCYReturnInput struct {
 	TenantID    string
 	Ref         string
 	AmountCents int64
+	// ReturnWindowSec optionally overrides the 48-hour regulatory return
+	// window (seconds, BR-22). Zero keeps the production default;
+	// verification hook only.
+	ReturnWindowSec int `json:",omitempty"`
 }
 
 // FCYReturnWorkflow: initiate the return of an uncreditable FCY
@@ -345,7 +376,7 @@ func FCYReturnWorkflow(ctx workflow.Context, fi FCYReturnInput) (string, error) 
 		c.Receive(ctx, nil)
 		returned = true
 	})
-	sel.AddFuture(workflow.NewTimer(ctx, 48*time.Hour), func(f workflow.Future) {})
+	sel.AddFuture(workflow.NewTimer(ctx, slaOr(48*time.Hour, fi.ReturnWindowSec)), func(f workflow.Future) {})
 	sel.Select(ctx)
 	if !returned {
 		_ = workflow.ExecuteActivity(ao, "RaiseFCYSLAAlarm", fi.TenantID, fi.Ref).Get(ctx, nil)

@@ -79,6 +79,14 @@ const (
 	// confirmation (settlement of the payout clearing account, MoveMoney);
 	// the action_ref is the claim id.
 	ActionTypeClaimConfirmPaid = "claim.confirm_paid"
+	// ActionTypeTransferApprove binds a ticket to one PFA-to-PFA transfer
+	// staff-approval step (submission into the RTS quarterly cycle); the
+	// action_ref is the transfer id.
+	ActionTypeTransferApprove = "transfer.approve"
+	// ActionTypeTransferSettle binds a ticket to one PFA-to-PFA transfer
+	// settlement (value moves between PFAs); the action_ref is the
+	// transfer id.
+	ActionTypeTransferSettle = "transfer.settle"
 )
 
 var (

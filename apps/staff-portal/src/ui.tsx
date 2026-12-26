@@ -1,0 +1,127 @@
+// Shared UX primitives for the staff portal: human error mapping (never a
+// raw exception or JSON dump), the status-badge tone scale, table cells,
+// and designed loading/empty states. Every view leans on these so failures
+// and queues look intentional and read consistently.
+import type { ReactNode } from 'react';
+
+/** ApiError is the unpacked shape of the Api client's "<status>: <body>"
+    errors, where the body is usually a {error, code} JSON envelope
+    (httpsrv.WriteError). */
+export interface ApiError {
+  status: number;
+  code: string;
+  detail: string;
+}
+
+/** parseApiErr unpacks "<status>: <body>" errors into status/code/detail.
+    (For Error objects use .message — String(e) would carry an "Error: "
+    prefix that never matches the status pattern.) */
+export function parseApiErr(e: unknown): ApiError {
+  const text = e instanceof Error ? e.message : String(e);
+  const m = /^(\d{3}):\s*(.*)$/s.exec(text);
+  if (!m) return { status: 0, code: '', detail: text };
+  let code = '';
+  let detail = m[2];
+  try {
+    const j = JSON.parse(m[2]) as { code?: string; error?: string };
+    code = j.code ?? '';
+    detail = j.error ?? m[2];
+  } catch { /* non-JSON body — keep the raw text */ }
+  return { status: Number(m[1]), code, detail };
+}
+
+/** humanApiErr turns any failure into staff-readable copy: the HTTP status
+    and machine code are kept (staff need them for incident reports) but raw
+    TypeErrors / JSON dumps never reach the screen. */
+export function humanApiErr(e: unknown): string {
+  const err = parseApiErr(e);
+  if (!err.status && !err.code) {
+    if (err.detail === 'Failed to fetch' || /NetworkError|Load failed/i.test(err.detail)) {
+      return 'The service is unreachable — check your connection (or VPN) and try again.';
+    }
+    return 'Something went wrong — try again, and contact the platform operator if it persists.';
+  }
+  return `${err.status ? `${err.status} ` : ''}${err.code ? `${err.code}: ` : ''}${err.detail}`;
+}
+
+/** Tone is the five-colour status scale behind .badge-*. */
+export type Tone = 'ok' | 'warn' | 'err' | 'info' | 'muted';
+
+// Status vocabulary across the portal. Green = terminal-good / healthy,
+// amber = in-flight / needs attention, red = breached / rejected / failing,
+// slate = informational states, grey = archived / inactive / unknown.
+const TONES: Record<string, Tone> = {
+  // ok
+  ACTIVE: 'ok', APPROVED: 'ok', AUTO_APPROVE: 'ok', BOOKED: 'ok', CLEAR: 'ok',
+  CLEARED: 'ok', CLOSED: 'ok', CONFIRMED: 'ok', COVERED: 'ok', DONE: 'ok',
+  EXECUTED: 'ok', HEALTHY: 'ok', RESOLVED: 'ok', SUBMITTED: 'ok', VALID: 'ok',
+  VERIFIED: 'ok', YES: 'ok', PUBLISHED: 'ok',
+  // warn (in-flight, needs a human)
+  CHECKED_IN: 'warn', COMPUTED: 'warn', DRAFT: 'warn', EVIDENCE_READY: 'warn',
+  EXPECTED: 'warn', IN_PROGRESS: 'warn', MANUAL_REVIEW: 'warn',
+  PENDING: 'warn', PENDING_MEMBER: 'warn', REVIEWED: 'warn', UNDER_REVIEW: 'warn',
+  WATCH: 'warn',
+  // err (breached / rejected / failing)
+  ARREARS: 'err', CONFIRMED_FRAUD: 'err', DEFAULTING: 'err', INVALID: 'err',
+  LATE: 'err', NO_SHOW: 'err', REJECT: 'err', REJECTED: 'err',
+  SHORTFALL: 'err', BREACHED: 'err', ESCALATED: 'err',
+  // info (paused / diverted / partial, not a failure)
+  CANCELLED: 'info', PARTIAL: 'info', SUSPENDED: 'info', WITHDRAWN: 'info',
+  // muted (inactive / superseded)
+  REVOKED: 'muted', WAIVED: 'muted',
+};
+
+/** statusTone maps a raw status string onto the badge tone scale. */
+export function statusTone(status: string): Tone {
+  return TONES[status.toUpperCase()] ?? 'muted';
+}
+
+/** Badge: the one status pill. Unknown statuses fall back to muted. */
+export function Badge({ label, tone }: { label: string; tone?: Tone }) {
+  return <span className={`badge badge-${tone ?? statusTone(label)}`}>{label || '—'}</span>;
+}
+
+/** Bool: a YES/NO badge for evidence-pack facts (CLEAR/VALID etc.). */
+export function BoolBadge({ value, on = 'YES', off = 'NO' }: { value: boolean; on?: string; off?: string }) {
+  return <Badge label={value ? on : off} tone={value ? 'ok' : 'err'} />;
+}
+
+/** Th/Td keep table markup terse; styling lives in .table (index.css). */
+export const Th = ({ children, num }: { children: ReactNode; num?: boolean }) =>
+  <th className={num ? 'num' : undefined}>{children}</th>;
+export const Td = ({ children, colSpan, num }: { children: ReactNode; colSpan?: number; num?: boolean }) =>
+  <td colSpan={colSpan} className={num ? 'num' : undefined}>{children}</td>;
+
+/** ErrMsg: the standard inline error line. role=alert so screen readers
+    announce it immediately. */
+export function ErrMsg({ msg }: { msg: string }) {
+  if (!msg) return null;
+  return <p className="err" role="alert">{msg}</p>;
+}
+
+/** Notice: a persistent banner (compliance flags, degraded backends). */
+export function Notice({ tone = 'info', children }: { tone?: 'info' | 'ok' | 'warn' | 'danger'; children: ReactNode }) {
+  return <div className={`notice ${tone}`} role={tone === 'danger' ? 'alert' : 'status'}>{children}</div>;
+}
+
+/** Loading: skeleton lines that mirror table rows. */
+export function Loading({ rows = 4, label = 'Loading…' }: { rows?: number; label?: string }) {
+  return (
+    <div className="panel" role="status" aria-label={label}>
+      {Array.from({ length: rows }, (_, i) => (
+        <span key={i} className={`skel${i === rows - 1 ? ' short' : ''}`} aria-hidden="true" />
+      ))}
+      <span className="muted">{label}</span>
+    </div>
+  );
+}
+
+/** Empty: the designed "nothing here" state with an optional next step. */
+export function Empty({ title, hint }: { title: string; hint?: string }) {
+  return (
+    <div className="empty" role="status">
+      <p style={{ fontWeight: 600, color: 'var(--ink)' }}>{title}</p>
+      {hint && <p>{hint}</p>}
+    </div>
+  );
+}

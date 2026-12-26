@@ -146,8 +146,9 @@ exposure is itself the diagnosis confirmed end-to-end.)
   one device/channel), so they added no separating signal for A5 while
   shifting the tabular tower's capacity; v5's A5 recall collapsed on both
   the gate window (Wilson-LB −0.26) and the attack set (0.92 -> 0.19). The
-  gate did its job. A5-respecting remediation (e.g. an A5-specific
-  feature, or longer training) is the next queue item.
+  gate did its job. A5-respecting remediation landed in Wave 24 —
+  device-familiarity features at idx 31–32, v6 challenger (A5 gate
+  PASS, AUC gate FAIL; v4 still champion) — see docs/ML-A5-H9.md.
 - **A3 geo_mask evasion (1.0) is irreducible per-transaction.** Masking the
   geo signal converts A3 into exactly H7 (legit travel); only graph/IP
   context outside `(txn, history)` could separate them. `rapid_state_move`

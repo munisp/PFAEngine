@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Api } from '../api';
+import { Empty, ErrMsg, Notice, Td, Th, humanApiErr } from '../ui';
 
 // BranchMap — staff geospatial view (GEOSPATIAL tranche).
 //
@@ -67,7 +68,7 @@ export default function BranchMap({ api }: { api: Api }) {
     get('/api/v1/geo/coverage')
       .then(r => r.json())
       .then((body: { states: StateCoverage[] }) => { setCoverage(body.states); setErr(''); })
-      .catch((e: Error) => setErr(e.message));
+      .catch((e: Error) => setErr(humanApiErr(e)));
   }, [get]);
 
   const queryNearest = useCallback(async (lat: number, lng: number) => {
@@ -76,7 +77,7 @@ export default function BranchMap({ api }: { api: Api }) {
       setNearest(await r.json());
       setOutsideNg(r.headers.get('X-Geo-Outside-Nigeria') === '1');
       setErr('');
-    } catch (e: any) { setErr(e.message); }
+    } catch (e) { setErr(humanApiErr(e)); }
   }, [get]);
 
   const onMapClick = (e: React.MouseEvent<SVGSVGElement>) => {
@@ -86,7 +87,7 @@ export default function BranchMap({ api }: { api: Api }) {
       (e.clientY - rect.top) * (H / rect.height),
     );
     setPin([lat, lng]);
-    queryNearest(lat, lng);
+    void queryNearest(lat, lng);
   };
 
   const markers = useMemo(() => {
@@ -107,48 +108,49 @@ export default function BranchMap({ api }: { api: Api }) {
   return (
     <section>
       <h2>Branch map &amp; coverage</h2>
-      <p style={{ color: '#6b7280' }}>
+      <p className="muted">
         Schematic SVG map (MapLibre GL + OSM tiles can replace this when maplibre-gl is added —
         see docs/GEOSPATIAL.md). Click anywhere to find the nearest branches.
       </p>
-      {err && <p style={{ color: 'crimson' }}>{err}</p>}
+      <ErrMsg msg={err} />
 
-      <svg viewBox={`0 0 ${W} ${H}`} onClick={onMapClick}
-        style={{ width: '100%', maxWidth: W, background: '#eff6ff', border: '1px solid #d1d5db', borderRadius: 8, cursor: 'crosshair' }}>
+      <svg viewBox={`0 0 ${W} ${H}`} onClick={onMapClick} role="application"
+        aria-label="Schematic map of Nigeria — click to query the nearest branches"
+        style={{ width: '100%', maxWidth: W, background: 'var(--info-soft)', border: '1px solid var(--border)', borderRadius: 8, cursor: 'crosshair' }}>
         <polygon
           points={NG_OUTLINE.map(([lng, lat]) => `${x(lng)},${y(lat)}`).join(' ')}
-          fill="#f0fdf4" stroke="#16a34a" strokeWidth={1.5} />
+          fill="var(--ok-soft)" stroke="var(--ok)" strokeWidth={1.5} />
         {markers.map(({ b, rank }) => (
           <g key={b.id}>
             <circle cx={x(b.lng)} cy={y(b.lat)} r={rank === 0 ? 7 : 4}
-              fill={rank === 0 ? '#dc2626' : '#2563eb'} stroke="#fff" strokeWidth={1.5}>
+              fill={rank === 0 ? 'var(--err)' : 'var(--info)'} stroke="#fff" strokeWidth={1.5}>
               <title>{b.name} — {b.city}, {b.state}</title>
             </circle>
             {rank !== undefined && (
-              <text x={x(b.lng) + 8} y={y(b.lat) - 6} fontSize={11} fill="#111827">
+              <text x={x(b.lng) + 8} y={y(b.lat) - 6} fontSize={11} fill="var(--ink)">
                 {rank + 1}. {b.name}
               </text>
             )}
           </g>
         ))}
         {pin && (
-          <circle cx={x(pin[1])} cy={y(pin[0])} r={5} fill="none" stroke="#dc2626" strokeWidth={2} strokeDasharray="3 2" />
+          <circle cx={x(pin[1])} cy={y(pin[0])} r={5} fill="none" stroke="var(--err)" strokeWidth={2} strokeDasharray="3 2" />
         )}
       </svg>
-      {outsideNg && <p style={{ color: '#b45309' }}>Query point is outside Nigeria — results may be sparse (diaspora mode).</p>}
+      {outsideNg && <Notice tone="warn">Query point is outside Nigeria — results may be sparse (diaspora mode).</Notice>}
 
       {nearest.length > 0 && (
         <>
           <h3>Nearest branches {pin && `(${pin[0].toFixed(3)}, ${pin[1].toFixed(3)})`}</h3>
-          <table style={{ borderCollapse: 'collapse', width: '100%', marginBottom: 16 }}>
-            <thead><tr><Th>#</Th><Th>Branch</Th><Th>State</Th><Th>Distance</Th></tr></thead>
+          <table className="table">
+            <thead><tr><Th>#</Th><Th>Branch</Th><Th>State</Th><Th num>Distance</Th></tr></thead>
             <tbody>
               {nearest.map((d, i) => (
                 <tr key={d.branch.id}>
                   <Td>{i + 1}</Td>
                   <Td>{d.branch.name}</Td>
                   <Td>{d.branch.state}</Td>
-                  <Td>{d.distance_km.toFixed(1)} km</Td>
+                  <Td num>{d.distance_km.toFixed(1)} km</Td>
                 </tr>
               ))}
             </tbody>
@@ -157,27 +159,21 @@ export default function BranchMap({ api }: { api: Api }) {
       )}
 
       <h3>Coverage by state</h3>
-      <p>
+      <p className="muted">
         {geoBranches}/{totalBranches} branches geocoded
         {gapStates.length > 0 && <> — gaps in: {gapStates.map(s => s.state).join(', ')}</>}
       </p>
-      <table style={{ borderCollapse: 'collapse', width: '100%' }}>
-        <thead><tr><Th>State</Th><Th>Branches</Th><Th>Geocoded</Th></tr></thead>
+      <table className="table">
+        <thead><tr><Th>State</Th><Th num>Branches</Th><Th num>Geocoded</Th></tr></thead>
         <tbody>
           {coverage.map(c => (
-            <tr key={c.state} style={c.has_geo < c.branches ? { background: '#fef2f2' } : undefined}>
-              <Td>{c.state}</Td><Td>{c.branches}</Td><Td>{c.has_geo}</Td>
+            <tr key={c.state} className={c.has_geo < c.branches ? 'flag' : undefined}>
+              <Td>{c.state}</Td><Td num>{c.branches}</Td><Td num>{c.has_geo}</Td>
             </tr>
           ))}
         </tbody>
       </table>
+      {coverage.length === 0 && !err && <Empty title="No coverage data yet." />}
     </section>
   );
 }
-
-const Th = ({ children }: { children: React.ReactNode }) => (
-  <th style={{ textAlign: 'left', borderBottom: '2px solid #e5e7eb', padding: '4px 8px' }}>{children}</th>
-);
-const Td = ({ children }: { children: React.ReactNode }) => (
-  <td style={{ borderBottom: '1px solid #f3f4f6', padding: '4px 8px' }}>{children}</td>
-);

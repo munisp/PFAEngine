@@ -58,9 +58,15 @@ var documentedElsewhere = map[string]string{
 	"POST /v1/claims/liveness/challenges": "cmd/benefit",
 	"POST /v1/claims/liveness/verify":     "cmd/benefit",
 	"POST /v1/transfers":                  "cmd/transfer",
-	"GET /v1/funds/{id}/nav":              "cmd/fund-pricing",
-	"POST /v1/funds/{id}/nav":             "cmd/fund-pricing",
-	"POST /v1/webhooks":                   "cmd/api-gateway (BFF route)",
+	// Wave 24 pairing rollout: transfer-svc action-bound liveness gates
+	// the approval (submit-cycle) and settlement mutations.
+	"POST /v1/transfers/{id}/submit-cycle":   "cmd/transfer",
+	"POST /v1/transfers/{id}/settle":         "cmd/transfer",
+	"POST /v1/transfers/liveness/challenges": "cmd/transfer",
+	"POST /v1/transfers/liveness/verify":     "cmd/transfer",
+	"GET /v1/funds/{id}/nav":                 "cmd/fund-pricing",
+	"POST /v1/funds/{id}/nav":                "cmd/fund-pricing",
+	"POST /v1/webhooks":                      "cmd/api-gateway (BFF route)",
 }
 
 // TestOpenAPIContract asserts the member-svc route table and

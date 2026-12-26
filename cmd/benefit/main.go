@@ -61,7 +61,8 @@ func main() {
 		lg.AttachRepo(store.NewLedgerRepo(db))
 		// Wave 5 (0017): payout account opens land in the durable
 		// ledger_account registry.
-		lg.AttachAccountRecorder(store.NewLedgerAccountRepo(db))
+		acctRepo := store.NewLedgerAccountRepo(db)
+		lg.AttachAccountRecorder(acctRepo)
 		// Wave 6: audit hash chain writes through to the durable WORM
 		// audit_event table (fork-safe per-tenant serialization).
 		audit.OnError = func(err error) { log.Printf("benefit: audit write-through: %v", err) }
@@ -87,6 +88,24 @@ func main() {
 			}
 			if err := svc.Restore(snaps); err != nil {
 				log.Printf("benefit: claim restore %s: %v", t, err)
+			}
+			// Live-found fix: rehydrate the durable ledger_account
+			// registry into the engine. OpenAccount write-through
+			// (AttachAccountRecorder) persisted every account, but no
+			// boot path re-opened them — Balance() returned 0 for
+			// durable member-rsa:{id} accounts, so every payout failed
+			// closed (INSUFFICIENT_BALANCE, and ErrNoAccount on Post) on
+			// a fresh process. Restore runs before the server accepts
+			// traffic, mirroring the claim snapshot restore above.
+			accts, err := acctRepo.Accounts(context.Background(), t)
+			if err != nil {
+				log.Printf("benefit: ledger account restore %s: %v", t, err)
+				continue
+			}
+			for _, a := range accts {
+				if err := lg.OpenAccount(a); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+					log.Printf("benefit: ledger account restore %s: %v", a.ID, err)
+				}
 			}
 		}
 	} else {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"context"
+	"errors"
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/contribution"
@@ -17,6 +18,7 @@ import (
 	"github.com/munisp/pfaengine/internal/store"
 	"log"
 	"os"
+	"strings"
 )
 
 type state struct {
@@ -47,9 +49,27 @@ func main() {
 		st.ledger.AttachRepo(store.NewLedgerRepo(pg))
 		// Wave 5 (0017): contribution account opens land in the durable
 		// ledger_account registry.
-		st.ledger.AttachAccountRecorder(store.NewLedgerAccountRepo(pg))
+		acctRepo := store.NewLedgerAccountRepo(pg)
+		st.ledger.AttachAccountRecorder(acctRepo)
 		ledger.OnError = func(err error) { log.Printf("[contribution] ledger write-through: %v", err) }
 		log.Printf("[contribution] ledger write-through to Postgres enabled (single ledger authority)")
+		// Wave 25 (live-found in Wave 25 temporal verification, fixed in
+		// cmd/benefit first): the registry wrote through but was never read
+		// back — a fresh process had a process-local chart of accounts.
+		// Restore it before serving (OpenAccount per line below stays
+		// idempotent via ErrAccountExist).
+		for _, t := range strings.Split(appx.Env("CASEMGMT_TENANTS", appx.Env("DEFAULT_TENANT", "demo")), ",") {
+			accts, err := acctRepo.Accounts(context.Background(), t)
+			if err != nil {
+				log.Printf("[contribution] ledger account restore %s: %v", t, err)
+				continue
+			}
+			for _, a := range accts {
+				if err := st.ledger.OpenAccount(a); err != nil && !errors.Is(err, ledger.ErrAccountExist) {
+					log.Printf("[contribution] ledger account restore %s: %v", a.ID, err)
+				}
+			}
+		}
 	} else {
 		log.Printf("[contribution] DATABASE_URL unset — in-memory ledger only (state evaporates on restart)")
 	}

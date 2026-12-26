@@ -64,5 +64,13 @@
   "wa.next_alive": "Do am for the app: Home > I-Am-Alive.",
   "wa.support_body": "You don reach support. Real person dey one tap away — or track case wey you don open before.",
   "wa.agent_handoff": "Done! I don pass you give our support people. Your case number na %s. Real person go reach you soon; keep the number to track am.",
-  "wa.agent_offline": "I no fit open case right now, but our people dey ready: call 0800-PFA-HELP (Mon-Fri, 8am-5pm WAT) or use Support for the app. No ever share your PIN — we no dey ask for am."
+  "wa.agent_offline": "I no fit open case right now, but our people dey ready: call 0800-PFA-HELP (Mon-Fri, 8am-5pm WAT) or use Support for the app. No ever share your PIN — we no dey ask for am.",
+  "wa.case_status_line": "Case %s dey %s. Last update: %s. %s",
+  "wa.case_updated_unknown": "just now",
+  "wa.case_not_found": "I no fit find case %s for your profile. Check the number try again, or see all your cases for the app under Support.",
+  "wa.case_next_open": "Next step: our team go pick am up — you no need do anything.",
+  "wa.case_next_progress": "Next step: agent dey work on am and go reach you if dem need anything.",
+  "wa.case_next_member": "Next step: e dey wait for you — open the app under Support to continue.",
+  "wa.case_next_third": "Next step: we dey wait for another party; we go keep you posted.",
+  "wa.case_next_done": "Next step: this case don close — reply AGENT if anything still dey open."
 }

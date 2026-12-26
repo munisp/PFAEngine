@@ -35,6 +35,10 @@ IDX_CHAN_DIV = 28
 IDX_DEV_DIV = 29
 IDX_STATE_MOVE = 30
 WAVE21_TABULAR_DIM = 31
+# Wave 24 device-familiarity feature indices (append-only after Wave 21)
+IDX_DEVICE_TENURE = 31
+IDX_FAMILIAR_DEV_RECENT_BC = 32
+WAVE24_TABULAR_DIM = 33
 
 
 def _hist_txn(day, kind="contribution", amount=100_000, channel="web",
@@ -53,9 +57,9 @@ class TestDormancyFeatures(unittest.TestCase):
                     "device_id": "d1"}
 
     def test_dim_and_indices_present(self):
-        self.assertEqual(TABULAR_DIM, WAVE21_TABULAR_DIM)
+        self.assertEqual(TABULAR_DIM, WAVE24_TABULAR_DIM)
         v = encode_tabular(self.txn, [_hist_txn(d) for d in range(10)])
-        self.assertEqual(v.shape, (WAVE21_TABULAR_DIM,))
+        self.assertEqual(v.shape, (WAVE24_TABULAR_DIM,))
         # hand-verifiable values at the documented indices
         self.assertAlmostEqual(v[IDX_DAYS_SINCE_CONTRIB],
                                min(400 - 9, 365) / 365.0, places=5)
@@ -180,6 +184,15 @@ class TestDormancyFeatures(unittest.TestCase):
                                 "hash must auto-bump after the Wave 21 "
                                 "encoder change (v4 recorded the "
                                 "Wave-20 one)")
+        v5_meta_p = (Path(__file__).resolve().parent.parent
+                     / "models" / "fraudfusion" / "v5" / "meta.json")
+        if v5_meta_p.exists():
+            recorded5 = json.loads(v5_meta_p.read_text())[
+                "feature_version"]
+            self.assertNotEqual(h1, recorded5,
+                                "hash must auto-bump after the Wave 24 "
+                                "encoder change (v5 recorded the "
+                                "Wave-21 one)")
 
 
 class TestWave21BurstFeatures(unittest.TestCase):
@@ -259,7 +272,7 @@ class TestWave21BurstFeatures(unittest.TestCase):
                 for d in range(0, 400, 40)]
         hist.append(_hist_txn(395, kind="beneficiary_change", amount=0))
         v = encode_tabular(self.txn, hist)
-        self.assertEqual(v.shape[0], WAVE21_TABULAR_DIM)
+        self.assertEqual(v.shape[0], WAVE24_TABULAR_DIM)
         amts = [(100_000 + 7 * d) / 100.0 for d in range(0, 400, 40)]
         prior_max = max(amts)
         amount = self.txn["amount_kobo"] / 100.0
@@ -276,6 +289,114 @@ class TestWave21BurstFeatures(unittest.TestCase):
         self.assertAlmostEqual(v[25], 5 / 90.0, places=5)
         # idx 26: account age from first txn day 0
         self.assertAlmostEqual(v[26], min(400, 720) / 720.0, places=5)
+
+
+class TestWave24DeviceFeatures(unittest.TestCase):
+    """Wave 24 device-familiarity features (idx 31..32): hand-verifiable
+    values, the same-day H9 exclusion rule, and the append-only invariant
+    vs the Wave-21 encoder output."""
+
+    def setUp(self):
+        self.txn = {"txn_id": "t", "member_id": "m", "kind": "withdrawal",
+                    "amount_kobo": 30_000_00, "channel": "web",
+                    "state": "LA", "day": 400, "minute_of_day": 260,
+                    "device_id": "d1"}
+
+    def test_device_tenure_hand_verified(self):
+        # device first seen 100 days before the txn (days 300..380)
+        hist = [_hist_txn(d, device="d1") for d in range(300, 400, 20)]
+        v = encode_tabular(self.txn, hist)
+        self.assertAlmostEqual(v[IDX_DEVICE_TENURE], 100 / 180.0, places=5)
+        # tenure saturates at the 180-day cap
+        v2 = encode_tabular(dict(self.txn, day=10_000), hist)
+        self.assertEqual(v2[IDX_DEVICE_TENURE], 1.0)
+        # novel device -> 0.0
+        v3 = encode_tabular(dict(self.txn, device_id="d-new"), hist)
+        self.assertEqual(v3[IDX_DEVICE_TENURE], 0.0)
+        # device first seen TODAY (H9's same-day "new" device, seen via
+        # its own same-day beneficiary_change) -> 0.0, not 1/180
+        same_day = [_hist_txn(400, kind="beneficiary_change", amount=0,
+                              device="d-new", minute=200)]
+        v4 = encode_tabular(dict(self.txn, device_id="d-new"), same_day)
+        self.assertEqual(v4[IDX_DEVICE_TENURE], 0.0)
+
+    def test_familiar_dev_recent_bc_signature(self):
+        """The A5-on-own-device takeover signature: withdrawal on a
+        long-tenured device with a beneficiary_change inside the
+        trailing 24h."""
+        hist = [_hist_txn(d, device="d1") for d in range(0, 400, 40)]
+        hist.append(_hist_txn(400, kind="beneficiary_change", amount=0,
+                              device="d1", minute=200))
+        v = encode_tabular(self.txn, hist)
+        self.assertEqual(v[IDX_FAMILIAR_DEV_RECENT_BC], 1.0)
+        # H9 shape: beneficiary_change 60 min ago but the device was
+        # first seen TODAY -> NOT familiar -> 0.0 (the same-day rule)
+        h9_hist = [_hist_txn(d, device="d-old") for d in range(0, 400, 40)]
+        h9_hist.append(_hist_txn(400, kind="beneficiary_change", amount=0,
+                                 device="d-new", minute=200))
+        v_h9 = encode_tabular(dict(self.txn, device_id="d-new"), h9_hist)
+        self.assertEqual(v_h9[IDX_FAMILIAR_DEV_RECENT_BC], 0.0)
+        # familiar device but the change is 2 days out (H2c's distant
+        # 15-80 day tidy-up is even further) -> 0.0
+        far_hist = [_hist_txn(d, device="d1") for d in range(0, 400, 40)]
+        far_hist.append(_hist_txn(398, kind="beneficiary_change",
+                                  amount=0, device="d1", minute=200))
+        v_far = encode_tabular(self.txn, far_hist)
+        self.assertEqual(v_far[IDX_FAMILIAR_DEV_RECENT_BC], 0.0)
+        # familiar device, no beneficiary change at all -> 0.0
+        plain = [_hist_txn(d, device="d1") for d in range(0, 400, 40)]
+        v_plain = encode_tabular(self.txn, plain)
+        self.assertEqual(v_plain[IDX_FAMILIAR_DEV_RECENT_BC], 0.0)
+
+    def test_generator_band_a5_vs_h9(self):
+        """On generator ground truth: the Wave-24 signature must fire on
+        a non-trivial BAND of A5 withdrawals (the own-device episodes)
+        and NEVER on H9 — the deep-overlap hard negative."""
+        tmp = Path(tempfile.mkdtemp())
+        g = synthgen.Generator(seed=123)
+        g.run(tmp)
+        _, _, samples = load_samples(tmp)
+        a5_w = [encode_tabular(t, h) for t, h in samples
+                if t.get("is_fraud") and t.get("archetype") == "A5"
+                and t["kind"] == "withdrawal"]
+        h9_w = [encode_tabular(t, h) for t, h in samples
+                if not t.get("is_fraud") and t.get("hn_kind") == "H9"
+                and t["kind"] == "withdrawal"]
+        self.assertTrue(a5_w)
+        self.assertTrue(h9_w)
+        a5_fire = np.mean([v[IDX_FAMILIAR_DEV_RECENT_BC] for v in a5_w])
+        # design: ~40% of A5 episodes run on the victim's own device —
+        # assert the band, not the point (seed jitter)
+        self.assertGreater(a5_fire, 0.15)
+        self.assertLess(a5_fire, 0.75)
+        # H9 never fires (same-day device rule) and its tenure is always 0
+        self.assertTrue(all(v[IDX_FAMILIAR_DEV_RECENT_BC] == 0.0
+                            for v in h9_w))
+        self.assertTrue(all(v[IDX_DEVICE_TENURE] == 0.0 for v in h9_w))
+        # A5 ring-device withdrawals (novel device) must NOT fire either
+        a5_ring = [v for v in a5_w if v[4] == 1.0]
+        self.assertTrue(all(v[IDX_FAMILIAR_DEV_RECENT_BC] == 0.0
+                            for v in a5_ring))
+
+    def test_append_only_invariant_wave21_prefix_unchanged(self):
+        """Indices 0..30 must be bit-identical to the Wave-21 encoder
+        output — recompute the Wave-21 burst-shape features independently
+        and compare (regression guard for the append-only contract)."""
+        hist = [_hist_txn(399, kind="transfer", minute=500 + i * 5,
+                          device="d1", channel="mobile") for i in range(3)]
+        hist.append(_hist_txn(398, device="d1", channel="branch"))
+        v = encode_tabular(self.txn, hist)
+        self.assertEqual(v.shape[0], WAVE24_TABULAR_DIM)
+        # idx 27: trailing-24h velocity sees the 3 same-day transfers
+        # (day 399 -> dt = 1440 + 260 - (500..510) > 1440? no: 1440+260
+        # minus ~500 = ~1190-1200 min <= 1440 -> all three count)
+        self.assertAlmostEqual(v[IDX_VEL_24H], 3 / 12.0, places=5)
+        # idx 28: channels in window {mobile} + current web -> 2/3
+        self.assertAlmostEqual(v[IDX_CHAN_DIV], 2 / 3.0, places=5)
+        # idx 29: devices in window {d1} + current d1 -> 1/2
+        self.assertAlmostEqual(v[IDX_DEV_DIV], 1 / 2.0, places=5)
+        # idx 30: no cross-state txn within 6h -> 0.0
+        self.assertEqual(v[IDX_STATE_MOVE], 0.0)
 
 
 class TestGeneratorBands(unittest.TestCase):
@@ -438,40 +559,42 @@ class TestChampionPrefixScoring(unittest.TestCase):
         self.assertLessEqual(a, 1.0)
         self.assertEqual(thr, 0.5)
 
-    def test_wave20_champion_scores_wave21_prefix(self):
-        """A champion trained on the Wave-20 (27-dim) encoder must score
-        a Wave-21 (31-dim) window on its 27-wide prefix — both via
-        _champion_window_scores and via adversarial.score_sample."""
+    def test_older_champions_score_wider_prefix(self):
+        """Champions trained on the Wave-20 (27-dim) and Wave-21 (31-dim)
+        encoders must score a Wave-24 (33-dim) window on their matching
+        prefixes — both via _champion_window_scores and via
+        adversarial.score_sample."""
         from pfa_ml import adversarial as adv
         tmp = Path(tempfile.mkdtemp())
         reg = Registry(root=tmp / "reg")
-        art = tmp / "art"
-        art.mkdir()
-        w20 = FraudFusion(tab_dim=27)
-        torch.save(w20.state_dict(), art / "fraudfusion.pt")
-        (art / "meta.json").write_text(json.dumps({"threshold": 0.5}))
-        version = reg.register("fraudfusion", art, {"chosen_threshold": 0.5})
-        reg.promote("fraudfusion", version, "champion")
-        champ = reg.get("fraudfusion", "champion")
-        val = {"tab": np.random.rand(9, 31).astype(np.float32),
-               "seq": np.random.rand(9, 16, 8).astype(np.float32),
-               "emb": np.random.rand(9, 32).astype(np.float32),
-               "y": np.array([0, 1, 0, 1, 0, 1, 0, 1, 0])}
-        a, probs, thr = _champion_window_scores(champ, val)
-        self.assertEqual(probs.shape, (9,))
-        self.assertEqual(thr, 0.5)
-        # adversarial harness: load the 27-dim champion and score a
-        # sample through the CURRENT (31-dim) encoder — must not raise
-        model, _, _, vs = adv.load_champion_model(reg)
-        self.assertEqual(model.tab_dim, 27)
-        self.assertEqual(vs, "fraudfusion:v1")
-        txn = {"txn_id": "t", "member_id": "m", "kind": "withdrawal",
-               "amount_kobo": 100_000, "channel": "web", "state": "LA",
-               "day": 10, "minute_of_day": 600, "device_id": "d1"}
-        hist = [dict(txn, txn_id="h0", day=9, kind="contribution")]
-        p = adv.score_sample(model, txn, hist)
-        self.assertGreaterEqual(p, 0.0)
-        self.assertLessEqual(p, 1.0)
+        for old_dim in (27, 31):
+            art = tmp / f"art{old_dim}"
+            art.mkdir()
+            old = FraudFusion(tab_dim=old_dim)
+            torch.save(old.state_dict(), art / "fraudfusion.pt")
+            (art / "meta.json").write_text(json.dumps({"threshold": 0.5}))
+            version = reg.register("fraudfusion", art,
+                                   {"chosen_threshold": 0.5})
+            reg.promote("fraudfusion", version, "champion")
+            champ = reg.get("fraudfusion", "champion")
+            val = {"tab": np.random.rand(9, TABULAR_DIM).astype(np.float32),
+                   "seq": np.random.rand(9, 16, 8).astype(np.float32),
+                   "emb": np.random.rand(9, 32).astype(np.float32),
+                   "y": np.array([0, 1, 0, 1, 0, 1, 0, 1, 0])}
+            a, probs, thr = _champion_window_scores(champ, val)
+            self.assertEqual(probs.shape, (9,))
+            self.assertEqual(thr, 0.5)
+            # adversarial harness: load the old-dim champion and score a
+            # sample through the CURRENT (wider) encoder — must not raise
+            model, _, _, vs = adv.load_champion_model(reg)
+            self.assertEqual(model.tab_dim, old_dim)
+            txn = {"txn_id": "t", "member_id": "m", "kind": "withdrawal",
+                   "amount_kobo": 100_000, "channel": "web", "state": "LA",
+                   "day": 10, "minute_of_day": 600, "device_id": "d1"}
+            hist = [dict(txn, txn_id="h0", day=9, kind="contribution")]
+            p = adv.score_sample(model, txn, hist)
+            self.assertGreaterEqual(p, 0.0)
+            self.assertLessEqual(p, 1.0)
 
 
 if __name__ == "__main__":

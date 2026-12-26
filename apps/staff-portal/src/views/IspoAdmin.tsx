@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import type { Api, IspoComplianceReport, IspoInstrument, IspoRegisterInput } from '../api';
 import { naira } from '../api';
+import { Badge, Empty, ErrMsg, Notice, parseApiErr } from '../ui';
 
 // IspoAdmin (Wave 15 Track C): the staff UI for Irrevocable Standing
 // Payment Orders — employer-signed standing orders deducting pension
@@ -15,49 +16,22 @@ import { naira } from '../api';
 // SHORTFALL rows flag ISPO-provenance arrears for the PRA s.11 penalty
 // accrual path (jobPenaltiesAccrue — not duplicated here).
 
-const instColor: Record<string, string> = { ACTIVE: 'green', SUSPENDED: '#8a6d00', REVOKED: '#666' };
-const dedColor: Record<string, string> = {
-  EXECUTED: 'green', PARTIAL: '#0b5cad', SHORTFALL: 'crimson', WAIVED: '#666', EXPECTED: '#8a6d00',
-};
-
-function Badge({ label }: { label: string }) {
-  const color = { ...instColor, ...dedColor }[label] ?? 'inherit';
-  return (
-    <strong style={{ color, border: `1px solid ${color}`, borderRadius: 3, padding: '0 4px', fontSize: '0.85em' }}>
-      {label}
-    </strong>
-  );
-}
-
-// api errors arrive as "<status>: <body>" with a {error, code} JSON body
-// (httpsrv.WriteError) — same convention as PenaltySettleForm.
-function parseApiErr(e: unknown): { status: number; code: string; detail: string } {
-  const m = /^(\d{3}):\s*(.*)$/s.exec(String(e));
-  if (!m) return { status: 0, code: '', detail: String(e) };
-  let code = '';
-  let detail = m[2];
-  try {
-    const j = JSON.parse(m[2]) as { code?: string; error?: string };
-    code = j.code ?? '';
-    detail = j.error ?? m[2];
-  } catch { /* non-JSON body — keep the raw text */ }
-  return { status: Number(m[1]), code, detail };
-}
-
 export default function IspoAdmin({ api }: { api: Api }) {
   const [actor, setActor] = useState('staff-1');
   const [employerFilter, setEmployerFilter] = useState('');
   const [instruments, setInstruments] = useState<IspoInstrument[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [msg, setMsg] = useState('');
+  const [ok, setOk] = useState('');
   const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState('');
 
-  async function guard(fn: () => Promise<void>) {
-    setBusy(true); setMsg('');
+  async function guard(fn: () => Promise<void>, pendingKey = '') {
+    setBusy(true); setPending(pendingKey); setMsg(''); setOk('');
     try { await fn(); } catch (e) {
       const err = parseApiErr(e);
       setMsg(`${err.status ? `${err.status} ` : ''}${err.code ? `${err.code}: ` : ''}${err.detail}`);
-    } finally { setBusy(false); }
+    } finally { setBusy(false); setPending(''); }
   }
 
   async function load() {
@@ -65,7 +39,7 @@ export default function IspoAdmin({ api }: { api: Api }) {
       const r = await api.ispoInstruments(employerFilter);
       setInstruments(r.instruments ?? []);
       setLoaded(true);
-    });
+    }, 'load');
   }
 
   async function register(body: IspoRegisterInput) {
@@ -74,38 +48,47 @@ export default function IspoAdmin({ api }: { api: Api }) {
       const list = await api.ispoInstruments(employerFilter);
       setInstruments(list.instruments ?? []);
       if (r.superseded) {
-        setMsg(`Registered ${r.instrument.id} — prior instrument ${r.superseded.id} was REVOKED (superseded).`);
+        setOk(`Registered ${r.instrument.id} — prior instrument ${r.superseded.id} was REVOKED (superseded).`);
+      } else {
+        setOk(`Registered ${r.instrument.id}.`);
       }
-    });
+    }, 'register');
   }
 
   return (
     <section>
       <h2>ISPO — standing payment orders</h2>
-      <p>
+      <p className="muted">
         Irrevocable Standing Payment Orders deduct pension contributions at source from employer
         allocations. One ACTIVE instrument per employer; a new registration supersedes (revokes)
         the prior. Waivers are dual-controlled — the waver must differ from the registrar.
       </p>
-      <p>
-        Staff actor:{' '}
-        <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
-        {' '}Employer filter:{' '}
-        <input value={employerFilter} onChange={e => setEmployerFilter(e.target.value)} placeholder="(all employers)" />
-        {' '}<button disabled={busy} onClick={() => void load()}>Load register</button>
-      </p>
-      {msg && <p style={{ color: 'crimson', whiteSpace: 'pre-wrap' }}>{msg}</p>}
+      <div className="toolbar">
+        <label>
+          Staff actor:{' '}
+          <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
+        </label>
+        <label>
+          Employer filter:{' '}
+          <input value={employerFilter} onChange={e => setEmployerFilter(e.target.value)} placeholder="(all employers)" />
+        </label>
+        <button className="primary" disabled={busy} onClick={() => void load()}>
+          {pending === 'load' ? 'Loading…' : 'Load register'}
+        </button>
+      </div>
+      {ok && <p className="ok" role="status">{ok}</p>}
+      <ErrMsg msg={msg} />
 
       {loaded && (
         <>
           <h3>Instrument register</h3>
           {instruments.length === 0 ? (
-            <p>No instruments on record.</p>
+            <Empty title="No instruments on record" hint="Register the employer's standing order below." />
           ) : (
-            <table style={{ width: '100%', borderCollapse: 'collapse' }} border={1} cellPadding={4}>
+            <table className="table">
               <thead>
                 <tr>
-                  <th>ID</th><th>Employer</th><th>Issuer ref</th><th>Kind</th><th>Amount / schedule</th>
+                  <th>ID</th><th>Employer</th><th>Issuer ref</th><th>Kind</th><th className="num">Amount / schedule</th>
                   <th>Signed</th><th>Effective</th><th>Registrar</th><th>Status</th>
                 </tr>
               </thead>
@@ -115,8 +98,8 @@ export default function IspoAdmin({ api }: { api: Api }) {
                     <td>{i.id}</td>
                     <td>{i.employer_id}</td>
                     <td>{i.issuer_ref}</td>
-                    <td>{i.kind}</td>
-                    <td>
+                    <td><Badge label={i.kind} tone="info" /></td>
+                    <td className="num">
                       {i.kind === 'FIXED_AMOUNT'
                         ? (i.amount_kobo != null ? `${naira(i.amount_kobo)} / period` : '-')
                         : (i.payroll_schedule_ref ?? '-')}
@@ -126,7 +109,7 @@ export default function IspoAdmin({ api }: { api: Api }) {
                     <td>{i.registered_by ?? '-'}</td>
                     <td>
                       <Badge label={i.status} />
-                      {i.revoked_on && <><br /><small>revoked {i.revoked_on.slice(0, 10)}</small></>}
+                      {i.revoked_on && <><br /><small className="muted">revoked {i.revoked_on.slice(0, 10)}</small></>}
                     </td>
                   </tr>
                 ))}
@@ -136,7 +119,7 @@ export default function IspoAdmin({ api }: { api: Api }) {
         </>
       )}
 
-      <RegisterForm busy={busy} onRegister={register} />
+      <RegisterForm busy={busy} pending={pending === 'register'} onRegister={register} />
       <WaiveForm busy={busy} actor={actor.trim()} api={api} instruments={instruments} />
       <CompliancePanel busy={busy} api={api} />
     </section>
@@ -147,8 +130,9 @@ export default function IspoAdmin({ api }: { api: Api }) {
 // amount_kobo; SCHEDULE_LINKED derives the deduction from the employer's
 // payroll schedule gross (payroll_schedule_ref) — the server rejects a
 // kind with the wrong companion field set.
-function RegisterForm({ busy, onRegister }: {
+function RegisterForm({ busy, pending, onRegister }: {
   busy: boolean;
+  pending: boolean;
   onRegister: (body: IspoRegisterInput) => void;
 }) {
   const [employerId, setEmployerId] = useState('');
@@ -174,12 +158,12 @@ function RegisterForm({ busy, onRegister }: {
   }
 
   return (
-    <details style={{ margin: '16px 0', border: '1px solid #ccc', padding: 12 }}>
+    <details className="panel">
       <summary><strong>Register instrument</strong> (supersedes the employer's prior ACTIVE order)</summary>
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         <input placeholder="Employer ID" value={employerId} onChange={e => setEmployerId(e.target.value)} />
         <input placeholder="Issuer ref (standing-order ref)" value={issuerRef} onChange={e => setIssuerRef(e.target.value)} style={{ width: 200 }} />
-        <select value={kind} onChange={e => setKind(e.target.value as 'FIXED_AMOUNT' | 'SCHEDULE_LINKED')}>
+        <select value={kind} onChange={e => setKind(e.target.value as 'FIXED_AMOUNT' | 'SCHEDULE_LINKED')} aria-label="Instrument kind">
           <option value="FIXED_AMOUNT">FIXED_AMOUNT</option>
           <option value="SCHEDULE_LINKED">SCHEDULE_LINKED</option>
         </select>
@@ -190,8 +174,10 @@ function RegisterForm({ busy, onRegister }: {
         )}
         <input placeholder="Signed YYYY-MM-DD" value={signedOn} onChange={e => setSignedOn(e.target.value)} style={{ width: 150 }} />
         <input placeholder="Effective YYYY-MM-DD" value={effectiveFrom} onChange={e => setEffectiveFrom(e.target.value)} style={{ width: 160 }} />
-        <button disabled={busy || !valid} onClick={submit}>Register</button>
-        {kind === 'FIXED_AMOUNT' && Number(amount) > 0 && <span>= {naira(Number(amount))}</span>}
+        <button className="primary" disabled={busy || !valid} onClick={submit}>
+          {pending ? 'Registering…' : 'Register'}
+        </button>
+        {kind === 'FIXED_AMOUNT' && Number(amount) > 0 && <span className="muted">= {naira(Number(amount))}</span>}
       </p>
     </details>
   );
@@ -215,6 +201,9 @@ function WaiveForm({ busy, actor, api, instruments }: {
   const registrar = instruments.find(i => i.id === instrumentId.trim())?.registered_by;
   const sameActor = registrar !== undefined && registrar !== '' && registrar === actor;
 
+  // The waive is dual-controlled: the button disables and shows its
+  // pending state for the whole round-trip, so the waiver can never be
+  // filed twice by a double-click.
   async function waive() {
     setRunning(true); setStatus(undefined);
     try {
@@ -243,7 +232,7 @@ function WaiveForm({ busy, actor, api, instruments }: {
   }
 
   return (
-    <details style={{ margin: '16px 0', border: '1px solid #ccc', padding: 12 }}>
+    <details className="panel">
       <summary><strong>Waive deduction</strong> (dual control: waver ≠ registrar)</summary>
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         <input
@@ -259,21 +248,24 @@ function WaiveForm({ busy, actor, api, instruments }: {
         <input placeholder="Period YYYY-MM" value={period} onChange={e => setPeriod(e.target.value)} style={{ width: 120 }} />
         <input placeholder="Reason (required)" value={reason} onChange={e => setReason(e.target.value)} style={{ width: 260 }} />
         <button
+          className="primary"
           disabled={busy || running || !instrumentId.trim() || !period.trim() || !reason.trim() || sameActor}
           title={sameActor ? `Dual control: the waver must differ from the registrar (${registrar})` : undefined}
           onClick={() => void waive()}
         >
-          Waive
+          {running ? 'Waiving…' : 'Waive'}
         </button>
       </p>
       {sameActor && (
-        <p style={{ color: 'crimson' }}>
+        <Notice tone="warn">
           Dual control: the current actor ({actor}) is this instrument's registrar — a different
           staff officer must perform the waiver.
-        </p>
+        </Notice>
       )}
       {status && (
-        <p style={{ color: status.kind === 'error' ? 'crimson' : 'green', whiteSpace: 'pre-wrap' }}>{status.text}</p>
+        <p className={status.kind === 'error' ? 'err' : 'ok'} role={status.kind === 'error' ? 'alert' : 'status'}>
+          {status.text}
+        </p>
       )}
     </details>
   );
@@ -306,26 +298,29 @@ function CompliancePanel({ busy, api }: { busy: boolean; api: Api }) {
 
   const mille = report?.compliance_mille ?? 0;
   const pct = (mille / 10).toFixed(1);
+  const scoreClass = mille >= 900 ? 'ok' : mille >= 500 ? 'warn' : 'err';
   return (
     <>
       <h3>Compliance report</h3>
-      <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+      <div className="toolbar">
         <input placeholder="Employer ID" value={employerId} onChange={e => setEmployerId(e.target.value)} />
         <input placeholder="From YYYY-MM" value={from} onChange={e => setFrom(e.target.value)} style={{ width: 110 }} />
         <input placeholder="To YYYY-MM" value={to} onChange={e => setTo(e.target.value)} style={{ width: 110 }} />
-        <button disabled={busy || running || !employerId.trim()} onClick={() => void load()}>Run report</button>
-      </p>
-      {err && <p style={{ color: 'crimson' }}>{err}</p>}
+        <button className="primary" disabled={busy || running || !employerId.trim()} onClick={() => void load()}>
+          {running ? 'Running…' : 'Run report'}
+        </button>
+      </div>
+      <ErrMsg msg={err} />
       {report && (
-        <div style={{ border: '1px solid #ccc', padding: 12 }}>
+        <div className="panel">
           <p style={{ marginTop: 0 }}>
             <strong>{report.employer_id}</strong>{' '}
             {report.from_period || '…'} → {report.to_period || '…'} · compliance{' '}
-            <strong style={{ color: mille >= 900 ? 'green' : mille >= 500 ? '#8a6d00' : 'crimson', fontSize: '1.2em' }}>
+            <strong className={scoreClass} style={{ fontSize: '1.2em' }}>
               {mille}‰ ({pct}%)
             </strong>
           </p>
-          <table border={1} cellPadding={4} style={{ borderCollapse: 'collapse' }}>
+          <table className="table">
             <thead>
               <tr><th>Periods</th><th>EXECUTED</th><th>PARTIAL</th><th>SHORTFALL</th><th>WAIVED (excused)</th></tr>
             </thead>
@@ -340,10 +335,10 @@ function CompliancePanel({ busy, api }: { busy: boolean; api: Api }) {
             </tbody>
           </table>
           {report.shortfall > 0 && (
-            <p style={{ color: 'crimson' }}>
+            <Notice tone="danger">
               {report.shortfall} SHORTFALL period(s) — ISPO-provenance arrears flagged for the
               PRA 2014 s.11 penalty accrual path.
-            </p>
+            </Notice>
           )}
         </div>
       )}

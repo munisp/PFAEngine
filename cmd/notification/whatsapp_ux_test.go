@@ -407,6 +407,218 @@ func TestInteractiveFallbackToText(t *testing.T) {
 	}
 }
 
+// ---- typed case lookup (Wave 24) -------------------------------------------
+
+// TestCaseLookupHappyPath: a member who types a case reference gets the
+// live status, last update and next step from the wired casemgmt seam,
+// with agent/menu next actions.
+func TestCaseLookupHappyPath(t *testing.T) {
+	memberPrefs := prefs.NewStore()
+	memberPrefs.LinkPhone("+2348030000000", "prs-1")
+
+	d, _, sentIv := newUXDeps(t, memberPrefs)
+	var gotMember, gotRef string
+	d.ux.caseStatus = func(ctx context.Context, memberID, ref string) (waCaseInfo, bool, error) {
+		gotMember, gotRef = memberID, ref
+		return waCaseInfo{Ref: "cs-000123", Status: "IN_PROGRESS",
+			UpdatedAt: time.Date(2025, 2, 3, 14, 30, 0, 0, time.UTC)}, true, nil
+	}
+	h := d.handler()
+
+	if rr := postWebhook(t, h, inboundPayload("cs-000123")); rr.Code != http.StatusOK {
+		t.Fatalf("status=%d", rr.Code)
+	}
+	m := lastInteractive(t, sentIv)
+	for _, want := range []string{"cs-000123", "in progress", "3 Feb 2025", "Next step"} {
+		if !strings.Contains(m.Body, want) {
+			t.Errorf("case reply %q missing %q", m.Body, want)
+		}
+	}
+	if gotMember != "prs-1" || gotRef != "cs-000123" {
+		t.Errorf("lookup args = (%q, %q), want (prs-1, cs-000123)", gotMember, gotRef)
+	}
+	// Next actions: agent + main menu.
+	var ids []string
+	for _, b := range m.Buttons {
+		ids = append(ids, b.ID)
+	}
+	if strings.Join(ids, ",") != "wa:agent,wa:menu" {
+		t.Errorf("case reply buttons = %v, want [wa:agent wa:menu]", ids)
+	}
+}
+
+// TestCaseLookupNotFound: an unknown reference answers with the not-found
+// copy — never a technical error, never a hint about other profiles.
+func TestCaseLookupNotFound(t *testing.T) {
+	memberPrefs := prefs.NewStore()
+	memberPrefs.LinkPhone("+2348030000000", "prs-1")
+
+	d, _, sentIv := newUXDeps(t, memberPrefs)
+	d.ux.caseStatus = func(ctx context.Context, memberID, ref string) (waCaseInfo, bool, error) {
+		return waCaseInfo{}, false, nil
+	}
+	h := d.handler()
+
+	if rr := postWebhook(t, h, inboundPayload("cs-000999")); rr.Code != http.StatusOK {
+		t.Fatalf("status=%d", rr.Code)
+	}
+	m := lastInteractive(t, sentIv)
+	if !strings.Contains(m.Body, "couldn't find case cs-000999") {
+		t.Fatalf("not-found copy missing: %q", m.Body)
+	}
+	if strings.Contains(strings.ToLower(m.Body), "error") {
+		t.Errorf("member copy must not expose technical detail: %q", m.Body)
+	}
+}
+
+// TestCaseLookupWrongOwnerMasked: the lookup is scoped to the member
+// mapped to the phone — a case that belongs to someone else is
+// indistinguishable from a typo (the seam never sees other members'
+// cases, and the reply never confirms the reference exists).
+func TestCaseLookupWrongOwnerMasked(t *testing.T) {
+	memberPrefs := prefs.NewStore()
+	memberPrefs.LinkPhone("+2348030000000", "prs-1")
+
+	// Real HTTP seam against a member-svc double: prs-1 owns cs-000123;
+	// cs-000777 belongs to another member and is not in prs-1's list.
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"cases":[{"id":"cs-000123","status":"OPEN","updated_at":"2025-02-03T14:30:00Z"}]}`))
+	}))
+	defer srv.Close()
+
+	d, _, sentIv := newUXDeps(t, memberPrefs)
+	d.ux.caseStatus = httpCaseStatus(srv.URL, srv.Client())
+	h := d.handler()
+
+	if rr := postWebhook(t, h, inboundPayload("cs-000777")); rr.Code != http.StatusOK {
+		t.Fatalf("status=%d", rr.Code)
+	}
+	m := lastInteractive(t, sentIv)
+	if !strings.Contains(m.Body, "couldn't find case cs-000777") {
+		t.Fatalf("wrong-owner must read as not-found: %q", m.Body)
+	}
+	if strings.Contains(m.Body, "someone else") || strings.Contains(m.Body, "OPEN") {
+		t.Errorf("reply leaks the other member's case: %q", m.Body)
+	}
+	if gotPath != "/api/v1/members/prs-1/cases" {
+		t.Errorf("lookup path = %q, want member-scoped list", gotPath)
+	}
+
+	// …and the member's own case resolves through the same seam.
+	if rr := postWebhook(t, h, inboundPayload("CS-000123")); rr.Code != http.StatusOK {
+		t.Fatalf("status=%d", rr.Code)
+	}
+	m = lastInteractive(t, sentIv)
+	if !strings.Contains(m.Body, "Case cs-000123 is open") {
+		t.Fatalf("own case should resolve: %q", m.Body)
+	}
+}
+
+// TestCaseLookupServiceDownFallback: when member-svc is unreachable the
+// member gets the canned case-status reply (fail-soft), never a technical
+// error.
+func TestCaseLookupServiceDownFallback(t *testing.T) {
+	memberPrefs := prefs.NewStore()
+	memberPrefs.LinkPhone("+2348030000000", "prs-1")
+
+	d, _, sentIv := newUXDeps(t, memberPrefs)
+	d.ux.caseStatus = func(ctx context.Context, memberID, ref string) (waCaseInfo, bool, error) {
+		return waCaseInfo{}, false, io.ErrUnexpectedEOF
+	}
+	h := d.handler()
+
+	if rr := postWebhook(t, h, inboundPayload("cs-000123")); rr.Code != http.StatusOK {
+		t.Fatalf("status=%d", rr.Code)
+	}
+	m := lastInteractive(t, sentIv)
+	canned := d.responder.Reply(i18n.English, "case status")
+	if !strings.Contains(m.Body, canned) {
+		t.Fatalf("service-down should fall back to the canned reply %q, got %q", canned, m.Body)
+	}
+}
+
+// TestCaseLookupUnknownSenderFallback: without a phone→member mapping the
+// lookup can never be ownership-checked, so the canned reply is served.
+func TestCaseLookupUnknownSenderFallback(t *testing.T) {
+	d, _, sentIv := newUXDeps(t, nil)
+	called := false
+	d.ux.caseStatus = func(ctx context.Context, memberID, ref string) (waCaseInfo, bool, error) {
+		called = true
+		return waCaseInfo{}, false, nil
+	}
+	h := d.handler()
+
+	if rr := postWebhook(t, h, inboundPayload("cs-000123")); rr.Code != http.StatusOK {
+		t.Fatalf("status=%d", rr.Code)
+	}
+	if called {
+		t.Error("case seam must not be called for an unmapped sender")
+	}
+	m := lastInteractive(t, sentIv)
+	canned := d.responder.Reply(i18n.English, "case status")
+	if !strings.Contains(m.Body, canned) {
+		t.Fatalf("unknown sender should get the canned reply %q, got %q", canned, m.Body)
+	}
+}
+
+// TestCaseLookupPidginCopy: pcm-NG members get the Pidgin case-status
+// rendering through the same lookup path.
+func TestCaseLookupPidginCopy(t *testing.T) {
+	memberPrefs := prefs.NewStore()
+	memberPrefs.LinkPhone("+2348030000000", "prs-1")
+	memberPrefs.Set("prs-1", i18n.Pidgin)
+
+	d, _, sentIv := newUXDeps(t, memberPrefs)
+	d.resolveLocale = memberPrefs.LocaleForPhone
+	d.ux.caseStatus = func(ctx context.Context, memberID, ref string) (waCaseInfo, bool, error) {
+		return waCaseInfo{Ref: ref, Status: "RESOLVED",
+			UpdatedAt: time.Date(2025, 2, 3, 14, 30, 0, 0, time.UTC)}, true, nil
+	}
+	h := d.handler()
+
+	if rr := postWebhook(t, h, inboundPayload("cs-000123")); rr.Code != http.StatusOK {
+		t.Fatalf("status=%d", rr.Code)
+	}
+	m := lastInteractive(t, sentIv)
+	if !strings.Contains(m.Body, "Case cs-000123 dey resolved") {
+		t.Fatalf("Pidgin case reply = %q", m.Body)
+	}
+	if !strings.Contains(m.Body, "don close") {
+		t.Errorf("Pidgin next-step copy missing: %q", m.Body)
+	}
+}
+
+// TestHTTPCaseStatusShape: the member-svc seam GETs the member-scoped
+// case list with the same tenant transport as the escalation POST.
+func TestHTTPCaseStatusShape(t *testing.T) {
+	var gotMethod, gotPath, gotTenant string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotTenant = r.Method, r.URL.Path, r.Header.Get("X-Tenant-ID")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"cases":[{"id":"cs-000777","status":"PENDING_MEMBER","updated_at":"2025-02-03T14:30:00Z"}]}`))
+	}))
+	defer srv.Close()
+
+	info, found, err := httpCaseStatus(srv.URL, srv.Client())(context.Background(), "prs-1", "cs-000777")
+	if err != nil || !found {
+		t.Fatalf("lookup = (%v, %v)", found, err)
+	}
+	if info.Status != "PENDING_MEMBER" || info.UpdatedAt.IsZero() {
+		t.Errorf("info = %+v", info)
+	}
+	if gotMethod != http.MethodGet || gotPath != "/api/v1/members/prs-1/cases" || gotTenant != "default" {
+		t.Errorf("request = %s %s tenant=%q", gotMethod, gotPath, gotTenant)
+	}
+
+	// Reference casing is normalized (members type CS-000777 too).
+	if _, found, err = httpCaseStatus(srv.URL, srv.Client())(context.Background(), "prs-1", "CS-000777"); err != nil || !found {
+		t.Errorf("case-insensitive match = (%v, %v)", found, err)
+	}
+}
+
 // TestPidginJourneyCopy: pcm-NG members get the warm Pidgin copy through
 // the same journeys, including button titles.
 func TestPidginJourneyCopy(t *testing.T) {

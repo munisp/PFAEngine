@@ -379,6 +379,30 @@ paths:
       summary: Initiate RSA transfer (one per 365 days; PenCom RTS sync)
       tags: [Benefits & Transfers]
       responses: { '201': { description: Initiated }, '422': { description: 365-day rule } }
+  /v1/transfers/{id}/submit-cycle:
+    post:
+      summary: Submit a validated transfer into the RTS quarterly cycle (staff approval step; assigns the Effective Transfer Date). Values at/above LIVENESS_REQUIRED_ABOVE_KOBO (default ₦1m) require a single-use liveness pairing ticket (liveness_ticket) bound to action_type transfer.approve, action_ref = transfer id
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: '{rts_quarter}' }, '403': { description: LIVENESS_PAIRING_REQUIRED }, '422': { description: Wrong transfer state }, '503': { description: LIVENESS_PAIRING_UNCONFIGURED } }
+  /v1/transfers/{id}/settle:
+    post:
+      summary: Settle a submitted transfer (value moves between PFAs; member notified). Same kobo-threshold liveness pairing as submit-cycle, ticket bound to action_type transfer.settle, action_ref = transfer id
+      tags: [Benefits & Transfers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: NOTIFIED }, '403': { description: LIVENESS_PAIRING_REQUIRED }, '422': { description: Wrong transfer state }, '503': { description: LIVENESS_PAIRING_UNCONFIGURED } }
+  /v1/transfers/liveness/challenges:
+    post:
+      summary: Issue an action-bound active-liveness challenge for a transfer approval/settlement action (transfer-svc pairing; the top-level /v1/liveness surface is owned by member-svc)
+      tags: [Benefits & Transfers]
+      responses: { '201': { description: Action-bound challenge (id, actions, nonce, binding_hash, expires_at) } }
+  /v1/transfers/liveness/verify:
+    post:
+      summary: Complete an action-bound challenge; returns a short-lived single-use pairing ticket on PASS (minted by transfer-svc for the transfer approval/settlement gates)
+      tags: [Benefits & Transfers]
+      responses: { '200': { description: Verdict + pairing ticket when action-bound and passed }, '503': { description: LIVENESS_PAIRING_UNCONFIGURED } }
   /v1/transfers/{id}/tracking:
     get:
       summary: Member-facing "where is my transfer?" — status, RTS quarter, Effective Transfer Date (FR-509) and milestones; staff or OwnsRSA self-service (proxied from transfer-svc; 503 RAIL_UNCONFIGURED when TRANSFER_SVC_URL unset)

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Api } from './api';
+import { ErrMsg, humanApiErr, parseApiErr } from './ui';
 import ReconQueue from './views/ReconQueue';
 import ClaimsQueue from './views/ClaimsQueue';
 import AuditExport from './views/AuditExport';
@@ -20,6 +21,30 @@ import EmployerCompliance from './views/EmployerCompliance';
 import AccruedRights from './views/AccruedRights';
 import IspoAdmin from './views/IspoAdmin';
 
+type View = 'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap' | 'legingest' | 'empcomp' | 'accrued' | 'ispo';
+
+const NAV: { id: View; label: string }[] = [
+  { id: 'cases', label: 'Cases' },
+  { id: 'crm', label: 'CRM' },
+  { id: 'kycops', label: 'KYC/KYB' },
+  { id: 'docreview', label: 'Documents' },
+  { id: 'content', label: 'Content' },
+  { id: 'branches', label: 'Branches' },
+  { id: 'fundsnav', label: 'Funds' },
+  { id: 'analytics', label: 'Analytics' },
+  { id: 'branchmap', label: 'Map' },
+  { id: 'recon', label: 'Reconciliation' },
+  { id: 'claims', label: 'Claims' },
+  { id: 'audit', label: 'Audit export' },
+  { id: 'fraud', label: 'Fraud cases' },
+  { id: 'agents', label: 'Agents' },
+  { id: 'compliance', label: 'Compliance' },
+  { id: 'legingest', label: 'Legacy ingest' },
+  { id: 'empcomp', label: 'Employer compliance' },
+  { id: 'accrued', label: 'Accrued rights' },
+  { id: 'ispo', label: 'ISPO' },
+];
+
 // Staff operations portal: reconciliation exceptions, claims maker-checker,
 // audit export (dual control) — the compliance cockpit (BR-09, FR-502).
 export default function App() {
@@ -28,63 +53,76 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [totp, setTotp] = useState('');
   const [token, setToken] = useState<string>();
-  const [view, setView] = useState<'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap' | 'legingest' | 'empcomp' | 'accrued' | 'ispo'>('cases');
+  const [view, setView] = useState<View>('cases');
   const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
 
   const api = new Api(import.meta.env.VITE_API_BASE ?? 'http://localhost:8080', tenantId, token);
 
   async function doLogin() {
+    setBusy(true);
     try {
       const r = await api.login(email, password, totp);
       setToken(r.token);
       setError('');
     } catch (e) {
-      setError(String(e));
+      // 401 is the normal "wrong details" path — say so in human words;
+      // anything else is a service problem.
+      setError(parseApiErr(e).status === 401
+        ? 'Those details were not accepted — check your email, password and TOTP code, then try again.'
+        : humanApiErr(e));
+    } finally {
+      setBusy(false);
     }
   }
 
   if (!token) {
     return (
-      <main style={{ maxWidth: 360, margin: '10vh auto', fontFamily: 'system-ui' }}>
-        <h1>PFAEngine Staff</h1>
-        <p>Tenant</p>
-        <input value={tenantId} onChange={e => setTenantId(e.target.value)} style={{ width: '100%' }} />
-        <p>Email</p>
-        <input value={email} onChange={e => setEmail(e.target.value)} style={{ width: '100%' }} />
-        <p>Password</p>
-        <input type="password" value={password} onChange={e => setPassword(e.target.value)} style={{ width: '100%' }} />
-        <p>TOTP (if enrolled)</p>
-        <input value={totp} onChange={e => setTotp(e.target.value)} style={{ width: '100%' }} />
-        <button onClick={doLogin} style={{ marginTop: 16, width: '100%' }}>Sign in</button>
-        {error && <p style={{ color: 'crimson' }}>{error}</p>}
+      <main className="login-shell">
+        <div className="login-card">
+          <h1>PFAEngine Staff</h1>
+          <p className="muted">Sign in with your staff credentials.</p>
+          <label>
+            Tenant
+            <input value={tenantId} onChange={e => setTenantId(e.target.value)} autoComplete="organization" />
+          </label>
+          <label>
+            Email
+            <input value={email} onChange={e => setEmail(e.target.value)} autoComplete="username" />
+          </label>
+          <label>
+            Password
+            <input type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password" />
+          </label>
+          <label>
+            TOTP (if enrolled)
+            <input value={totp} onChange={e => setTotp(e.target.value)} inputMode="numeric" autoComplete="one-time-code" />
+          </label>
+          <button className="primary" disabled={busy || !email || !password} onClick={() => void doLogin()}>
+            {busy ? 'Signing in…' : 'Sign in'}
+          </button>
+          <ErrMsg msg={error} />
+        </div>
       </main>
     );
   }
 
   return (
-    <main style={{ maxWidth: 960, margin: '24px auto', fontFamily: 'system-ui' }}>
-      <header style={{ display: 'flex', gap: 16, alignItems: 'baseline' }}>
-        <h1>PFAEngine Ops — {tenantId}</h1>
-        <nav style={{ display: 'flex', gap: 8 }}>
-          <button onClick={() => setView('cases')}>Cases</button>
-          <button onClick={() => setView('crm')}>CRM</button>
-          <button onClick={() => setView('kycops')}>KYC/KYB</button>
-          <button onClick={() => setView('docreview')}>Documents</button>
-          <button onClick={() => setView('content')}>Content</button>
-          <button onClick={() => setView('branches')}>Branches</button>
-          <button onClick={() => setView('fundsnav')}>Funds</button>
-          <button onClick={() => setView('analytics')}>Analytics</button>
-          <button onClick={() => setView('branchmap')}>Map</button>
-          <button onClick={() => setView('recon')}>Reconciliation</button>
-          <button onClick={() => setView('claims')}>Claims</button>
-          <button onClick={() => setView('audit')}>Audit export</button>
-          <button onClick={() => setView('fraud')}>Fraud cases</button>
-          <button onClick={() => setView('agents')}>Agents</button>
-          <button onClick={() => setView('compliance')}>Compliance</button>
-          <button onClick={() => setView('legingest')}>Legacy ingest</button>
-          <button onClick={() => setView('empcomp')}>Employer compliance</button>
-          <button onClick={() => setView('accrued')}>Accrued rights</button>
-          <button onClick={() => setView('ispo')}>ISPO</button>
+    <main className="shell">
+      <header className="topbar">
+        <h1>PFAEngine Ops <span className="tenant">· {tenantId}</span></h1>
+        <nav className="staff-nav" aria-label="Portal sections">
+          {NAV.map(n => (
+            <button
+              key={n.id}
+              type="button"
+              className={view === n.id ? 'active' : undefined}
+              aria-current={view === n.id ? 'page' : undefined}
+              onClick={() => setView(n.id)}
+            >
+              {n.label}
+            </button>
+          ))}
         </nav>
       </header>
       {view === 'cases' && <Cases api={api} />}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/httpsrv"
+	"github.com/munisp/pfaengine/internal/liveness"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/store"
 	"github.com/munisp/pfaengine/internal/transfer"
@@ -21,6 +22,15 @@ import (
 func main() {
 	svc := transfer.NewService()
 	aud := audit.NewStore()
+
+	// Wave 24 pairing rollout: action-paired liveness gates the transfer
+	// approval (submit-cycle) and settlement mutations at/above
+	// LIVENESS_REQUIRED_ABOVE_KOBO (docs/LIVENESS.md). Fail-closed when
+	// LIVENESS_PAIRING_KEY is unset.
+	gate := livenessGateFromEnv()
+	if len(liveness.PairingKeyFromEnv()) == 0 {
+		log.Printf("transfer: liveness: LIVENESS_PAIRING_KEY unset — pairing-enforced approvals/settlements fail closed (503) until configured")
+	}
 
 	// Temporal enqueue (enhancement, never a hard dependency): when
 	// TEMPORAL_HOST_PORT is set, transfer initiation additionally starts
@@ -49,8 +59,24 @@ func main() {
 		log.Printf("transfer: DATABASE_URL unset — transfers are in-memory only")
 	}
 
-	mux := http.NewServeMux()
+	mux := newMux(svc, aud, gate, wfStarter)
 	httpsrv.HealthProbes(mux, "transfer", httpsrv.DBReady(db))
+
+	appx.Serve("transfer", appx.Env("PORT", "8093"), appx.TenantMiddleware(mux))
+}
+
+// newMux mounts the transfer API so tests can exercise the full route
+// surface (including the liveness pairing gate) without env vars or a
+// listener.
+func newMux(svc *transfer.Service, aud *audit.Store, gate *livenessGate, wfStarter *wf.Starter) *http.ServeMux {
+	mux := http.NewServeMux()
+
+	// Wave 24 pairing rollout: action-bound liveness challenge + verify
+	// for the approval/settlement routes. Mounted under
+	// /v1/transfers/liveness/* because the gateway owns the top-level
+	// /api/v1/liveness surface on member-svc.
+	mux.HandleFunc("POST /v1/transfers/liveness/challenges", transferLivenessIssue(gate, aud))
+	mux.HandleFunc("POST /v1/transfers/liveness/verify", transferLivenessVerify(gate, aud))
 
 	mux.HandleFunc("POST /v1/transfers", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -72,8 +98,20 @@ func main() {
 	})
 
 	mux.HandleFunc("POST /v1/transfers/{id}/submit-cycle", func(w http.ResponseWriter, r *http.Request) {
-		svc.Validate(appx.Path(r, "id"))
-		q, err := svc.SubmitToCycle(appx.Path(r, "id"), time.Now().UTC())
+		id := appx.Path(r, "id")
+		// Wave 24 pairing rollout: submitting a transfer into the RTS
+		// cycle is the staff APPROVAL step — at/above the kobo threshold
+		// it requires a single-use pairing ticket bound to THIS transfer
+		// (action_type transfer.approve, action_ref = transfer id).
+		// Unknown transfers fall through to the service's own 404 (never
+		// a gate-side information leak).
+		if tr, ok := svc.Get(id); ok && int64(tr.Value) >= gate.thresholdKobo() {
+			if !requireTransferPairing(w, r, gate, aud, liveness.ActionTypeTransferApprove, id, optionalTicket(r)) {
+				return
+			}
+		}
+		svc.Validate(id)
+		q, err := svc.SubmitToCycle(id, time.Now().UTC())
 		if err != nil {
 			appx.Err(w, 422, "SUBMIT_FAILED", err)
 			return
@@ -82,11 +120,20 @@ func main() {
 	})
 
 	mux.HandleFunc("POST /v1/transfers/{id}/settle", func(w http.ResponseWriter, r *http.Request) {
-		if err := svc.Settle(appx.Path(r, "id"), time.Now().UTC()); err != nil {
+		id := appx.Path(r, "id")
+		// Wave 24 pairing rollout: settlement MOVES the value between
+		// PFAs — same kobo-threshold pairing gate, ticket bound to
+		// action_type transfer.settle, action_ref = transfer id.
+		if tr, ok := svc.Get(id); ok && int64(tr.Value) >= gate.thresholdKobo() {
+			if !requireTransferPairing(w, r, gate, aud, liveness.ActionTypeTransferSettle, id, optionalTicket(r)) {
+				return
+			}
+		}
+		if err := svc.Settle(id, time.Now().UTC()); err != nil {
 			appx.Err(w, 422, "SETTLE_FAILED", err)
 			return
 		}
-		svc.Notify(appx.Path(r, "id"))
+		svc.Notify(id)
 		appx.JSON(w, 200, map[string]string{"status": "NOTIFIED"})
 	})
 
@@ -99,12 +146,25 @@ func main() {
 		appx.JSON(w, 200, tr)
 	})
 
-	appx.Serve("transfer", appx.Env("PORT", "8093"), appx.TenantMiddleware(mux))
+	return mux
 }
 
 type errS string
 
 func (e errS) Error() string { return string(e) }
+
+// optionalTicket reads the liveness pairing ticket from an optional JSON
+// body ({"liveness_ticket": "..."}). The approval/settlement routes
+// historically take no body, so an empty or malformed body simply means
+// "no ticket presented" — the gate then answers 403 (fail-closed), never
+// a decode error that would break legacy callers below the threshold.
+func optionalTicket(r *http.Request) string {
+	var in struct {
+		LivenessTicket string `json:"liveness_ticket"`
+	}
+	_ = appx.Decode(r, &in)
+	return in.LivenessTicket
+}
 
 // enqueueTransferWorkflow best-effort starts TransferWorkflow for an
 // initiated transfer. Temporal is an enhancement, never a hard dependency:

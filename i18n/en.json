@@ -64,5 +64,13 @@
   "wa.next_alive": "Finish it in the app: Home > I-Am-Alive.",
   "wa.support_body": "You're through to support. A human agent is one tap away — or track a case you already opened.",
   "wa.agent_handoff": "Done — I've passed you to our support team. Your case number is %s. A real person will reach out shortly; keep the number to track it.",
-  "wa.agent_offline": "I couldn't open a case just now, but our team is ready to help: call 0800-PFA-HELP (Mon-Fri, 8am-5pm WAT) or use Support in the app. Never share your PIN — we will never ask for it."
+  "wa.agent_offline": "I couldn't open a case just now, but our team is ready to help: call 0800-PFA-HELP (Mon-Fri, 8am-5pm WAT) or use Support in the app. Never share your PIN — we will never ask for it.",
+  "wa.case_status_line": "Case %s is %s. Last update: %s. %s",
+  "wa.case_updated_unknown": "just now",
+  "wa.case_not_found": "I couldn't find case %s on your profile. Check the number and try again, or see all your cases in the app under Support.",
+  "wa.case_next_open": "Next step: our team will pick it up — you don't need to do anything.",
+  "wa.case_next_progress": "Next step: an agent is working on it and will reach out if anything is needed.",
+  "wa.case_next_member": "Next step: it's waiting on you — open the app under Support to continue.",
+  "wa.case_next_third": "Next step: we're waiting on a third party; we'll keep you posted.",
+  "wa.case_next_done": "Next step: this case is closed — reply AGENT if anything is still unresolved."
 }

@@ -1,12 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Api, naira } from '../api';
+import { Badge, Empty, ErrMsg, Loading, humanApiErr } from '../ui';
 
 // Compliance cockpit: regulatory filings (regfile lifecycle with late
 // penalties) + employer retirement-readiness index (readiness engine).
 export default function Compliance({ api }: { api: Api }) {
   const [filings, setFilings] = useState<any[]>([]);
   const [msg, setMsg] = useState('');
+  const [ok, setOk] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [pendingId, setPendingId] = useState('');
   const [readiness, setReadiness] = useState<any>(null);
+  const [readinessBusy, setReadinessBusy] = useState(false);
   const [employerId, setEmployerId] = useState('');
   const [onTime, setOnTime] = useState('18');
   const [total, setTotal] = useState('20');
@@ -14,22 +19,31 @@ export default function Compliance({ api }: { api: Api }) {
   const [employees, setEmployees] = useState('50');
   const [avgBps, setAvgBps] = useState('1800');
 
-  function loadFilings() {
-    api.regfileList().then(r => setFilings(r.filings ?? [])).catch(e => setMsg(String(e)));
-  }
-  useEffect(loadFilings, []);
+  const loadFilings = useCallback(() => {
+    setLoading(true); setMsg('');
+    api.regfileList()
+      .then(r => setFilings(r.filings ?? []))
+      .catch(e => setMsg(humanApiErr(e)))
+      .finally(() => setLoading(false));
+  }, [api]);
+  useEffect(() => { loadFilings(); }, [loadFilings]);
 
   async function genFiling(id: string) {
+    setPendingId(id); setMsg(''); setOk('');
     try {
       await api.regfileGenerate(id, '{}');
-      setMsg(`Filing ${id} generated`);
+      setOk(`Filing ${id} generated.`);
       loadFilings();
-    } catch (e) { setMsg(String(e)); }
+    } catch (e) {
+      setMsg(humanApiErr(e));
+      setPendingId('');
+    }
   }
 
   async function readinessReport() {
+    setReadinessBusy(true); setMsg('');
     try {
-      const r = await api.readinessReport(employerId, {
+      const r = await api.readinessReport(employerId.trim(), {
         remittances_on_time: Number(onTime),
         remittances_total: Number(total),
         employees_covered: Number(covered),
@@ -37,46 +51,65 @@ export default function Compliance({ api }: { api: Api }) {
         avg_contrib_bps: Number(avgBps),
       });
       setReadiness(r);
-    } catch (e) { setMsg(String(e)); }
+    } catch (e) {
+      setMsg(humanApiErr(e));
+    } finally {
+      setReadinessBusy(false);
+    }
   }
 
   return (
     <section>
       <h2>Compliance</h2>
       <h3>Regulatory filings</h3>
-      <button onClick={loadFilings}>Refresh list</button>
-      {filings.length > 0 && (
-        <table style={{ width: '100%', marginTop: 8 }}>
-          <thead><tr><th>ID</th><th>Kind</th><th>Period</th><th>Status</th><th>Penalty</th><th></th></tr></thead>
+      <div className="toolbar">
+        <button onClick={loadFilings} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh list'}</button>
+      </div>
+      {ok && <p className="ok" role="status">{ok}</p>}
+      <ErrMsg msg={msg} />
+      {loading && <Loading label="Loading filings…" />}
+      {!loading && filings.length === 0 && !msg && (
+        <Empty title="No filings on record" hint="Regulatory filings appear here across their lifecycle." />
+      )}
+      {!loading && filings.length > 0 && (
+        <table className="table">
+          <thead><tr><th>ID</th><th>Kind</th><th>Period</th><th>Status</th><th className="num">Penalty</th><th></th></tr></thead>
           <tbody>
             {filings.map((f: any) => (
-              <tr key={f.id}>
+              <tr key={f.id} className={f.status === 'LATE' ? 'flag' : undefined}>
                 <td>{f.id}</td><td>{f.kind}</td><td>{f.period}</td>
-                <td><strong>{f.status}</strong></td>
-                <td>{f.penalty_kobo ? naira(f.penalty_kobo) : '—'}</td>
+                <td><Badge label={f.status} /></td>
+                <td className="num">{f.penalty_kobo ? naira(f.penalty_kobo) : '—'}</td>
                 <td>{f.status === 'PENDING' || f.status === 'LATE'
-                  ? <button onClick={() => genFiling(f.id)}>Generate</button>
+                  ? (
+                    <button disabled={!!pendingId} onClick={() => void genFiling(f.id)}>
+                      {pendingId === f.id ? 'Generating…' : 'Generate'}
+                    </button>
+                  )
                   : null}</td>
               </tr>
             ))}
           </tbody>
         </table>
       )}
-      <h3 style={{ marginTop: 24 }}>Employer readiness index</h3>
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+
+      <h3>Employer readiness index</h3>
+      <div className="toolbar">
         <input placeholder="Employer ID" value={employerId} onChange={e => setEmployerId(e.target.value)} />
-        <input placeholder="On-time" value={onTime} onChange={e => setOnTime(e.target.value)} style={{ width: 80 }} />
-        <input placeholder="Total" value={total} onChange={e => setTotal(e.target.value)} style={{ width: 70 }} />
-        <input placeholder="Covered" value={covered} onChange={e => setCovered(e.target.value)} style={{ width: 80 }} />
-        <input placeholder="Employees" value={employees} onChange={e => setEmployees(e.target.value)} style={{ width: 90 }} />
-        <input placeholder="Avg bps" value={avgBps} onChange={e => setAvgBps(e.target.value)} style={{ width: 80 }} />
-        <button onClick={readinessReport}>Compute</button>
+        <input placeholder="On-time" value={onTime} onChange={e => setOnTime(e.target.value)} style={{ width: 80 }} inputMode="numeric" />
+        <input placeholder="Total" value={total} onChange={e => setTotal(e.target.value)} style={{ width: 70 }} inputMode="numeric" />
+        <input placeholder="Covered" value={covered} onChange={e => setCovered(e.target.value)} style={{ width: 80 }} inputMode="numeric" />
+        <input placeholder="Employees" value={employees} onChange={e => setEmployees(e.target.value)} style={{ width: 90 }} inputMode="numeric" />
+        <input placeholder="Avg bps" value={avgBps} onChange={e => setAvgBps(e.target.value)} style={{ width: 80 }} inputMode="numeric" />
+        <button className="primary" disabled={readinessBusy || !employerId.trim()} onClick={() => void readinessReport()}>
+          {readinessBusy ? 'Computing…' : 'Compute'}
+        </button>
       </div>
       {readiness && (
         <p>Index: <strong>{readiness.index}</strong>/100 — grade <strong>{readiness.grade}</strong>{' '}
-          (timeliness {readiness.timeliness}, coverage {readiness.coverage}, adequacy {readiness.adequacy})</p>
+          <span className="muted">(timeliness {readiness.timeliness}, coverage {readiness.coverage}, adequacy {readiness.adequacy})</span>
+        </p>
       )}
-      {msg && <p>{msg}</p>}
     </section>
   );
 }

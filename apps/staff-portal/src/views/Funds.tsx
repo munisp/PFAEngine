@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api, naira } from '../api';
 import type { FundPerf, NavPoint } from '../api';
+import { Empty, ErrMsg, Loading, Td, Th, humanApiErr } from '../ui';
 
 // Fund NAV & performance — daily NAV publication (₦ naira in → kobo out),
 // performance summary across funds, and a NAV series sparkline per fund.
@@ -22,82 +23,93 @@ export default function Funds({ api }: { api: Api }) {
   const [series, setSeries] = useState<NavPoint[]>([]);
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
 
   const loadPerf = useCallback(async () => {
     try { setPerf((await api.fundPerformance()).performance); setErr(''); }
-    catch (e: any) { setErr(e.message); }
+    catch (e) { setErr(humanApiErr(e)); }
+    finally { setLoading(false); }
   }, [api]);
 
-  useEffect(() => { loadPerf(); }, [loadPerf]);
+  useEffect(() => { void loadPerf(); }, [loadPerf]);
 
   useEffect(() => {
-    api.fundSeries(seriesFund).then(r => setSeries(r.series)).catch((e: any) => { setSeries([]); setErr(e.message); });
+    api.fundSeries(seriesFund).then(r => setSeries(r.series)).catch(e => { setSeries([]); setErr(humanApiErr(e)); });
   }, [api, seriesFund]);
 
+  // NAV publication is a money-write: the button shows its pending state
+  // and disables until the publish lands — no double-publish by double-click.
   const publish = async () => {
     const nairaValue = Number(pubPrice);
     if (!pubDate || !Number.isFinite(nairaValue) || nairaValue <= 0) { setErr('Enter a valid date and positive price.'); return; }
     const kobo = Math.round(nairaValue * 100); // money must be integers
+    setBusy(true);
     try {
       await api.fundNavPublish(pubFund, pubDate, kobo);
       setToast(`Published NAV for ${pubFund} on ${pubDate}: ${naira(kobo)}`);
       setPubPrice('');
       setErr('');
       api.fundSeries(seriesFund).then(r => setSeries(r.series)).catch(() => {});
-    } catch (e: any) { setErr(e.message); }
+    } catch (e) { setErr(humanApiErr(e)); }
+    finally { setBusy(false); }
   };
 
   return (
     <section>
       <h2>Fund NAV &amp; performance</h2>
-      {err && <p style={{ color: 'crimson' }}>{err}</p>}
-      {toast && <p style={{ background: '#f0fdf4', padding: 8, borderRadius: 6 }}>{toast}</p>}
+      <ErrMsg msg={err} />
+      {toast && <p className="ok" role="status">{toast}</p>}
 
       <h3>Publish NAV</h3>
-      <div style={{ display: 'flex', gap: 6, marginBottom: 16, flexWrap: 'wrap' }}>
-        <select value={pubFund} onChange={e => setPubFund(e.target.value)}>
+      <div className="toolbar">
+        <select value={pubFund} onChange={e => setPubFund(e.target.value)} aria-label="Fund">
           {FUNDS.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
         </select>
-        <input type="date" value={pubDate} onChange={e => setPubDate(e.target.value)} />
+        <input type="date" value={pubDate} onChange={e => setPubDate(e.target.value)} aria-label="NAV date" />
         <input placeholder="Price (₦)" value={pubPrice} onChange={e => setPubPrice(e.target.value)} inputMode="decimal" />
-        <button onClick={publish} disabled={!pubPrice}>Publish</button>
+        <button className="primary" onClick={() => void publish()} disabled={busy || !pubPrice}>
+          {busy ? 'Publishing…' : 'Publish'}
+        </button>
       </div>
 
       <h3>Performance</h3>
-      <table style={{ borderCollapse: 'collapse', width: '100%', marginBottom: 16 }}>
-        <thead><tr>
-          <Th>Fund</Th><Th>NAV</Th><Th>As of</Th><Th>MTD</Th><Th>QTD</Th><Th>YTD</Th><Th>1Y</Th><Th>Since inception</Th>
-        </tr></thead>
-        <tbody>
-          {FUNDS.map(f => {
-            const p = perf[f.id];
-            return (
-              <tr key={f.id}>
-                <Td>{f.name}</Td>
-                <Td>{p?.nav_kobo != null ? naira(p.nav_kobo) : '—'}</Td>
-                <Td>{p?.as_of ? new Date(p.as_of).toLocaleDateString() : '—'}</Td>
-                <Td>{pct(p?.mtd_bps)}</Td><Td>{pct(p?.qtd_bps)}</Td><Td>{pct(p?.ytd_bps)}</Td>
-                <Td>{pct(p?.one_year_bps)}</Td><Td>{pct(p?.inception_bps)}</Td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+      {loading ? <Loading rows={6} label="Loading performance…" /> : (
+        <table className="table">
+          <thead><tr>
+            <Th>Fund</Th><Th num>NAV</Th><Th>As of</Th><Th num>MTD</Th><Th num>QTD</Th><Th num>YTD</Th><Th num>1Y</Th><Th num>Since inception</Th>
+          </tr></thead>
+          <tbody>
+            {FUNDS.map(f => {
+              const p = perf[f.id];
+              return (
+                <tr key={f.id}>
+                  <Td>{f.name}</Td>
+                  <Td num>{p?.nav_kobo != null ? naira(p.nav_kobo) : '—'}</Td>
+                  <Td>{p?.as_of ? new Date(p.as_of).toLocaleDateString() : '—'}</Td>
+                  <Td num>{pct(p?.mtd_bps)}</Td><Td num>{pct(p?.qtd_bps)}</Td><Td num>{pct(p?.ytd_bps)}</Td>
+                  <Td num>{pct(p?.one_year_bps)}</Td><Td num>{pct(p?.inception_bps)}</Td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
 
       <h3>NAV series</h3>
-      <div style={{ marginBottom: 8 }}>
-        <select value={seriesFund} onChange={e => setSeriesFund(e.target.value)}>
+      <div className="toolbar">
+        <select value={seriesFund} onChange={e => setSeriesFund(e.target.value)} aria-label="Series fund">
           {FUNDS.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
         </select>
       </div>
-      {series.length > 0 ? <Sparkline points={series} /> : <p style={{ color: '#6b7280' }}>No NAV series available.</p>}
+      {series.length > 0 ? <Sparkline points={series} /> : <Empty title="No NAV series available." />}
       {series.length > 0 && (
-        <table style={{ borderCollapse: 'collapse', marginTop: 8 }}>
-          <thead><tr><Th>Date</Th><Th>NAV</Th></tr></thead>
+        <table className="table" style={{ maxWidth: 420 }}>
+          <thead><tr><Th>Date</Th><Th num>NAV</Th></tr></thead>
           <tbody>
             {series.slice(-12).map(p => (
               <tr key={p.date}>
-                <Td>{p.date}</Td><Td>{naira(p.price_kobo)}</Td>
+                <Td>{p.date}</Td><Td num>{naira(p.price_kobo)}</Td>
               </tr>
             ))}
           </tbody>
@@ -122,16 +134,11 @@ function Sparkline({ points }: { points: NavPoint[] }) {
     return `${x.toFixed(1)},${y.toFixed(1)}`;
   }).join(' ');
   return (
-    <svg width={W} height={H} style={{ border: '1px solid #e5e7eb', borderRadius: 8, background: '#fafafa' }}
+    <svg width={W} height={H} style={{ border: '1px solid var(--border)', borderRadius: 8, background: 'var(--sand-50)' }}
       role="img" aria-label="NAV sparkline">
-      <polyline points={coords} fill="none" stroke="#4f46e5" strokeWidth={2} />
-      <text x={PAD} y={14} fontSize={10} fill="#6b7280">high {naira(max)}</text>
-      <text x={PAD} y={H - 4} fontSize={10} fill="#6b7280">low {naira(min)}</text>
+      <polyline points={coords} fill="none" stroke="var(--accent)" strokeWidth={2} />
+      <text x={PAD} y={14} fontSize={10} fill="var(--muted)">high {naira(max)}</text>
+      <text x={PAD} y={H - 4} fontSize={10} fill="var(--muted)">low {naira(min)}</text>
     </svg>
   );
 }
-
-const Th = ({ children }: { children: React.ReactNode }) =>
-  <th style={{ textAlign: 'left', borderBottom: '2px solid #e5e7eb', padding: 6 }}>{children}</th>;
-const Td = ({ children }: { children: React.ReactNode }) =>
-  <td style={{ borderBottom: '1px solid #f3f4f6', padding: 6 }}>{children}</td>;

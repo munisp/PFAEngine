@@ -129,6 +129,27 @@ automatically.
   only) before it is stored in the case, so a pasted PIN/OTP never lands
   in clear text.
 
+## Typed case lookup (Wave 24)
+
+Typing a case reference (`cs-000123` — bare, any casing, or inside a
+phrase like *"wetin happen to cs-000123"*) answers with the **live
+casemgmt status**, not a canned pointer:
+
+* seam: `GET {MEMBER_SVC_URL}/api/v1/members/{memberID}/cases` — the
+  member self-service case list, same endpoint family and transport as
+  the escalation POST (tenant header only); the typed reference is
+  matched **within the case list of the member mapped to this phone**;
+* ownership: scoping the read to that member IS the ownership check —
+  another member's case is indistinguishable from a typo, so the
+  not-found copy (`wa.case_not_found`) never confirms whether the
+  reference exists on someone else's profile;
+* the reply renders status, last update and a next step derived from the
+  lifecycle state (`wa.case_status_line` + `wa.case_next_*`, en + pcm),
+  with Talk-to-an-agent / Main-menu next actions;
+* fail-soft: unknown sender, unwired seam or an unreachable member-svc
+  all fall back to the canned `chat.case_status` reply (which points at
+  the app) — never a technical error.
+
 ## Safety rules (pinned by tests)
 
 * **No balances in chat.** The balance journey points to the
@@ -162,7 +183,9 @@ contact gets the welcome + guided menu.
 * **Sessions and the phone→member map are per-process.** Horizontal
   scaling needs a shared store (Postgres/Redis), same caveat as
   `deps.resolveLocale`.
-* **Case status lookup** ("cs-000123" typed in chat) is not yet wired to
-  casemgmt reads; the canned reply points to Support in the app.
+* **Case lookup shares the per-process phone→member map.** The typed
+  case lookup (Wave 24) is wired to live casemgmt reads, but cross-service
+  member resolution still needs a shared store (above); without it the
+  canned reply points to Support in the app.
 * Meta CTA-URL buttons (deep link straight into the PWA Alive screen)
   are a natural next step once a public PWA URL is canonical.

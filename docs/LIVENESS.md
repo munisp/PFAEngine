@@ -126,6 +126,8 @@ proof non-fungible:
 | `POST /v1/succession/nominations` (member-svc) | **always paired, regardless of amount**: a nomination silently redirects every future death-benefit payout — an identity-level change with no meaningful kobo threshold. Create, update (a nomination replaces the current one in full) and delete ride this route; the ticket is bound to `nominee.update` / `{member_id}`. Reads (`GET .../nominations`, `GET .../due`) are NOT paired. |
 | `POST /v1/claims/{id}/instruct-payment` (benefit-svc) | claim amount ≥ `LIVENESS_REQUIRED_ABOVE_KOBO` (default ₦1m) requires a ticket bound to `claim.instruct_payment` / `{claim_id}` (MoveMoney: debits the member RSA against PAYOUT-CLEARING). Below the threshold is free. |
 | `POST /v1/claims/{id}/confirm-paid` (benefit-svc) | same kobo threshold, ticket bound to `claim.confirm_paid` / `{claim_id}` (MoveMoney: settles PAYOUT-CLEARING → PAYOUT-SETTLED). |
+| `POST /v1/transfers/{id}/submit-cycle` (transfer-svc) | transfer value ≥ `LIVENESS_REQUIRED_ABOVE_KOBO` (default ₦1m) requires a ticket bound to `transfer.approve` / `{transfer_id}` — the staff APPROVAL step that submits the transfer into the RTS quarterly cycle. Below the threshold is free; unknown transfers fall through to the service's own error (no gate-side leak). |
+| `POST /v1/transfers/{id}/settle` (transfer-svc) | same kobo threshold on the transfer value, ticket bound to `transfer.settle` / `{transfer_id}` (settlement moves the value between PFAs and restarts the 365-day clock). |
 
 Benefit-svc pairing notes (Wave 20 rollout): pairing tickets are
 verified by the process that issued them (the engine is in-memory), so
@@ -140,6 +142,31 @@ member-svc:
 - `POST /v1/claims/liveness/verify` `{challenge_id, nonce, results}` →
   verdict + `pairing_ticket` on PASS (fail-closed 503 when the HMAC key
   is unset).
+
+Transfer-svc pairing notes (Wave 24 rollout — the remaining
+money-mutation gap): like benefit-svc, **transfer-svc mints and verifies
+its own tickets** with the shared `internal/liveness` engine and the
+same `LIVENESS_PAIRING_KEY` (the pairing engine is in-memory, so tickets
+are verified by the process that issued them). The gate reads the
+transfer value from the service's own record — the ticket is bound to
+`transfer.approve` (submit-cycle = staff approval into the RTS cycle)
+and `transfer.settle` (settlement between PFAs), never to a
+client-supplied amount. Its challenge/verify routes live under the
+transfers namespace because the gateway owns top-level
+`/api/v1/liveness` on member-svc:
+
+- `POST /v1/transfers/liveness/challenges` `{session_id, action_type,
+  action_ref}` → bound challenge.
+- `POST /v1/transfers/liveness/verify` `{challenge_id, nonce, results}` →
+  verdict + `pairing_ticket` on PASS (fail-closed 503 when the HMAC key
+  is unset).
+
+Both gated mutations accept the ticket as an optional JSON body field
+`liveness_ticket` (the routes historically take no body; an absent body
+simply means "no ticket presented"). Transfer initiation
+(`POST /v1/transfers`) is deliberately NOT paired: it moves no money —
+the pairing gates sit on the approval and settlement mutations, matching
+the benefit instruct-payment/confirm-paid split.
 
 The enforcement contract is identical everywhere: missing/invalid/
 expired/replayed/wrong-action ticket → `403 LIVENESS_PAIRING_REQUIRED`;

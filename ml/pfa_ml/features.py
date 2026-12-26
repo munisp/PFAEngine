@@ -13,7 +13,7 @@ older champion on a PREFIX view of a newer feature window
 (continuous._champion_window_scores), which is only valid while this
 contract holds.
 
-Tabular layout (TABULAR_DIM = 31):
+Tabular layout (TABULAR_DIM = 33):
   idx 0   log1p(amount) / 12
   idx 1   amount / mean(history amounts), capped /10
   idx 2   dormancy: days since last txn, capped at 365, /365
@@ -54,6 +54,20 @@ Tabular layout (TABULAR_DIM = 31):
   idx 30  rapid cross-state movement: 1.0 iff any history txn within
           the trailing 360 minutes is in a different state
           (impossible-travel proxy for A3).
+  ---- Wave 24 device-familiarity features (A5 vs H9 separation; see
+  docs/ML-A5-H9.md) ----
+  idx 31  device tenure: days since the current device first appears
+          in the member's history, capped /180 (0.0 = novel device OR
+          device first seen today). A5-on-own-device takeovers strike
+          from a handset with months of tenure; H9/H6 hard negatives
+          are always on a device first seen the same day.
+  idx 32  familiar-device recent beneficiary change: 1.0 iff the txn
+          device was first seen BEFORE today AND a beneficiary_change
+          sits within the trailing 1440 minutes. The A5 own-device
+          takeover signature (credential-stuffing on the victim's
+          recognised handset). H9 misfires are excluded by the
+          same-day rule: H9's "new" device is first seen by its own
+          same-day beneficiary_change, so it never counts as familiar.
 
 No-leakage: every feature is a pure function of (txn, history) — the
 data available at scoring time. is_fraud / archetype / hn_kind are
@@ -69,10 +83,10 @@ from typing import Iterable
 
 import numpy as np
 
-FEATURE_VERSION = 3
+FEATURE_VERSION = 4
 CHANNELS = ["ussd", "mobile", "web", "branch", "agent"]
 KINDS = ["contribution", "withdrawal", "transfer", "inquiry", "beneficiary_change"]
-TABULAR_DIM = 31
+TABULAR_DIM = 33
 SEQ_LEN = 16
 SEQ_DIM = 8
 
@@ -90,9 +104,9 @@ def encode_tabular(txn: dict, history: list[dict]) -> np.ndarray:
 
     history: prior transactions (same member), oldest first.
     Indices 0..19 are frozen (see module docstring); Wave 20 features
-    live at indices 20..26 and Wave 21 burst-shape features at 27..30 —
-    all computed only from (txn, history), everything available at
-    inference time.
+    live at indices 20..26, Wave 21 burst-shape features at 27..30 and
+    Wave 24 device-familiarity features at 31..32 — all computed only
+    from (txn, history), everything available at inference time.
     """
     amount = txn["amount_kobo"] / 100.0  # naira
     hist_amts = [h["amount_kobo"] / 100.0 for h in history if h["amount_kobo"] > 0]
@@ -189,6 +203,31 @@ def encode_tabular(txn: dict, history: list[dict]) -> np.ndarray:
                               and _within_min(h, 360)
                               for h in history) else 0.0
 
+    # ---- Wave 24: device-familiarity features (A5 vs H9; see
+    # docs/ML-A5-H9.md). Diagnosis: A5 and its hard negative H9 are
+    # the SAME (beneficiary_change -> withdrawal within the hour, web,
+    # same device) except (a) 40% of A5 episodes run on the victim's
+    # OWN long-tenured device while H9 is always on a device first
+    # seen that day, and (b) A5 ring devices are shared across victim
+    # members — cross-member context only the GNN tower can see.
+    # These features express (a) honestly; (b) stays graph-side.
+    # 31: device tenure in days (capped /180). 0.0 when the device is
+    # novel OR first seen today — so H9's same-day "new" device and
+    # A5's ring devices both score 0.
+    dev_days = [h["day"] for h in history
+                if h["device_id"] == txn["device_id"]]
+    first_dev_day = min(dev_days) if dev_days else None
+    f_dev_tenure = (min(txn["day"] - first_dev_day, 180) / 180.0) \
+        if first_dev_day is not None else 0.0
+    # 32: familiar-device recent beneficiary change. "Familiar"
+    # requires the device to have been seen on a PRIOR day — the
+    # same-day rule is what keeps H9 (and H6) at 0 while the
+    # A5-on-own-device takeover fires 1 on its withdrawal leg.
+    familiar_dev = first_dev_day is not None and first_dev_day < txn["day"]
+    recent_bc = any(h.get("kind") == "beneficiary_change"
+                    and _within_min(h, 1440) for h in history)
+    f_familiar_dev_bc = 1.0 if (familiar_dev and recent_bc) else 0.0
+
     vec = (
         [math.log1p(amount) / 12.0, ratio / 10.0, dormancy, vel / 8.0,
          novel_dev, novel_state, txn["minute_of_day"] / 1440.0,
@@ -197,7 +236,8 @@ def encode_tabular(txn: dict, history: list[dict]) -> np.ndarray:
         + _one_hot(txn["kind"], KINDS)
         + [f_days_contrib, f_contrib_cv, f_dorm_amt, f_prior_max,
            f_channel_consist, f_bc_prox, f_acct_age,
-           f_vel_24h, f_chan_div, f_dev_div, f_state_move]
+           f_vel_24h, f_chan_div, f_dev_div, f_state_move,
+           f_dev_tenure, f_familiar_dev_bc]
     )
     assert len(vec) == TABULAR_DIM, len(vec)
     return np.asarray(vec, dtype=np.float32)

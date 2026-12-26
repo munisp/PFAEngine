@@ -3,6 +3,7 @@ import type { Api, DocKind, EkycSession, MemberDoc } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { Celebrate, EmptyState, ErrorState, OfflineBanner, SkeletonLines, haptic, useOnline } from '../ui'
 
 interface Props { api: Api; session: Session; locale: Locale }
 
@@ -16,6 +17,7 @@ const DOC_KINDS: DocKind[] = [
 ]
 
 const MAX_BYTES = 2 * 1024 * 1024
+const STEP_KEYS = ['kyc.step.document', 'kyc.step.identity', 'kyc.step.selfie', 'kyc.step.result'] as const
 
 function readAsDataURL(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -51,20 +53,108 @@ function humaniseFlag(flag: string): string {
   return flag.replace(/_/g, ' ').toLowerCase()
 }
 
-function docChipBg(status: string): string {
-  if (status === 'APPROVED') return '#f0fdf4'
-  if (status === 'REJECTED') return '#fef2f2'
-  return '#eef2ff'
+/** fmtSize renders a byte count as a human size (staff of copy: KB/MB). */
+function fmtSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${Math.max(1, Math.ceil(bytes / 1024))} KB`
 }
 
-// KYC Center (Tranche 21): the flagship eKYC stepper — document, identity,
-// selfie (liveness + face match) and the final decision card — plus the
-// member's general document wallet below.
+/** docChipStyle pairs the soft status tint with an AA-readable ink. */
+function docChipStyle(status: string): React.CSSProperties {
+  if (status === 'APPROVED') return { background: 'var(--ok-soft)', color: 'var(--ok)' }
+  if (status === 'REJECTED') return { background: 'var(--warn-soft)', color: 'var(--warn)' }
+  return { background: 'var(--accent-soft)', color: 'var(--accent)' }
+}
+
+/** StepRail: the progress bar + step chips. Completed steps get a tick, the
+    current step is announced via aria-current, and the bar is a real
+    progressbar for assistive tech. */
+function StepRail({ locale, step }: { locale: Locale; step: 1 | 2 | 3 | 4 }) {
+  return (
+    <nav aria-label={t(locale, 'kyc.title')} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div
+        className="progress"
+        role="progressbar"
+        aria-valuemin={1}
+        aria-valuemax={4}
+        aria-valuenow={step}
+        aria-label={`${t(locale, 'kyc.step')} ${step} ${t(locale, 'kyc.of')} 4`}
+      >
+        <div style={{ width: `${(step / 4) * 100}%` }} />
+      </div>
+      <ol style={{ display: 'flex', gap: 6, flexWrap: 'wrap', listStyle: 'none', margin: 0, padding: 0 }}>
+        {STEP_KEYS.map((key, i) => {
+          const n = i + 1
+          const done = n < step
+          const current = n === step
+          return (
+            <li
+              key={key}
+              className="badge"
+              aria-current={current ? 'step' : undefined}
+              style={current ? undefined : { opacity: done ? 0.85 : 0.45 }}
+            >
+              {done ? `✓ ${t(locale, key)}` : t(locale, key)}
+            </li>
+          )
+        })}
+      </ol>
+    </nav>
+  )
+}
+
+/** FilePreview: the honest "here is what you picked" card with a thumbnail
+    when an image preview is available, the file name and size, and a way to
+    change one's mind before anything is uploaded. */
+function FilePreview({ locale, file, dataUrl, onClear }: {
+  locale: Locale;
+  file: File;
+  dataUrl: string;
+  onClear: () => void;
+}) {
+  // Only image types get a visual thumbnail; a PDF preview would be noise.
+  const thumb = file.type.startsWith('image/') ? dataUrl : ''
+  return (
+    <div
+      className="row"
+      style={{
+        border: '1px solid var(--border)', borderRadius: 'var(--radius-lg)',
+        padding: 'var(--space-3)', justifyContent: 'space-between',
+      }}
+    >
+      {thumb ? (
+        <img
+          src={thumb}
+          alt={t(locale, 'kyc.doc.preview_alt')}
+          style={{ width: 56, height: 56, objectFit: 'cover', borderRadius: 'var(--radius-sm)' }}
+        />
+      ) : (
+        <span aria-hidden="true" style={{ fontSize: '1.6rem' }}>📄</span>
+      )}
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <b style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {file.name}
+        </b>
+        <span className="muted">{fmtSize(file.size)}</span>
+      </div>
+      <button type="button" className="ghost" onClick={() => { haptic(); onClear() }}>
+        {t(locale, 'kyc.doc.change')}
+      </button>
+    </div>
+  )
+}
+
+// KYC Center: the flagship eKYC stepper — document, identity, selfie
+// (liveness + face match) and the final decision — plus the member's
+// document wallet. This is a person's identity, so the copy stays
+// dignity-first and honest about what happens to their photos, and every
+// state (loading, in-review, rejected, verified) is designed, never raw.
 export default function Kyc({ api, session, locale }: Props) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1)
   const [ekyc, setEkyc] = useState<EkycSession | null>(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const online = useOnline()
 
   // Step 1 — document
   const [docKind, setDocKind] = useState<DocKind>('NIN_SLIP')
@@ -83,10 +173,9 @@ export default function Kyc({ api, session, locale }: Props) {
   // Step 3 — selfies
   const [frames, setFrames] = useState<string[]>([])
 
-  // Step 4 — decision handled via ekyc.decision
-
   // My documents
   const [docs, setDocs] = useState<MemberDoc[]>([])
+  const [docsLoading, setDocsLoading] = useState(true)
   const [upKind, setUpKind] = useState<DocKind>('ID_CARD')
   const [upFile, setUpFile] = useState<File | null>(null)
   const [docMsg, setDocMsg] = useState('')
@@ -97,7 +186,9 @@ export default function Kyc({ api, session, locale }: Props) {
     try {
       const r = await api.myDocuments(session.memberId)
       setDocs(r.data.documents ?? [])
-    } catch { /* offline-first: keep stale list */ }
+    } catch { /* offline-first: keep stale list */ } finally {
+      setDocsLoading(false)
+    }
   }, [api, session.memberId])
 
   useEffect(() => { void refreshDocs() }, [refreshDocs])
@@ -124,6 +215,13 @@ export default function Kyc({ api, session, locale }: Props) {
     setDocDataUrl(file.size > MAX_BYTES ? '' : await readAsDataURL(file))
   }
 
+  function clearDocFile(): void {
+    setDocFile(null)
+    setDocDataUrl('')
+    setTooLarge(false)
+    setRefOnly(false)
+  }
+
   async function submitDoc(): Promise<void> {
     if (!docFile) return
     setBusy(true); setErr('')
@@ -137,6 +235,7 @@ export default function Kyc({ api, session, locale }: Props) {
         use_vlm: useImage,
       })
       await refreshEkyc(s.id)
+      haptic()
       setStep(2)
     } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
@@ -153,6 +252,7 @@ export default function Kyc({ api, session, locale }: Props) {
         phone: phone.trim(),
       })
       await refreshEkyc(ekyc.id)
+      haptic()
       setStep(3)
     } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
@@ -171,6 +271,7 @@ export default function Kyc({ api, session, locale }: Props) {
     try {
       await api.ekycSubmitBiometric(ekyc.id, frames.map(stripPrefix))
       await refreshEkyc(ekyc.id)
+      haptic()
       setStep(4)
     } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
@@ -181,12 +282,27 @@ export default function Kyc({ api, session, locale }: Props) {
     try {
       const r = await api.ekycDecide(ekyc.id)
       setEkyc(r.data)
+      if (r.data.decision === 'AUTO_APPROVE') haptic([10, 40, 10])
     } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }, [api, ekyc])
 
   useEffect(() => {
-    if (step === 4 && ekyc && !ekyc.decision) void decide()
+    if (step === 4 && ekyc && !ekyc.decision && !err) void decide()
+    // decide is recreated when ekyc changes; err guards a failed auto-decide
+    // so the member sees the retry instead of a hammering loop.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, ekyc, decide])
+
+  /** restart begins a fresh verification after a rejection — the old
+      session is dropped client-side and a new one opens on submit. */
+  function restart(): void {
+    setEkyc(null)
+    setStep(1)
+    clearDocFile()
+    setFrames([])
+    setErr('')
+    haptic()
+  }
 
   async function submitExtraDoc(): Promise<void> {
     if (!upFile) return
@@ -201,6 +317,7 @@ export default function Kyc({ api, session, locale }: Props) {
         ref: upFile.name,
         sha256: await sha256Hex(upFile),
       })
+      haptic()
       setDocMsg(t(locale, 'kyc.docs.submitted'))
       setUpFile(null)
       await refreshDocs()
@@ -213,20 +330,17 @@ export default function Kyc({ api, session, locale }: Props) {
 
   return (
     <main className="view">
+      {!online && (
+        <OfflineBanner locale={locale}>{t(locale, 'kyc.offline')}</OfflineBanner>
+      )}
       <h2 className="page-title">{t(locale, 'kyc.title')}</h2>
       <p className="muted">{t(locale, 'kyc.intro')}</p>
 
-      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-        {([1, 2, 3, 4] as const).map((n) => (
-          <span key={n} className="badge" style={n === step ? undefined : { opacity: 0.45 }}>
-            {t(locale, n === 1 ? 'kyc.step.document' : n === 2 ? 'kyc.step.identity' : n === 3 ? 'kyc.step.selfie' : 'kyc.step.result')}
-          </span>
-        ))}
-      </div>
+      <StepRail locale={locale} step={step} />
 
       {step === 1 && (
-        <section className="card">
-          <h3>{t(locale, 'kyc.step')} 1 — {t(locale, 'kyc.step.document')}</h3>
+        <section className="card" aria-labelledby="kyc-step1-title">
+          <h3 id="kyc-step1-title">{t(locale, 'kyc.step')} 1 — {t(locale, 'kyc.step.document')}</h3>
           <label>
             {t(locale, 'kyc.doc.kind')}
             <select value={docKind} onChange={(e) => setDocKind(e.target.value as DocKind)}>
@@ -235,10 +349,16 @@ export default function Kyc({ api, session, locale }: Props) {
               ))}
             </select>
           </label>
-          <label>
-            {t(locale, 'kyc.doc.file')}
-            <input type="file" accept="image/*,application/pdf" onChange={(e) => void onDocFile(e)} />
-          </label>
+          <p className="muted">{t(locale, 'kyc.doc.capture_hint')}</p>
+          {!docFile && (
+            <label>
+              {t(locale, 'kyc.doc.capture')}
+              <input type="file" accept="image/*,application/pdf" onChange={(e) => void onDocFile(e)} />
+            </label>
+          )}
+          {docFile && (
+            <FilePreview locale={locale} file={docFile} dataUrl={docDataUrl} onClear={clearDocFile} />
+          )}
           {tooLarge && (
             <div className="banner">
               {t(locale, 'kyc.doc.too_large')}
@@ -248,116 +368,163 @@ export default function Kyc({ api, session, locale }: Props) {
               </label>
             </div>
           )}
+          <p className="muted">{t(locale, 'kyc.doc.privacy')}</p>
           <button
             className="primary"
             type="button"
             onClick={() => void submitDoc()}
-            disabled={busy || !docFile || (tooLarge && !refOnly)}
+            disabled={busy || !online || !docFile || (tooLarge && !refOnly)}
           >
-            {t(locale, 'kyc.doc.submit')}
+            {busy ? t(locale, 'common.loading') : t(locale, 'kyc.doc.submit')}
           </button>
-          {err && <p className="err">{err}</p>}
+          {err && <p className="err" role="alert">{err}</p>}
         </section>
       )}
 
       {step === 2 && (
-        <section className="card">
-          <h3>{t(locale, 'kyc.step')} 2 — {t(locale, 'kyc.step.identity')}</h3>
+        <section className="card" aria-labelledby="kyc-step2-title">
+          <h3 id="kyc-step2-title">{t(locale, 'kyc.step')} 2 — {t(locale, 'kyc.step.identity')}</h3>
+          <p className="muted">{t(locale, 'kyc.identity.intro')}</p>
           <label>
             {t(locale, 'kyc.identity.nin')}
-            <input inputMode="numeric" maxLength={11} value={nin} onChange={(e) => setNin(e.target.value)} />
+            <input
+              inputMode="numeric"
+              maxLength={11}
+              value={nin}
+              aria-invalid={!!nin && !/^\d{11}$/.test(nin)}
+              aria-describedby="kyc-nin-err"
+              onChange={(e) => setNin(e.target.value)}
+            />
           </label>
+          {nin && !/^\d{11}$/.test(nin) && (
+            <p className="err" id="kyc-nin-err">{t(locale, 'kyc.identity.nin_invalid')}</p>
+          )}
           <label>
             {t(locale, 'kyc.identity.bvn')}
             <input inputMode="numeric" maxLength={11} value={bvn} onChange={(e) => setBvn(e.target.value)} />
           </label>
           <label>
             {t(locale, 'kyc.identity.name')}
-            <input value={name} onChange={(e) => setName(e.target.value)} />
+            <input autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} />
           </label>
           <label>
             {t(locale, 'kyc.identity.dob')}
-            <input type="date" value={dob} onChange={(e) => setDob(e.target.value)} />
+            <input type="date" autoComplete="bday" value={dob} onChange={(e) => setDob(e.target.value)} />
           </label>
           <label>
             {t(locale, 'kyc.identity.phone')}
-            <input value={phone} onChange={(e) => setPhone(e.target.value)} />
+            <input inputMode="tel" autoComplete="tel" value={phone} onChange={(e) => setPhone(e.target.value)} />
           </label>
-          {nin && !/^\d{11}$/.test(nin) && <p className="err">{t(locale, 'kyc.identity.nin_invalid')}</p>}
           <button
             className="primary"
             type="button"
             onClick={() => void submitIdentity()}
-            disabled={busy || !/^\d{11}$/.test(nin) || !name.trim() || !dob}
+            disabled={busy || !online || !/^\d{11}$/.test(nin) || !name.trim() || !dob}
           >
-            {t(locale, 'kyc.identity.submit')}
+            {busy ? t(locale, 'common.loading') : t(locale, 'kyc.identity.submit')}
           </button>
-          {err && <p className="err">{err}</p>}
+          {err && <p className="err" role="alert">{err}</p>}
         </section>
       )}
 
       {step === 3 && (
-        <section className="card">
-          <h3>{t(locale, 'kyc.step')} 3 — {t(locale, 'kyc.step.selfie')}</h3>
+        <section className="card" aria-labelledby="kyc-step3-title">
+          <h3 id="kyc-step3-title">{t(locale, 'kyc.step')} 3 — {t(locale, 'kyc.step.selfie')}</h3>
           <p className="muted">{t(locale, 'kyc.selfie.intro')}</p>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {frames.map((f, i) => (
-              <div key={i} style={{ width: 84 }}>
-                <img src={f} alt="" style={{ width: 84, height: 84, objectFit: 'cover', borderRadius: 12 }} />
-                <button type="button" className="ghost" onClick={() => setFrames(frames.filter((_, j) => j !== i))}>
-                  {t(locale, 'kyc.selfie.remove')}
-                </button>
-              </div>
-            ))}
-          </div>
+          <p className="muted">{t(locale, 'kyc.selfie.hint')}</p>
+          {frames.length > 0 && (
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {frames.map((f, i) => (
+                <div key={i} style={{ width: 84 }}>
+                  <img
+                    src={f}
+                    alt={`${t(locale, 'kyc.step.selfie')} ${i + 1}`}
+                    style={{ width: 84, height: 84, objectFit: 'cover', borderRadius: 12 }}
+                  />
+                  <button type="button" className="ghost" onClick={() => setFrames(frames.filter((_, j) => j !== i))}>
+                    {t(locale, 'kyc.selfie.remove')}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           {frames.length < 3 && (
             <label>
-              {t(locale, 'kyc.selfie.add')}
+              {t(locale, 'kyc.selfie.capture')}
               <input type="file" accept="image/*" capture="user" onChange={(e) => void onSelfie(e)} />
             </label>
           )}
+          <p className="muted">{t(locale, 'kyc.selfie.privacy')}</p>
           <button
             className="primary"
             type="button"
             onClick={() => void submitBiometric()}
-            disabled={busy || frames.length === 0}
+            disabled={busy || !online || frames.length === 0}
           >
-            {t(locale, 'kyc.selfie.submit')}
+            {busy ? t(locale, 'common.loading') : t(locale, 'kyc.selfie.submit')}
           </button>
-          {err && <p className="err">{err}</p>}
+          {err && <p className="err" role="alert">{err}</p>}
         </section>
       )}
 
       {step === 4 && ekyc && (
-        <section className="card">
-          <h3>{t(locale, 'kyc.step')} 4 — {t(locale, 'kyc.step.result')}</h3>
-          {!ekyc.decision && (
-            <button className="primary" type="button" onClick={() => void decide()} disabled={busy}>
-              {busy ? t(locale, 'common.loading') : t(locale, 'kyc.result.check')}
+        <section className="card" aria-live="polite" aria-labelledby="kyc-step4-title">
+          <h3 id="kyc-step4-title">{t(locale, 'kyc.step')} 4 — {t(locale, 'kyc.step.result')}</h3>
+          {!ekyc.decision && busy && (
+            <>
+              <p className="muted">{t(locale, 'kyc.result.checking')}</p>
+              <SkeletonLines lines={3} />
+            </>
+          )}
+          {!ekyc.decision && !busy && err && (
+            <ErrorState locale={locale} body={err} onRetry={() => void decide()} />
+          )}
+          {!ekyc.decision && !busy && !err && (
+            <button className="primary" type="button" onClick={() => void decide()}>
+              {t(locale, 'kyc.result.check')}
             </button>
           )}
           {ekyc.decision === 'AUTO_APPROVE' && (
-            <div className="banner ok">
-              <b>{t(locale, 'kyc.result.approved')}</b>
-              <p>{t(locale, 'kyc.result.approved_body')}</p>
-            </div>
+            <>
+              <Celebrate>
+                <span className="celebrate-badge">✓ {t(locale, 'kyc.result.approved')}</span>
+              </Celebrate>
+              <p className="muted">{t(locale, 'kyc.result.approved_body')}</p>
+            </>
           )}
           {ekyc.decision === 'MANUAL_REVIEW' && (
-            <div className="banner">
-              <b>{t(locale, 'kyc.result.review')}</b>
-              <p>{unavailable ? t(locale, 'kyc.result.unavailable') : t(locale, 'kyc.result.review_body')}</p>
-              {ekyc.case_id && <p>{t(locale, 'kyc.result.case')}: {ekyc.case_id}</p>}
-            </div>
+            <EmptyState
+              locale={locale}
+              icon="◷"
+              title={t(locale, 'kyc.result.review')}
+              body={unavailable ? t(locale, 'kyc.result.unavailable') : t(locale, 'kyc.result.review_body')}
+            />
+          )}
+          {ekyc.decision === 'MANUAL_REVIEW' && ekyc.case_id && (
+            <p className="muted">{t(locale, 'kyc.result.case')}: {ekyc.case_id}</p>
           )}
           {ekyc.decision === 'REJECT' && (
-            <div className="banner" style={{ borderLeftColor: '#b91c1c', background: '#fef2f2' }}>
-              <b>{t(locale, 'kyc.result.rejected')}</b>
+            <>
+              <span className="badge" style={{ background: 'var(--warn-soft)', color: 'var(--warn)' }}>
+                {t(locale, 'kyc.result.rejected')}
+              </span>
+              <p className="muted">{t(locale, 'kyc.result.rejected_body')}</p>
               {ekyc.risk_flags.length > 0 && (
-                <p>{t(locale, 'kyc.result.flags')}: {ekyc.risk_flags.map(humaniseFlag).join(', ')}</p>
+                <p className="muted">
+                  {t(locale, 'kyc.result.flags')}: {ekyc.risk_flags.map(humaniseFlag).join(', ')}
+                </p>
               )}
-            </div>
+              <h3>{t(locale, 'kyc.result.next_steps')}</h3>
+              <ol style={{ margin: 0, paddingLeft: '1.25rem', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <li>{t(locale, 'kyc.result.next1')}</li>
+                <li>{t(locale, 'kyc.result.next2')}</li>
+                <li>{t(locale, 'kyc.result.next3')}</li>
+              </ol>
+              <button className="primary" type="button" onClick={restart}>
+                {t(locale, 'kyc.result.try_again')}
+              </button>
+            </>
           )}
-          {err && <p className="err">{err}</p>}
         </section>
       )}
 
@@ -374,8 +541,8 @@ export default function Kyc({ api, session, locale }: Props) {
         </div>
       )}
 
-      <section className="card">
-        <h3>{t(locale, 'kyc.docs.title')}</h3>
+      <section className="card" aria-labelledby="kyc-docs-title">
+        <h3 id="kyc-docs-title">{t(locale, 'kyc.docs.title')}</h3>
         <label>
           {t(locale, 'kyc.doc.kind')}
           <select value={upKind} onChange={(e) => setUpKind(e.target.value as DocKind)}>
@@ -386,40 +553,56 @@ export default function Kyc({ api, session, locale }: Props) {
         </label>
         <label>
           {t(locale, 'kyc.doc.file')}
-          <input type="file" onChange={(e) => setUpFile(e.target.files?.[0] ?? null)} />
+          <input
+            type="file"
+            onChange={(e) => setUpFile(e.target.files?.[0] ?? null)}
+          />
         </label>
         <button
           className="primary"
           type="button"
           onClick={() => void submitExtraDoc()}
-          disabled={docBusy || !upFile}
+          disabled={docBusy || !online || !upFile}
         >
-          {t(locale, 'kyc.docs.submit')}
+          {docBusy ? t(locale, 'common.loading') : t(locale, 'kyc.docs.submit')}
         </button>
-        {docMsg && <p className="ok">{docMsg}</p>}
-        {docErr && <p className="err">{docErr}</p>}
-        <ul className="lesson-list">
-          {docs.map((d) => (
-            <li key={d.id}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                <div>
-                  <b>{t(locale, `kyc.kind.${d.kind}`)}</b>
-                  <div style={{ fontSize: 12, opacity: 0.75 }}>
-                    {d.filename} · {new Date(d.submitted_at).toLocaleDateString()}
+        {docMsg && <p className="ok" role="status">{docMsg}</p>}
+        {docErr && <p className="err" role="alert">{docErr}</p>}
+
+        {docsLoading ? (
+          <div aria-busy="true" aria-label={t(locale, 'kyc.docs.loading')}>
+            <SkeletonLines lines={2} />
+          </div>
+        ) : docs.length === 0 ? (
+          <EmptyState
+            locale={locale}
+            icon="🗂"
+            title={t(locale, 'kyc.docs.empty')}
+          />
+        ) : (
+          <ul className="lesson-list">
+            {docs.map((d) => (
+              <li key={d.id}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <div>
+                    <b>{t(locale, `kyc.kind.${d.kind}`)}</b>
+                    <div style={{ fontSize: 12, opacity: 0.75 }}>
+                      {d.filename} · {new Date(d.submitted_at).toLocaleDateString()}
+                    </div>
                   </div>
+                  <span style={{
+                    alignSelf: 'center', fontSize: 12, fontWeight: 650,
+                    padding: '2px 10px', borderRadius: 'var(--radius-pill)',
+                    ...docChipStyle(d.status),
+                  }}>
+                    {t(locale, `kyc.status.${d.status}`)}
+                  </span>
                 </div>
-                <span style={{
-                  alignSelf: 'center', fontSize: 12, padding: '2px 8px', borderRadius: 10,
-                  background: docChipBg(d.status),
-                }}>
-                  {d.status}
-                </span>
-              </div>
-              {d.review_note && <p style={{ fontSize: 13, margin: '4px 0' }}>{d.review_note}</p>}
-            </li>
-          ))}
-          {docs.length === 0 && <li>{t(locale, 'kyc.docs.empty')}</li>}
-        </ul>
+                {d.review_note && <p style={{ fontSize: 13, margin: '4px 0' }}>{d.review_note}</p>}
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
     </main>
   )
