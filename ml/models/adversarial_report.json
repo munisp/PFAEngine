@@ -1,9 +1,9 @@
 {
-  "generated_at": 1798300661,
+  "generated_at": 1798308513,
   "degraded": false,
-  "scoring": "zero GNN embedding (production /score cold-start path)",
   "model": "fraudfusion:v4",
   "threshold": 0.2935996903576292,
+  "scoring": "live GNN embedding (serving graph index, production /score path)",
   "evasion": {
     "A1": {
       "samples": 54,
@@ -53,8 +53,8 @@
           "evasion_rate": 1.0
         },
         "timing_jitter": {
-          "evaded": 19,
-          "evasion_rate": 0.5588
+          "evaded": 20,
+          "evasion_rate": 0.5882
         },
         "combined": {
           "evaded": 34,
@@ -151,358 +151,37 @@
         "cost_fp_kobo": 50000,
         "cost_fn_kobo": 72000000
       },
-      "base_rate": 0.027450436711493137,
-      "mcmc_threshold": 0.22437455858606395,
-      "cost_threshold": 0.036660696810832116,
+      "mcmc_threshold": 0.2935996903576292,
+      "cost_threshold": 0.006879988562660139,
       "cost_threshold_ci95": [
-        0.03547842308992194,
-        0.0794549270330448
+        0.006785724481483928,
+        0.060774411533000755
       ],
-      "cost_sweep_degenerate": false,
-      "floor": null,
-      "chosen_threshold": 0.22437455858606395,
-      "policy": "max(mcmc_threshold, cost_threshold)",
+      "threshold_floor": null,
+      "threshold_policy": "max(mcmc_threshold, cost_threshold)",
       "expected_cost_per_10k": {
         "mcmc": {
-          "threshold": 0.22437455858606395,
-          "base_rate": 0.027450436711493137,
-          "expected_cost_kobo_per_10k": 1427977263.274643,
-          "alerts_per_10k": 865.1046721197837,
-          "missed_fraud_per_10k": 19.409399694995148
+          "threshold": 0.2935996903576292,
+          "base_rate": 0.02611579383722537,
+          "expected_cost_kobo_per_10k": 1214177145.2259223,
+          "alerts_per_10k": 650.8221638800609,
+          "missed_fraud_per_10k": 16.581456404587538
         },
         "cost_optimal": {
-          "threshold": 0.036660696810832116,
-          "base_rate": 0.027450436711493137,
-          "expected_cost_kobo_per_10k": 54692915.569111325,
-          "alerts_per_10k": 1368.3626784971577,
+          "threshold": 0.006879988562660139,
+          "base_rate": 0.02611579383722537,
+          "expected_cost_kobo_per_10k": 50158905.6238773,
+          "alerts_per_10k": 1264.3360508497997,
           "missed_fraud_per_10k": 0.0
         },
         "chosen": {
-          "threshold": 0.22437455858606395,
-          "base_rate": 0.027450436711493137,
-          "expected_cost_kobo_per_10k": 1427977263.274643,
-          "alerts_per_10k": 865.1046721197837,
-          "missed_fraud_per_10k": 19.409399694995148
+          "threshold": 0.2935996903576292,
+          "base_rate": 0.02611579383722537,
+          "expected_cost_kobo_per_10k": 1214177145.2259223,
+          "alerts_per_10k": 650.8221638800609,
+          "missed_fraud_per_10k": 16.581456404587538
         }
-      }
-    },
-    "wave21_challenger_v5": {
-      "model": "fraudfusion:v5",
-      "threshold": 0.2589965387382419,
-      "dataset": {
-        "members": 800,
-        "months": 10,
-        "seed": 4242,
-        "note": "fresh synthetic attack set; ground truth labels from synthgen"
-      },
-      "evasion": {
-        "A1": {
-          "samples": 54,
-          "mutations": {
-            "amount_split": {
-              "evaded": 33,
-              "evasion_rate": 0.6111
-            },
-            "device_reuse": {
-              "evaded": 28,
-              "evasion_rate": 0.5185
-            },
-            "channel_flip": {
-              "evaded": 39,
-              "evasion_rate": 0.7222
-            },
-            "combined": {
-              "evaded": 38,
-              "evasion_rate": 0.7037
-            }
-          },
-          "best_evasion_rate": 0.7222
-        },
-        "A2": {
-          "samples": 60,
-          "mutations": {
-            "throttle": {
-              "evaded": 31,
-              "evasion_rate": 0.5167
-            },
-            "amount_scale": {
-              "evaded": 13,
-              "evasion_rate": 0.2167
-            },
-            "combined": {
-              "evaded": 32,
-              "evasion_rate": 0.5333
-            }
-          },
-          "best_evasion_rate": 0.5333
-        },
-        "A3": {
-          "samples": 34,
-          "mutations": {
-            "geo_mask": {
-              "evaded": 34,
-              "evasion_rate": 1.0
-            },
-            "timing_jitter": {
-              "evaded": 6,
-              "evasion_rate": 0.1765
-            },
-            "combined": {
-              "evaded": 34,
-              "evasion_rate": 1.0
-            }
-          },
-          "best_evasion_rate": 1.0
-        },
-        "A4": {
-          "samples": 30,
-          "mutations": {
-            "device_reuse": {
-              "evaded": 26,
-              "evasion_rate": 0.8667
-            },
-            "channel_flip": {
-              "evaded": 28,
-              "evasion_rate": 0.9333
-            },
-            "amount_scale": {
-              "evaded": 18,
-              "evasion_rate": 0.6
-            },
-            "combined": {
-              "evaded": 30,
-              "evasion_rate": 1.0
-            }
-          },
-          "best_evasion_rate": 1.0
-        },
-        "A5": {
-          "samples": 36,
-          "mutations": {
-            "channel_flip": {
-              "evaded": 26,
-              "evasion_rate": 0.7222
-            },
-            "device_reuse": {
-              "evaded": 23,
-              "evasion_rate": 0.6389
-            },
-            "amount_scale": {
-              "evaded": 29,
-              "evasion_rate": 0.8056
-            },
-            "combined": {
-              "evaded": 14,
-              "evasion_rate": 0.3889
-            }
-          },
-          "best_evasion_rate": 0.8056
-        },
-        "overall": {
-          "samples": 214,
-          "best_evasion_rate": 0.7664,
-          "mean_archetype_evasion_rate": 0.8122
-        }
-      },
-      "per_archetype_recall": {
-        "A1": {
-          "support": 54,
-          "recall": 0.463
-        },
-        "A2": {
-          "support": 60,
-          "recall": 0.7333
-        },
-        "A3": {
-          "support": 34,
-          "recall": 0.8529
-        },
-        "A4": {
-          "support": 30,
-          "recall": 0.3667
-        },
-        "A5": {
-          "support": 36,
-          "recall": 0.1944
-        }
-      },
-      "gate_outcome": {
-        "promoted": false,
-        "auc_ok": true,
-        "champion_window_auc": 0.9774,
-        "challenger_window_auc": 0.9842,
-        "blocked_reason": "archetype-regression on A5: challenger Wilson-LB 0.6269 vs champion 0.8865 (delta -0.2596 < -0.10) on the same validation window",
-        "note": "v5 registered as challenger; v4 retained as champion. See docs/ML-A2-A4-EVASION.md for the full diagnosis."
-      }
-    },
-    "wave24_challenger_v6": {
-      "model": "fraudfusion:v6",
-      "threshold": 0.22437455858606395,
-      "dataset": {
-        "members": 800,
-        "months": 10,
-        "seed": 4242,
-        "note": "fresh synthetic attack set; ground truth labels from synthgen"
-      },
-      "evasion": {
-        "A1": {
-          "samples": 54,
-          "mutations": {
-            "amount_split": {
-              "evaded": 14,
-              "evasion_rate": 0.2593
-            },
-            "device_reuse": {
-              "evaded": 16,
-              "evasion_rate": 0.2963
-            },
-            "channel_flip": {
-              "evaded": 27,
-              "evasion_rate": 0.5
-            },
-            "combined": {
-              "evaded": 33,
-              "evasion_rate": 0.6111
-            }
-          },
-          "best_evasion_rate": 0.6111
-        },
-        "A2": {
-          "samples": 60,
-          "mutations": {
-            "throttle": {
-              "evaded": 9,
-              "evasion_rate": 0.15
-            },
-            "amount_scale": {
-              "evaded": 6,
-              "evasion_rate": 0.1
-            },
-            "combined": {
-              "evaded": 7,
-              "evasion_rate": 0.1167
-            }
-          },
-          "best_evasion_rate": 0.15
-        },
-        "A3": {
-          "samples": 34,
-          "mutations": {
-            "geo_mask": {
-              "evaded": 29,
-              "evasion_rate": 0.8529
-            },
-            "timing_jitter": {
-              "evaded": 0,
-              "evasion_rate": 0.0
-            },
-            "combined": {
-              "evaded": 29,
-              "evasion_rate": 0.8529
-            }
-          },
-          "best_evasion_rate": 0.8529
-        },
-        "A4": {
-          "samples": 30,
-          "mutations": {
-            "device_reuse": {
-              "evaded": 26,
-              "evasion_rate": 0.8667
-            },
-            "channel_flip": {
-              "evaded": 27,
-              "evasion_rate": 0.9
-            },
-            "amount_scale": {
-              "evaded": 14,
-              "evasion_rate": 0.4667
-            },
-            "combined": {
-              "evaded": 30,
-              "evasion_rate": 1.0
-            }
-          },
-          "best_evasion_rate": 1.0
-        },
-        "A5": {
-          "samples": 36,
-          "mutations": {
-            "channel_flip": {
-              "evaded": 14,
-              "evasion_rate": 0.3889
-            },
-            "device_reuse": {
-              "evaded": 13,
-              "evasion_rate": 0.3611
-            },
-            "amount_scale": {
-              "evaded": 12,
-              "evasion_rate": 0.3333
-            },
-            "combined": {
-              "evaded": 13,
-              "evasion_rate": 0.3611
-            }
-          },
-          "best_evasion_rate": 0.3889
-        },
-        "overall": {
-          "samples": 214,
-          "best_evasion_rate": 0.5374,
-          "mean_archetype_evasion_rate": 0.6006
-        }
-      },
-      "per_archetype_recall": {
-        "A1": {
-          "support": 54,
-          "recall": 0.7037
-        },
-        "A2": {
-          "support": 60,
-          "recall": 0.9
-        },
-        "A3": {
-          "support": 34,
-          "recall": 1.0
-        },
-        "A4": {
-          "support": 30,
-          "recall": 0.5333
-        },
-        "A5": {
-          "support": 36,
-          "recall": 0.6944
-        }
-      },
-      "h9_hard_negative": {
-        "note": "A5-vs-H9 separation on the same attack set (cold-start zero embedding). v4's A5 recall was bought by flagging 83.8% of H9; v5 suppressed both; v6 is the first to separate them (highest A5-vs-H9 AUC with the A5 recall regression closed on the gate window).",
-        "a5_recall": {
-          "v4": 0.9167,
-          "v5": 0.1944,
-          "v6": 0.6944
-        },
-        "h9_false_positive_rate": {
-          "v4": 0.8378,
-          "v5": 0.027,
-          "v6": 0.5068
-        },
-        "a5_vs_h9_auc": {
-          "v4": 0.6164,
-          "v5": 0.5935,
-          "v6": 0.6854
-        }
-      },
-      "gate_outcome": {
-        "promoted": false,
-        "auc_ok": false,
-        "champion_window_auc": 0.9771,
-        "challenger_window_auc": 0.9804,
-        "archetype_gate_ok": true,
-        "a5_lb_delta": -0.0997,
-        "blocked_reason": "AUC gate: challenger 0.9804 < champion (prefix-scored) 0.9771 + 0.005 min gain. The Wave-24 A5 remediation WORKED (A5 Wilson-LB delta -0.0997, inside the -0.10 band, vs v5's -0.2596) but the same-window AUC gain of +0.0033 misses the +0.005 bar \u2014 v6 registered as challenger; v4 retained as champion. See docs/ML-A5-H9.md."
       }
     }
-  },
-  "note": "Top-level evasion/recall numbers are for the RESULTING champion (fraudfusion:v4) on the Wave-21 realistic generator. Blocked challengers on the SAME attack set: extra.wave21_challenger_v5 (A5 regression) and extra.wave24_challenger_v6 (A5 fixed, AUC gain short)."
+  }
 }

@@ -17,16 +17,16 @@
   {
     "name": "soak-test-72h",
     "passed": false,
-    "evidence": ""
+    "evidence": "20-minute shortened soak completed 2026-12-26 18:14-18:34Z (Wave 27, harness cmd/tbsoak, docs/TIGERBEETLE.md#wave-27-shortened-soak): 132427 journal entries / 172119 transfers, 0 errors, parity match — full 72h outstanding. Detail: sustained mixed write load (572 account opens + linked multi-transfer entries, ~110 entries/s sustainable sandbox rate) against a real 2-replica TigerBeetle 0.17.0 cluster; 40 in-soak parity ticks (tbgate.LedgerParity via ledgerparity.Compare + cluster-native Balance/Journal read-backs, rotating full-history cross-checks) ALL match; one mid-soak backup-replica restart (killed at ~10min, writes stalled 1m10s in the client with zero errors and zero double-applies, replica state-synced and writes resumed); final full-account balance sweep cluster==shadow. The 72h production soak remains UNRUN — this capability stays failed until ops run `TB_SOAK_MINUTES=4320 go run ./cmd/tbsoak` on real hosts."
   },
   {
     "name": "dual-control-export",
-    "passed": false,
-    "evidence": ""
+    "passed": true,
+    "evidence": "2026-12-26 Wave 27 live run (docs/TIGERBEETLE.md#wave-27-dual-control-export-live-run): real member-svc (LEDGER_BACKEND=dual, TB_ADDRESSES=3000,3001, PG15) dual-control evidence export — POST /api/v1/jobs/tb-evidence-export/request (staff alice) -> PENDING tbx-000001 (WORM audit tb_evidence_export.request); live tamper check alice self-approve -> 422 DUAL_CONTROL_VIOLATION (audited tb_evidence_export.approve_denied, state unchanged); distinct staff bob approve -> 200 EXPORTED with bundle /tmp/tb-exports/demo/tbx-000001 {tb-gate-evidence.json, parity-report.json (live tbgate.LedgerParity vs the real cluster: mode=tigerbeetle status=match accounts=2 matched=2), journal-export.jsonl.gz (4 posting lines, 2 live FCY contributions fcy:demo|prs-2|w27-live-1/2, $3,500.00), manifest.json} — every artifact sha256 re-verified against disk, manifest_sha256 d1f5577cd77481f5a09b6163eb103869817a85bafe07e1b569256ef77a1873ee pinned on the request + WORM audit (tb_evidence_export.approve, actor bob); re-approval -> 409; state survived a member-svc restart via engine snapshots (tbexport.request in state_snapshot). Engine: internal/tbexport; routes: cmd/member-svc/jobs_tbexport.go; openapi: api/openapi.yaml Wave 27 block."
   },
   {
     "name": "ledger-replay-parity",
     "passed": true,
-    "evidence": "2026-12-26 Wave 26 live run: member-svc booted LEDGER_BACKEND=dual against the real 3-node TigerBeetle cluster + PG15 (migrations 0001-0041, 0010 skipped); FCY contributions posted via API through DualBackend (TB primary + PG shadow, idempotent replay verified); POST /api/v1/jobs/tb-parity returned status=match, accounts_compared=2, matched=2, divergences=[]; cluster-native reads (tbledger.Journal/Balance) cross-checked line-for-line against ledger_entry/ledger_posting rows (350000 minor units both sides)."
+    "evidence": "2026-12-26 Wave 26 live run: member-svc booted LEDGER_BACKEND=dual against the real 3-node TigerBeetle cluster + PG15 (migrations 0001-0041, 0010 skipped); FCY contributions posted via API through DualBackend (TB primary + PG shadow, idempotent replay verified); POST /api/v1/jobs/tb-parity returned status=match, accounts_compared=2, matched=2, divergences=[]; cluster-native reads (tbledger.Journal/Balance) cross-checked line-for-line against ledger_entry/ledger_posting rows (350000 minor units both sides). Re-confirmed 2026-12-26 18:37Z Wave 27 (same flow, live parity report inside the dual-control export bundle: status=match, accounts_compared=2, matched=2)."
   }
 ]

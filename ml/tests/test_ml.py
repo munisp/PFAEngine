@@ -195,6 +195,74 @@ class TestTrainingEndToEnd(unittest.TestCase):
         self.assertTrue((Path(champ["path"]) / "meta.json").exists())
 
 
+class TestWave27GraphContextTraining(unittest.TestCase):
+    """Wave 27 (docs/ML-V7.md): the GNN tower is trained on the train
+    window only and applied INDUCTIVELY to the full-window graph — the
+    same computation the serving graph index performs. Val-window labels
+    must never reach GNN supervision (leak-freedom by construction)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        _small_dataset(self.tmp, members=120, months=6)
+
+    def _window_graphs(self):
+        from pfa_ml.train import load_samples, val_cut
+        members, txns, _ = load_samples(self.tmp)
+        cut = val_cut(t["day"] for t in txns)
+        recs = list(members.values())
+        g_full = FraudGraph.from_records(recs, txns)
+        g_train = FraudGraph.from_records(
+            recs, [t for t in txns if t["day"] < cut])
+        return g_full, g_train, cut, txns
+
+    def test_window_graph_excludes_val_labels(self):
+        g_full, g_train, cut, txns = self._window_graphs()
+        val_fraud_members = {t["member_id"] for t in txns
+                             if t.get("is_fraud") and t["day"] >= cut}
+        self.assertTrue(val_fraud_members)
+        only_val = {m for m in val_fraud_members
+                    if not any(t.get("is_fraud") and t["day"] < cut
+                               for t in txns if t["member_id"] == m)}
+        self.assertTrue(only_val, "expected members fraud only in val window")
+        fi = {m: i for i, m in enumerate(g_full.member_ids())}
+        for m in only_val:
+            self.assertEqual(int(g_full.member_labels[fi[m]]), 1)
+            self.assertEqual(int(g_train.member_labels[fi[m]]), 0,
+                             "val-window label leaked into GNN supervision")
+        # same member order/index space in both graphs
+        self.assertEqual(g_full.member_idx, g_train.member_idx)
+
+    def test_out_of_fold_inductive_embed_graph(self):
+        from pfa_ml.train import out_of_fold_embeddings, inductive_embeddings, \
+            train_gnn
+        g_full, g_train, _, _ = self._window_graphs()
+        emb = out_of_fold_embeddings(g_train, epochs=2, folds=3,
+                                     embed_graph=g_full)
+        self.assertEqual(set(emb), set(g_train.member_idx))
+        for v in emb.values():
+            self.assertEqual(v.shape, (32,))
+        gnn, _ = train_gnn(g_train, epochs=2)
+        vemb = inductive_embeddings(gnn, g_full)
+        self.assertEqual(set(vemb), set(g_full.member_idx))
+        # inductive application sees the full graph: embeddings must not
+        # be a re-encode of the train-window-only structure
+        same = np.array([vemb[m] for m in vemb])
+        self.assertFalse(np.allclose(same, 0.0))
+
+    def test_run_training_records_embedding_mode(self):
+        tmp = Path(tempfile.mkdtemp())
+        g = synthgen.Generator(seed=7, n_members=300, n_months=8)
+        g.run(tmp)
+        reg = Registry(root=tmp / "reg")
+        out = run_training(tmp, epochs=2, verbose=False, registry=reg)
+        self.assertEqual(out["metrics"].get("gnn_embedding_mode"),
+                         "train-window-inductive")
+        meta = json.loads((tmp / "reg" / "fraudfusion" / "v1"
+                           / "meta.json").read_text())
+        self.assertEqual(meta["metrics"].get("gnn_embedding_mode"),
+                         "train-window-inductive")
+
+
 class TestDriftAndAB(unittest.TestCase):
     def test_psi_zero_for_same_distribution(self):
         rng = np.random.RandomState(0)

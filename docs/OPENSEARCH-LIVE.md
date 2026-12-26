@@ -132,10 +132,21 @@ direct path; the durable chain stays authoritative regardless.
 - **Single node, security disabled** — dev profile only. Prod needs the
   security plugin + TLS and must not expose 9200 to the app network
   (tuning file says this; not done here).
-- **No reindex/replay**: events written during an OpenSearch outage stay
-  out of the index (verified live: `tenant-a-6` absent after recovery).
-  The durable chain (Postgres `audit_event`, or the in-memory projection
-  in dev) is authoritative; a reindex-from-chain tool is future work.
+- ~~**No reindex/replay**~~ **CLOSED (Wave 26)**: `POST /v1/audit/reindex`
+  (staff-only, verified claims) walks the authoritative WORM chain — the
+  durable `audit_event` table via the attached Repo — in batches of 200,
+  checks document presence (`_mget`, idempotent ids = `tenant-seq`), and
+  re-bulk-indexes only the missing documents. It reports
+  `{tenants, scanned, indexed, already_present}`; a re-run on a complete
+  index indexes nothing. When `OPENSEARCH_URL` is unset the route answers
+  503 (fail-soft — the durable chain stays authoritative). Mounted on the
+  api-gateway via the existing `/api/v1/audit` subtree (no new gateway
+  route needed). Previously, events written during an outage stayed out
+  of the index (verified live: `tenant-a-6` absent after recovery); that
+  is now exactly the repair this route performs. Covered by
+  `internal/audit/reindex_test.go` (full/partial/idempotent re-run/error
+  surfaces against a fake OpenSearch node) and
+  `cmd/audit/reindex_test.go` (staff gate, 503 fail-soft, auth chain).
 - **No ISM/rollover**: one `audit-events` index; the tuning file's
   ISM/force-merge guidance for daily `audit-*` indices is not implemented.
 - **Write-through is synchronous** on the audit hot path (bounded by a 5s

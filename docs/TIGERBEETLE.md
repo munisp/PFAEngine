@@ -268,3 +268,116 @@ live single-node cluster** (first time ever).
   engine journal of posts made in this process lifetime); boot-time
   cluster-replay restore remains future work, as documented in
   `engine.go`.
+
+## Wave 27: shortened soak + dual-control export (2026-12-26)
+
+Wave 27 closed `dual-control-export` for real and ran an honest
+**shortened** soak (a literal 72 h soak is impossible in-session; the
+capability deliberately stays failed — see below).
+
+### Wave 27 shortened soak
+
+Harness: **`cmd/tbsoak`** (permanent ops tool; the same binary runs the
+real 72 h soak with `TB_SOAK_MINUTES=4320` on production hosts). Live
+run 2026-12-26 18:14–18:34Z (UTC), tenant `soak-1798308845`:
+
+- **Topology**: 2-replica `replica_count=2` cluster (ports 3000/3001,
+  data files `/tmp/tbsoak-r{0,1}.tigerbeetle`, minimized caches per the
+  Wave 26 sandbox-constraint notes). 2 replicas fit in the 4 GiB RAM
+  budget (each replica RSS ~1.38 GiB); a 3rd replica does NOT fit.
+- **Load**: sustained mixed write load for **20m08s wall-clock** — 512
+  pre-opened accounts (ASSET/LIABILITY/INCOME/EXPENSE, NGN) plus a
+  trickle of fresh mid-soak account opens (**572 total opens**), and
+  **132,427 journal entries / 172,119 transfers** (~110 entries/s
+  sustainable sandbox rate, throttled via `TB_SOAK_RATE=125`; the
+  unthrottled calibration burst measured ~3,070 entries/s against the
+  same cluster — the >900K-tps-class cluster headroom is real hardware
+  territory, documented honestly). Entry shapes mix plain contributions,
+  withdrawals, fee splits and multi-pair entries (2–3 linked transfers
+  per chain).
+- **Parity DURING the soak**: 40 parity ticks (every 30 s) running the
+  jobs-endpoint pattern — `ledgerparity.Compare` (`tbgate.LedgerParity`
+  per account over both journals) PLUS cluster-native read-backs
+  (`Engine.Balance` over `LookupAccounts` for a sample, and
+  `Engine.Journal` over `GetAccountTransfers` for a rotating account,
+  counting expected transfer legs with the engine's debit→credit
+  pairwise matching). **All 40 ticks `status=match`.**
+- **Mid-soak replica restart**: backup replica 0 (PID 5597) killed at
+  ~10 min (18:24:14Z); with `replica_count=2` the remaining primary lost
+  quorum and the tigerbeetle-go client **blocked writes in flight —
+  zero errors, zero double-applies** (harness logged one stall:
+  `write soak-6-6230 took 1m10.055s`, the manual-restart window).
+  Replica 0 was restarted at 18:25:12Z, state-synced (checkpoint logs at
+  op=278432) and rejoined; writes resumed immediately.
+- **Result**: `PASS — 132427 entries, 172119 transfers, 572 accounts,
+  0 errors, parity match over 20m8s`; final full-account cluster-native
+  balance sweep (cluster == shadow for every account). Report:
+  `write_errors=0, parity_runs=40, parity_failures=0, stalls_over_5s=1`.
+- **Honesty**: `soak-test-72h` in `deploy/tb-gate-evidence.json` stays
+  **`passed: false`** — its evidence text now records this shortened
+  soak (N writes, 0 errors, parity match) with the full 72 h run
+  explicitly outstanding. The AC-05 gate continues to fail closed on it.
+
+### Wave 27 dual-control export (live run)
+
+Feature (real, not procedural): **internal/tbexport** (dual-control
+request state machine, durable via the shared snapshot framework like
+every pending-state engine) + member-svc routes
+(`cmd/member-svc/jobs_tbexport.go`, OpenAPI Wave 27 block):
+
+- `POST /api/v1/jobs/tb-evidence-export/request` (staff; audited
+  `tb_evidence_export.request`) → PENDING request.
+- `POST /api/v1/jobs/tb-evidence-export/{id}/approve` (staff;
+  **approver ≠ requester → else 422 `DUAL_CONTROL_VIOLATION`**,
+  audited `tb_evidence_export.approve_denied`) → produces the bundle:
+  `tb-gate-evidence.json` (gate evidence copy), `parity-report.json`
+  (live `tbgate.LedgerParity` run — divergence recorded honestly),
+  `journal-export.jsonl.gz` (journal replay payload per
+  `scripts/backup-tb.sh`), `manifest.json` (per-file sha256; the
+  manifest digest is pinned on the request + audit
+  `tb_evidence_export.approve`). One export per request (re-approval
+  409); a build failure is 500 and leaves the request PENDING.
+- `GET /api/v1/jobs/tb-evidence-export/{id}` → status.
+
+Live transcript (2026-12-26 18:37Z, member-svc `LEDGER_BACKEND=dual`
+against the running 2-replica cluster + PG15, dev-override evidence
+file per the Wave 26 convention — repo evidence stays authoritative):
+
+1. Real money-path writes for a non-vacuous parity artifact: member
+   `prs-2` created (KYC dev), Fund VII FCY (USD, DOMICILIARY) account
+   opened, contributions `fcy:demo|prs-2|w27-live-1` ($2,500.00) and
+   `…w27-live-2` ($1,000.00) posted through the dual backend;
+   `POST /api/v1/jobs/tb-parity` → `status=match,
+   accounts_compared=2, matched=2, divergences=[]`.
+2. Request (staff `alice`) → `201` PENDING `tbx-000001`.
+3. **Live tamper check**: `alice` self-approves → **422
+   `DUAL_CONTROL_VIOLATION`**, state unchanged.
+4. Distinct staff `bob` approves → `200` EXPORTED; bundle
+   `/tmp/tb-exports/demo/tbx-000001` — every artifact's sha256
+   re-verified against disk (`sha256sum` matches `files[]`), manifest
+   digest `d1f5577c…1873ee`; `parity-report.json`
+   `{"mode":"tigerbeetle","status":"match","accounts_compared":2,
+   "matched":2}`; `journal-export.jsonl.gz` holds the 4 posting lines of
+   the two live contributions (350000 cents both sides).
+5. GET → EXPORTED; third actor re-approval → 409. WORM audit rows:
+   `alice tb_evidence_export.request`, `alice
+   tb_evidence_export.approve_denied`, `bob tb_evidence_export.approve`.
+6. Durability: `tbexport.request` snapshot row in `state_snapshot`;
+   after a member-svc restart the request reads back EXPORTED with both
+   actors and the manifest digest, and new IDs continue (`tbx-000002`).
+
+`dual-control-export` in `deploy/tb-gate-evidence.json` is now
+**`passed: true`** with this transcript. The gate still fails closed on
+`soak-test-72h` alone.
+
+### Wave 27 honest remaining gaps
+
+- The soak was 20 minutes, not 72 hours, at ~110 entries/s against
+  2 localhost replicas — production rerun on real hosts outstanding.
+- Export bundles land on local disk (`TB_EXPORT_DIR`); object-storage
+  upload (storage-svc) is not wired (scripts/backup-tb.sh already has
+  that convention for the same artifacts).
+- The exported `journal-export.jsonl.gz` uses the durable PG journal
+  feed (line per posting with reference), matching the parity job's
+  replay unit; byte-parity with `scripts/backup-tb.sh`'s psql dump is
+  trivially derivable (same tables, same order).

@@ -121,3 +121,53 @@ func TestMicropensionRepoSLARoundTrip(t *testing.T) {
 		t.Fatalf("cross-tenant leak: %+v", other)
 	}
 }
+
+func TestMicropensionRepoDeviceCapture(t *testing.T) {
+	repo, tenant := openMicropensionRepo(t)
+	ctx := context.Background()
+
+	// Withdrawal request WITH the optional client device id (Wave 26,
+	// 0042) — the withdrawal leg is where A5 strikes.
+	req := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	w := MicropensionWithdrawal{
+		ID: "micro-repo-person-cw-1", TenantID: tenant, PersonID: "micro-repo-person",
+		Amount: money.NGN(500), RequestedAt: req, DueAt: req.Add(24 * time.Hour),
+		DeviceID: "dev-client-9",
+	}
+	if err := repo.SaveWithdrawal(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := repo.LoadWithdrawals(ctx, tenant)
+	if err != nil || len(rows) != 1 || rows[0].DeviceID != "dev-client-9" {
+		t.Fatalf("captured device = %v, %v", rows, err)
+	}
+
+	// The settle re-save carries no device id and only advances
+	// paid_at/breach — the request-time capture survives.
+	paid := req.Add(time.Hour)
+	w.PaidAt = &paid
+	w.DeviceID = ""
+	if err := repo.SaveWithdrawal(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = repo.LoadWithdrawals(ctx, tenant)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("post-settle load = %v, %v", rows, err)
+	}
+	if rows[0].DeviceID != "dev-client-9" || rows[0].PaidAt == nil {
+		t.Fatalf("settle clobbered capture = %+v", rows[0])
+	}
+
+	// Backfill-compat: a device-less request reads back ''.
+	w2 := w
+	w2.ID = "micro-repo-person-cw-2"
+	w2.PaidAt = nil
+	w2.DeviceID = ""
+	if err := repo.SaveWithdrawal(ctx, w2); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = repo.LoadWithdrawals(ctx, tenant)
+	if err != nil || len(rows) != 2 || rows[1].DeviceID != "" {
+		t.Fatalf("device-less row = %v, %v", rows, err)
+	}
+}

@@ -101,8 +101,15 @@ def train_gnn(g: FraudGraph, epochs: int, lr: float = 5e-3,
     return model, best_auc
 
 
+def val_cut(days) -> int:
+    """Chronological split point shared by the fusion split and the
+    graph window split: last 20% of days is the validation window."""
+    return int(max(days) * 0.8)
+
+
 def train_fusion(samples, member_emb: dict[str, np.ndarray],
-                 epochs: int, lr: float = 5e-3, verbose: bool = False):
+                 epochs: int, lr: float = 5e-3, verbose: bool = False,
+                 val_emb: dict[str, np.ndarray] | None = None):
     max_day = max(t["day"] for t, _ in samples)
     cut = int(max_day * 0.8)
     train = [(t, h) for t, h in samples if t["day"] < cut]
@@ -110,12 +117,17 @@ def train_fusion(samples, member_emb: dict[str, np.ndarray],
     Xtab, Xseq, y = batch_encode(train)
     Vtab, Vseq, vy = batch_encode(val)
 
-    def emb_of(sampleset):
-        return np.stack([member_emb.get(t["member_id"],
-                                        np.zeros(32, np.float32))
+    def emb_of(sampleset, emb_map):
+        return np.stack([emb_map.get(t["member_id"],
+                                     np.zeros(32, np.float32))
                          for t, _ in sampleset]).astype(np.float32)
 
-    Xemb, Vemb = emb_of(train), emb_of(val)
+    # Wave 27: `val_emb` carries the SERVE-CONSISTENT embeddings for the
+    # validation window (registered-GNN-trained-on-train-window applied
+    # inductively), while `member_emb` carries the leak-free out-of-fold
+    # embeddings for the training rows — see run_training.
+    Xemb = emb_of(train, member_emb)
+    Vemb = emb_of(val, val_emb if val_emb is not None else member_emb)
     model = FraudFusion()
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     lossf = nn.BCELoss(reduction="none")
@@ -156,17 +168,26 @@ def train_fusion(samples, member_emb: dict[str, np.ndarray],
 
 
 def out_of_fold_embeddings(g: FraudGraph, epochs: int, folds: int = 5,
-                           verbose: bool = False) -> dict[str, np.ndarray]:
+                           verbose: bool = False,
+                           embed_graph: FraudGraph | None = None
+                           ) -> dict[str, np.ndarray]:
     """K-fold transductive-leakage control: for each fold, train a GNN with
     that fold's members EXCLUDED, then embed them. Fusion therefore trains
     on embeddings produced by models that never saw those members' labels —
     matching production, where embeddings are computed nightly and never
-    encode the scored member's own future label."""
+    encode the scored member's own future label.
+
+    `embed_graph` (Wave 27) applies each fold model INDUCTIVELY to a
+    different (larger) graph — e.g. trained on the train-window graph,
+    embedded on the full-window graph — exactly how the registered gnn.pt
+    is applied to the live serving graph (pfa_ml.graph_index). Defaults
+    to `g` (pre-Wave-27 transductive behaviour)."""
     n = len(g.member_idx)
+    eg = embed_graph or g
     emb = np.zeros((n, 32), dtype=np.float32)
     fold_id = np.arange(n) % folds
-    x = torch.as_tensor(g.node_feat)
-    ei = torch.as_tensor(g.edge_index())
+    x = torch.as_tensor(eg.node_feat)
+    ei = torch.as_tensor(eg.edge_index())
     for f in range(folds):
         excl = torch.zeros(n, dtype=torch.bool)
         excl[fold_id == f] = True
@@ -174,10 +195,24 @@ def out_of_fold_embeddings(g: FraudGraph, epochs: int, folds: int = 5,
         model.eval()
         with torch.no_grad():
             e = model.embed(x, ei).numpy()
-        emb[fold_id == f] = e[:n][fold_id == f]  # members occupy nodes 0..n-1
+        # members occupy nodes 0..n-1 in BOTH graphs (same member order)
+        emb[fold_id == f] = e[:n][fold_id == f]
         if verbose:
             print(f"  fold {f}: embedded {(fold_id == f).sum()} members")
     return {mid: emb[i] for mid, i in g.member_idx.items()}
+
+
+def inductive_embeddings(gnn: GraphSAGEFraud, g: FraudGraph
+                         ) -> dict[str, np.ndarray]:
+    """member_id -> embedding from applying a trained GNN inductively to
+    graph `g` — the same computation the serving graph index performs
+    (pfa_ml.graph_index.GraphContextIndex.embeddings)."""
+    gnn.eval()
+    with torch.no_grad():
+        e = gnn.embed(torch.as_tensor(g.node_feat),
+                      torch.as_tensor(g.edge_index())).numpy()
+    return {mid: e[i].astype(np.float32, copy=False)
+            for mid, i in g.member_idx.items()}
 
 
 def wilson_interval(k: int, n: int, z: float = 1.96
@@ -230,14 +265,35 @@ def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
         print(f"[train] dataset {manifest['dataset_sha256'][:12]} "
               f"txns={manifest['transactions']} fraud={manifest['fraud_txns']}")
 
-    g = FraudGraph.build(data_dir)
-    gnn, gnn_auc = train_gnn(g, epochs=epochs, verbose=verbose)
-    member_emb = out_of_fold_embeddings(g, epochs=max(3, epochs // 2),
-                                        verbose=verbose)
+    # Wave 27 graph-context-aware training (docs/ML-V7.md): the GNN
+    # tower is trained the way serving uses it. Supervision comes from
+    # the TRAIN window only (labels after the chronological cut never
+    # reach GNN training), and embeddings are produced by INDUCTIVE
+    # application to the full-window graph — the same computation the
+    # serving graph index performs with the registered gnn.pt
+    # (pfa_ml.graph_index). Pre-Wave-27 the tower was trained on the
+    # full-window graph and the fusion trained on transductive
+    # out-of-fold embeddings of that same graph — a train/serve skew
+    # against the production /score path. Out-of-fold exclusion is
+    # kept for the training rows (a fold model never sees its own
+    # members' labels); validation rows use the registered-style
+    # full model applied inductively, which is leak-free for the
+    # val window by construction (val-window labels are not in the
+    # train-window graph's supervision at all).
+    members, txns, samples = load_samples(data_dir)
+    cut = val_cut(t["day"] for t in txns)
+    member_records = list(members.values())
+    g_full = FraudGraph.from_records(member_records, txns)
+    g_train = FraudGraph.from_records(
+        member_records, [t for t in txns if t["day"] < cut])
+    gnn, gnn_auc = train_gnn(g_train, epochs=epochs, verbose=verbose)
+    member_emb = out_of_fold_embeddings(g_train, epochs=max(3, epochs // 2),
+                                        verbose=verbose, embed_graph=g_full)
+    val_emb = inductive_embeddings(gnn, g_full)
 
-    _, _, samples = load_samples(data_dir)
     fusion, fusion_auc, val_probs, val_labels, val_arrays, val_arch = \
-        train_fusion(samples, member_emb, epochs=epochs, verbose=verbose)
+        train_fusion(samples, member_emb, epochs=epochs, verbose=verbose,
+                     val_emb=val_emb)
 
     mcmc = ThresholdMCMC()
     cal = mcmc.sample(val_probs, val_labels)
@@ -274,7 +330,11 @@ def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
                "per_archetype_recall": arch_recall,
                "min_archetype_recall": (round(min(arch_vals), 4)
                                         if arch_vals else None),
-               "train_seconds": round(time.time() - t0, 1)}
+               "train_seconds": round(time.time() - t0, 1),
+               # Wave 27: GNN tower trained on the train window only and
+               # applied inductively (serve-consistent, leak-free) —
+               # see docs/ML-V7.md.
+               "gnn_embedding_mode": "train-window-inductive"}
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         torch.save(fusion.state_dict(), tmp / "fraudfusion.pt")

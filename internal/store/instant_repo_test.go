@@ -206,3 +206,47 @@ func TestInstantRepoIdempotencyKeyUnique(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestInstantRepoDeviceCapture(t *testing.T) {
+	repo, tenant := openInstantRepo(t)
+	ctx := context.Background()
+
+	// Initiation WITH the optional client device id (Wave 26, 0042).
+	rec := instantRec(tenant, tenant+"-ref-dev", "key-dev")
+	rec.Topup.DeviceID = "dev-client-7"
+	if err := repo.Save(ctx, rec); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := repo.GetByReference(ctx, tenant, tenant+"-ref-dev")
+	if err != nil || !found || got.Topup.DeviceID != "dev-client-7" {
+		t.Fatalf("captured device = %+v, %v, %v", got, found, err)
+	}
+
+	// The settle write-through carries the device id from the in-memory
+	// top-up, but even a device-less re-save must never clear the stored
+	// capture (first-write-wins at the DB level).
+	at := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	settled := rec
+	settled.Topup.DeviceID = ""
+	settled.Topup.Status = contribution.InstantConfirmed
+	settled.Topup.SettledAt = &at
+	settled.EventID = "evt-dev"
+	if err := repo.Save(ctx, settled); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err = repo.GetByReference(ctx, tenant, tenant+"-ref-dev")
+	if err != nil || !found || got.Topup.DeviceID != "dev-client-7" {
+		t.Fatalf("device capture clobbered by settle = %+v, %v, %v", got, found, err)
+	}
+
+	// Backfill-compat: rows without a device id read back NULL ('') —
+	// the fail-open contract (pre-Wave-26 rows and clients that omit it).
+	plain := instantRec(tenant, tenant+"-ref-nodev", "key-nodev")
+	if err := repo.Save(ctx, plain); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err = repo.GetByReference(ctx, tenant, tenant+"-ref-nodev")
+	if err != nil || !found || got.Topup.DeviceID != "" {
+		t.Fatalf("device-less row = %+v, %v, %v", got, found, err)
+	}
+}

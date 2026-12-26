@@ -281,6 +281,16 @@ paths:
         - { name: X-Approver-1, in: header, required: true, schema: { type: string } }
         - { name: X-Approver-2, in: header, required: true, schema: { type: string } }
       responses: { '200': { description: Export }, '403': { description: Dual control required } }
+  /v1/audit/reindex:
+    post:
+      summary: Repair the OpenSearch search projection from the authoritative WORM chain (staff-only). Walks the durable audit_event table in batches and re-bulk-indexes documents missing from the index; idempotent by event id. Reports tenants/scanned/indexed/already_present counts.
+      tags: [Statements & Reporting]
+      responses:
+        '200': { description: 'Reindex report: {tenants, scanned, indexed, already_present}' }
+        '401': { description: Bearer token required (strict mode) }
+        '403': { description: Staff role required }
+        '502': { description: OpenSearch round-trip failed mid-pass (chain unaffected) }
+        '503': { description: OPENSEARCH_UNCONFIGURED — OPENSEARCH_URL unset/unreachable; the durable chain stays authoritative (fail-soft) }
   /v1/claims:
     post:
       summary: Benefit application (lump sum, programmed withdrawal, annuity handoff, invalidity, death)
@@ -2116,6 +2126,27 @@ paths:
       tags: [Jobs]
       responses: { '200': { description: "{job, started_at, summary} with mode/status/accounts_compared/matched/divergences (+compliance_case_id on divergence)" }, '403': { description: Staff role required }, '500': { description: Journal fetch failed (PARITY_FETCH_FAILED) or compliance-case open failed (COMPLIANCE_CASE_FAILED) } }
   # --- end Wave 16 Track C: TigerBeetle replay parity ---
+  # --- Wave 27: TigerBeetle dual-control evidence export (AC-05) ---
+  /v1/jobs/tb-evidence-export/request:
+    post:
+      summary: "AC-05 dual-control-export: open a PENDING TigerBeetle evidence-export request {reason} (mandatory audited intent). The requester identity comes from verified claims; production of the export bundle requires a SECOND distinct staff approver (maker-checker, mirroring ISPO waivers / migration merges / Mojaloop payouts). Request recorded on the WORM audit chain (tb_evidence_export.request); durable via engine snapshots (survives restart)"
+      tags: [Jobs]
+      responses: { '201': { description: "{export_request} status PENDING {id, reason, requested_by, requested_at}" }, '400': { description: BAD_JSON / reason required }, '403': { description: Staff role required }, '503': { description: TB_EXPORT_UNCONFIGURED } }
+  /v1/jobs/tb-evidence-export/{id}/approve:
+    post:
+      summary: "AC-05 dual-control-export: approve a PENDING export request. DUAL CONTROL: approver must be a distinct staff identity from the requester — same actor is 422 DUAL_CONTROL_VIOLATION (audited as tb_evidence_export.approve_denied, state unchanged). On approval the bundle is produced under TB_EXPORT_DIR/<tenant>/<id>/: tb-gate-evidence.json (gate evidence copy), parity-report.json (live tbgate.LedgerParity run — a divergence is recorded honestly, never hidden), journal-export.jsonl.gz (journal replay payload in durable replay order, the scripts/backup-tb.sh artifact), manifest.json (files[]+sha256); the manifest sha256 is pinned on the request and the WORM audit (tb_evidence_export.approve). One export per request (re-approval 409); a build failure is 500 EXPORT_BUILD_FAILED and leaves the request PENDING"
+      tags: [Jobs]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{export_request} status EXPORTED with bundle {dir, files[]{name,sha256,bytes}, manifest_sha256, produced_at}" }, '403': { description: Staff role required }, '404': { description: Request not found }, '409': { description: Already EXPORTED }, '422': { description: DUAL_CONTROL_VIOLATION — approver equals requester }, '500': { description: EXPORT_BUILD_FAILED }, '503': { description: TB_EXPORT_UNCONFIGURED } }
+  /v1/jobs/tb-evidence-export/{id}:
+    get:
+      summary: "AC-05 dual-control-export: status of one evidence-export request {id, status PENDING|EXPORTED, requested_by/requested_at, approved_by/approved_at, bundle} — 404 when unknown"
+      tags: [Jobs]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{export_request}" }, '403': { description: Staff role required }, '404': { description: Request not found }, '503': { description: TB_EXPORT_UNCONFIGURED } }
+  # --- end Wave 27: TigerBeetle dual-control evidence export (AC-05) ---
   # --- Wave 18: Mojaloop DFSP connector (docs/MOJALOOP.md) ---
   /v1/mojaloop/parties/{idType}/{id}:
     get:

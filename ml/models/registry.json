@@ -344,12 +344,86 @@
           },
           "registered_at": 1798300661,
           "tracking": "file"
+        },
+        {
+          "version": 7,
+          "path": "/mnt/agents/output/PFAEngine/ml/models/fraudfusion/v7",
+          "metrics": {
+            "gnn_val_auc": 0.2952,
+            "fusion_val_auc": 0.9836,
+            "mcmc_threshold": 0.3285,
+            "cost_threshold": 0.002,
+            "chosen_threshold": 0.3285,
+            "threshold_policy": "max(mcmc_threshold, cost_threshold)",
+            "precision": 0.3604,
+            "recall": 0.9202,
+            "per_archetype_recall": {
+              "A1": {
+                "support": 47,
+                "recall": 0.7234,
+                "wilson95": [
+                  0.5824,
+                  0.8306
+                ]
+              },
+              "A2": {
+                "support": 51,
+                "recall": 0.9804,
+                "wilson95": [
+                  0.897,
+                  0.9965
+                ]
+              },
+              "A3": {
+                "support": 30,
+                "recall": 1.0,
+                "wilson95": [
+                  0.8865,
+                  1.0
+                ]
+              },
+              "A4": {
+                "support": 30,
+                "recall": 1.0,
+                "wilson95": [
+                  0.8865,
+                  1.0
+                ]
+              },
+              "A5": {
+                "support": 30,
+                "recall": 0.9667,
+                "wilson95": [
+                  0.8333,
+                  0.9941
+                ]
+              }
+            },
+            "min_archetype_recall": 0.7234,
+            "train_seconds": 23.5,
+            "gnn_embedding_mode": "train-window-inductive",
+            "adversarial_evasion_rate": 0.5234
+          },
+          "meta": {
+            "data_source": "synthetic",
+            "dataset": "293c6a27bee1864ed60d7e11702f7bd038a4b53a6355857469cf93eb7c632fa1",
+            "evasion_by_archetype": {
+              "A1": 0.6111,
+              "A2": 0.2,
+              "A3": 0.7059,
+              "A4": 0.9667,
+              "A5": 0.3889,
+              "overall": 0.5234
+            }
+          },
+          "registered_at": 1798308386,
+          "tracking": "file"
         }
       ],
       "stages": {
         "champion": 4,
         "archived": 3,
-        "challenger": 6
+        "challenger": 7
       }
     }
   }

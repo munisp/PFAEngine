@@ -1,5 +1,5 @@
 {
-  "generated_at": 1798304285,
+  "generated_at": 1798308478,
   "dataset": {
     "members": 800,
     "months": 10,
@@ -71,65 +71,65 @@
     }
   },
   "challenger": {
-    "version": "fraudfusion:v6",
-    "threshold": 0.22437455858606395,
+    "version": "fraudfusion:v7",
+    "threshold": 0.3284652521036939,
     "tab_dim": 33,
     "gnn_artifact": true,
-    "val_auc_cold": 0.9803,
-    "val_auc_live": 0.9806,
+    "val_auc_cold": 0.9799,
+    "val_auc_live": 0.9799,
     "cold": {
       "a5_recall": 0.6944,
-      "a5_ring_recall": 0.5455,
+      "a5_ring_recall": 0.5,
       "a5_ring_support": 22,
-      "h9_fp_rate": 0.5068,
+      "h9_fp_rate": 0.4054,
       "h9_support": 148
     },
     "live": {
-      "a5_recall": 0.75,
-      "a5_ring_recall": 0.5909,
+      "a5_recall": 0.6944,
+      "a5_ring_recall": 0.5,
       "a5_ring_support": 22,
-      "h9_fp_rate": 0.5338,
+      "h9_fp_rate": 0.3986,
       "h9_support": 148
     },
     "val_archetype_stats_live": {
       "A1": {
         "support": 43,
-        "recall": 0.7209,
+        "recall": 0.6512,
         "wilson95": [
-          0.5731,
-          0.8325
+          0.5017,
+          0.7758
         ]
       },
       "A2": {
         "support": 45,
-        "recall": 0.9111,
+        "recall": 0.8667,
         "wilson95": [
-          0.7927,
-          0.9649
+          0.7382,
+          0.9374
         ]
       },
       "A3": {
-        "support": 30,
-        "recall": 1.0,
-        "wilson95": [
-          0.8865,
-          1.0
-        ]
-      },
-      "A4": {
-        "support": 30,
-        "recall": 0.5667,
-        "wilson95": [
-          0.392,
-          0.7262
-        ]
-      },
-      "A5": {
         "support": 30,
         "recall": 0.7667,
         "wilson95": [
           0.5907,
           0.8821
+        ]
+      },
+      "A4": {
+        "support": 30,
+        "recall": 0.6333,
+        "wilson95": [
+          0.4551,
+          0.7813
+        ]
+      },
+      "A5": {
+        "support": 30,
+        "recall": 0.7333,
+        "wilson95": [
+          0.5555,
+          0.8582
         ]
       }
     }
@@ -137,8 +137,8 @@
   "gate": {
     "basis": "same-window-live-graph",
     "champion_window_auc": 0.9692,
-    "challenger_window_auc": 0.9806,
-    "auc_gain": 0.0114,
+    "challenger_window_auc": 0.9799,
+    "auc_gain": 0.0107,
     "min_gain": 0.005,
     "auc_ok": true,
     "archetype_gate": {
@@ -149,37 +149,37 @@
       "max_regression": 0.1,
       "compared": {
         "A1": {
-          "challenger_lb": 0.5731,
+          "challenger_lb": 0.5017,
           "champion_lb": 0.5252,
-          "delta": 0.0479,
+          "delta": -0.0235,
           "challenger_support": 43,
           "champion_support": 43
         },
         "A2": {
-          "challenger_lb": 0.7927,
+          "challenger_lb": 0.7382,
           "champion_lb": 0.3293,
-          "delta": 0.4634,
+          "delta": 0.4089,
           "challenger_support": 45,
           "champion_support": 45
         },
         "A3": {
-          "challenger_lb": 0.8865,
+          "challenger_lb": 0.5907,
           "champion_lb": 0.392,
-          "delta": 0.4945,
+          "delta": 0.1987,
           "challenger_support": 30,
           "champion_support": 30
         },
         "A4": {
-          "challenger_lb": 0.392,
+          "challenger_lb": 0.4551,
           "champion_lb": 0.392,
-          "delta": 0.0,
+          "delta": 0.0631,
           "challenger_support": 30,
           "champion_support": 30
         },
         "A5": {
-          "challenger_lb": 0.5907,
+          "challenger_lb": 0.5555,
           "champion_lb": 0.8333,
-          "delta": -0.2426,
+          "delta": -0.2778,
           "challenger_support": 30,
           "champion_support": 30
         }

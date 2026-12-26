@@ -27,6 +27,12 @@ type MicropensionWithdrawal struct {
 	DueAt       time.Time  `json:"due_at"`
 	PaidAt      *time.Time `json:"paid_at,omitempty"`
 	Breach      bool       `json:"breach"`
+	// DeviceID is the OPTIONAL opaque client device id captured at the
+	// withdrawal request (Wave 26, migration 0042) — the withdrawal leg
+	// is where A5 account-takeover strikes, so it is the member-facing
+	// money path that honestly carries device context. '' when the
+	// client omits it (fail-open; NULL on pre-Wave-26 rows).
+	DeviceID string `json:"device_id,omitempty"`
 }
 
 // MicropensionRepo persists contingent-withdrawal SLA rows in Postgres,
@@ -54,14 +60,14 @@ func (r *MicropensionRepo) SaveWithdrawal(ctx context.Context, w MicropensionWit
 	return r.db.WithTenant(ctx, w.TenantID, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO micropension_withdrawal
-				(id, tenant_id, person_id, amount_kobo, requested_at, due_at, paid_at, breach)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+				(id, tenant_id, person_id, amount_kobo, requested_at, due_at, paid_at, breach, device_id)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 			ON CONFLICT (id) DO UPDATE SET
 				paid_at = EXCLUDED.paid_at,
 				breach  = EXCLUDED.breach
 			WHERE micropension_withdrawal.paid_at IS NULL`,
 			w.ID, w.TenantID, w.PersonID, int64(w.Amount),
-			w.RequestedAt, w.DueAt, paidAt, w.Breach)
+			w.RequestedAt, w.DueAt, paidAt, w.Breach, nullString(w.DeviceID))
 		return err
 	})
 }
@@ -75,7 +81,8 @@ func (r *MicropensionRepo) LoadWithdrawals(ctx context.Context, tenantID string)
 	var out []MicropensionWithdrawal
 	err := r.db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `
-			SELECT id, tenant_id, person_id, amount_kobo, requested_at, due_at, paid_at, breach
+			SELECT id, tenant_id, person_id, amount_kobo, requested_at, due_at, paid_at, breach,
+				COALESCE(device_id,'')
 			FROM micropension_withdrawal WHERE tenant_id = $1
 			ORDER BY requested_at, id`, tenantID)
 		if err != nil {
@@ -87,7 +94,7 @@ func (r *MicropensionRepo) LoadWithdrawals(ctx context.Context, tenantID string)
 			var amount int64
 			var paidAt sql.NullTime
 			if err := rows.Scan(&w.ID, &w.TenantID, &w.PersonID, &amount,
-				&w.RequestedAt, &w.DueAt, &paidAt, &w.Breach); err != nil {
+				&w.RequestedAt, &w.DueAt, &paidAt, &w.Breach, &w.DeviceID); err != nil {
 				return err
 			}
 			w.Amount = money.Kobo(amount)

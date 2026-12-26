@@ -10,6 +10,7 @@ import (
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/store"
 )
@@ -56,6 +57,7 @@ func main() {
 	// GET /v1/audit/search prefers it. Without it the endpoint searches the
 	// in-memory projection. The WORM chain stays authoritative either way.
 	var indexer audit.Indexer
+	var osIndexer *audit.OSIndexer // concrete handle for the Wave 26 reindex route
 	if url := appx.Env("OPENSEARCH_URL", ""); url != "" {
 		osIdx := audit.NewOSIndexer(url)
 		if err := osIdx.EnsureIndex(context.Background()); err != nil {
@@ -65,6 +67,7 @@ func main() {
 		} else {
 			aud.AttachIndexer(osIdx)
 			indexer = osIdx
+			osIndexer = osIdx
 			log.Printf("audit: opensearch: write-through to %s index %s", url, osIdx.IndexName)
 		}
 	}
@@ -125,6 +128,20 @@ func main() {
 		}
 		appx.JSON(w, 200, map[string]any{"verified": true, "events": len(aud.Events())})
 	})
+
+	// Wave 26: OpenSearch repair path (staff, verified claims). The
+	// reindex route is the ONLY audit-svc route behind RequireAuth:
+	// legacy routes keep the edge-trust posture (the api-gateway strips
+	// and rewrites identity headers from verified tokens; direct
+	// unauthenticated access is dev-profile only). Strict mode without a
+	// bearer token answers 401; AUTH_DEV_MODE reifies the dev headers.
+	devMode := httpsrv.DevModeEnabled()
+	signingSecret, err := httpsrv.SecretFromEnv("SIGNING_SECRET", "dev-signing-secret-0123456789", devMode)
+	if err != nil {
+		log.Fatalf("audit: %v", err)
+	}
+	reindexAuth := httpsrv.RequireAuth(authn.NewVerifier(signingSecret), devMode, nil)
+	mux.Handle("POST /v1/audit/reindex", reindexAuth(reindexHandler(aud, osIndexer)))
 
 	mux.HandleFunc("POST /v1/audit/export", func(w http.ResponseWriter, r *http.Request) {
 		var in struct{ Approver1, Approver2 string }

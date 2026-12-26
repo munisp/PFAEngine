@@ -24,14 +24,38 @@ EXTRACTION_SQL = {
     # schema stores no channel/geo on contributions (collected via employer
     # remittance files) — those feature columns are NULL in production
     # extraction and the encoder treats them as the "unknown" bucket.
+    #
+    # Wave 26 (docs/ML-A5-H9.md §6, migration 0042): the extract now
+    # carries device_id — NULL on the employer-remittance contribution
+    # stream (no device context exists there, honestly), and the OPTIONAL
+    # client-supplied opaque id on the MEMBER-FACING money paths: instant
+    # rail top-ups (instant_topup) and micropension contingent
+    # withdrawals (micropension_withdrawal). The graph context index
+    # (pfa_ml.graph_index) builds member<->device edges from the non-NULL
+    # rows; NULL rows stay member-only, exactly like channel/state.
     "transactions": """
         SELECT id AS txn_id, rsa_pin AS member_id, 'contribution' AS kind,
                gross_kobo AS amount_kobo, NULL::text AS channel,
-               NULL::text AS state,
+               NULL::text AS state, NULL::text AS device_id,
                EXTRACT(EPOCH FROM created_at)::bigint AS ts
         FROM contribution
         WHERE tenant_id = %(tenant)s
-        ORDER BY created_at
+        UNION ALL
+        SELECT reference AS txn_id, member_id, 'instant_topup' AS kind,
+               amount_kobo, rail AS channel, NULL::text AS state,
+               device_id,
+               EXTRACT(EPOCH FROM created_at)::bigint AS ts
+        FROM instant_topup
+        WHERE tenant_id = %(tenant)s
+        UNION ALL
+        SELECT id AS txn_id, person_id AS member_id,
+               'withdrawal' AS kind,
+               amount_kobo, NULL::text AS channel, NULL::text AS state,
+               device_id,
+               EXTRACT(EPOCH FROM requested_at)::bigint AS ts
+        FROM micropension_withdrawal
+        WHERE tenant_id = %(tenant)s
+        ORDER BY ts
     """,
     "members": """
         SELECT a.id AS member_id, a.pin AS rsa_pin, a.fund_id, a.status

@@ -74,6 +74,12 @@ type InstantTopup struct {
 	// on FAILED.
 	SettledAt     *time.Time `json:"settled_at,omitempty"`
 	FailureReason string     `json:"failure_reason,omitempty"`
+	// DeviceID is the OPTIONAL opaque client-generated device identifier
+	// captured at initiation (Wave 26, migration 0042): the member-facing
+	// rails are where device context honestly exists (unlike employer
+	// remittance files — docs/ML-A5-H9.md §6). '' when the client omits
+	// it (fail-open capture; never required, never PII-derived).
+	DeviceID string `json:"device_id,omitempty"`
 }
 
 // InstantRecord is one durable instant_topup row (Wave 11 Track A,

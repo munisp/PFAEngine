@@ -12,13 +12,15 @@ incrementally at serving time:
 Data sources (same origin the tabular/sequence features come from):
   * synthetic mode: the same generation window — members.jsonl /
     transactions.jsonl under the synth/lake dir (from_data_dir).
-  * PG mode: the lakehouse parquet written by pfa_ml.extract from the
-    contribution / rsa_account (member) tables. NOTE: the current
-    production contribution extract carries NO device_id (contributions
-    arrive via employer remittance files — see extract.EXTRACTION_SQL),
-    so PG-mode graph context has member (+fund) nodes only until device
-    capture lands; device-sharing edges then come from /score traffic
-    itself (every scored txn is observed into the index).
+  * PG mode: the lakehouse parquet written by pfa_ml.extract. Since
+    Wave 26 (migration 0042) the extract CARRIES a device_id column:
+    NULL on the employer-remittance contribution stream (no device
+    context exists there, honestly) and the OPTIONAL client-supplied
+    opaque id on the member-facing money paths (instant rail top-ups,
+    micropension withdrawals). Edges form only from non-NULL rows;
+    pre-Wave-26 rows and fail-open captures stay member-only, and
+    device-sharing edges also accrue from /score traffic itself (every
+    scored txn is observed into the index).
 
 Cold-start honesty: a member/device with no observed history yields the
 genuine zero embedding (member_embedding returns zeros and reports
@@ -104,9 +106,11 @@ class GraphContextIndex:
 
         Synthetic window: members.jsonl + transactions.jsonl.
         Lakehouse (PG extract): members.parquet + transactions.parquet
-        (contribution/benefit tables via pfa_ml.extract — currently no
-        device_id column, so only member nodes are loaded; device edges
-        arrive via observe_txn at /score time).
+        (via pfa_ml.extract — since Wave 26 the transactions parquet
+        carries a device_id column that is NULL on the remittance stream
+        and set on member-facing captures; older parquets may lack the
+        column entirely, in which case only member nodes load and device
+        edges arrive via observe_txn at /score time).
         """
         data_dir = Path(data_dir)
         idx = cls()

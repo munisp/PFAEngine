@@ -267,9 +267,38 @@ A5-ring surface is now a MODEL problem, not a serving one.
 
 ### Remaining work
 
-- PG device capture: contributions/benefits carry no `device_id` today;
-  until they do, production device-sharing edges accrue only from
-  /score traffic (documented above).
+- ~~PG device capture~~ **LANDED (Wave 26 follow-up, migration
+  0042_device_capture.sql).** The employer-remittance contribution
+  stream honestly still carries no device context — but the
+  MEMBER-FACING money paths now capture the OPTIONAL opaque client
+  device id: instant rail top-ups (`instant_topup.device_id`),
+  micropension contingent withdrawals (`micropension_withdrawal.device_id`),
+  and the `member_device` first-seen registry (first_seen is the
+  device-tenure anchor, monotonic LEAST at the DB level). Capture is
+  FAIL-OPEN by contract: the client supplies `X-Device-ID` (preferred)
+  or the `device_id` body field; a missing id is never an error and
+  never creates a row (pre-Wave-26 rows stay NULL — the encoder's
+  "unknown" bucket). PRIVACY STANCE (NDPA): the id is an opaque
+  client-generated token — never derived from hardware ids/IMEI/phone
+  or any other PII; only the capture FACT (`device_captured: bool`)
+  lands in the audit chain, never the raw id. Autopay debits are
+  server-side scheduled runs (no client request exists at debit time),
+  so the member-device edge is recorded at plan registration instead of
+  on `autopay_run`. The lakehouse extract
+  (`pfa_ml.extract.EXTRACTION_SQL`) now UNIONs the member-facing
+  streams into `transactions.parquet` with `device_id` (NULL on the
+  remittance stream), so `graph_index.from_data_dir` builds real
+  member<->device edges from PG data when present; older parquets
+  without the column still load member-only (backfill-compat, tested in
+  `ml/tests/test_extract.py` + `test_graph_index.py`). One honest ID
+  caveat: `instant_topup.member_id` is the person id while the members
+  parquet keys on `rsa_account.id` — edges form where the ids align.
+- Nightly re-embedding job: the serving index supports it
+  (`embeddings()` is cached and invalidated on change); wiring a
+  scheduled snapshot+embed publication is the ops follow-up.
+- If a future challenger is to beat v4 on A5 honestly, it must raise
+  A5's Wilson LB WITHOUT v4's H9 false-positive strategy — the
+  `h9_fp_rate` surface in `graph_context_eval.json` is the check.
 - Nightly re-embedding job: the serving index supports it
   (`embeddings()` is cached and invalidated on change); wiring a
   scheduled snapshot+embed publication is the ops follow-up.

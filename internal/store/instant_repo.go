@@ -39,7 +39,7 @@ func (r *InstantRepo) nilDB() bool { return r == nil || r.db == nil }
 const instantCols = `tenant_id, reference, member_id, rail,
 	COALESCE(session_id,''), amount_kobo, status, efcc_reportable,
 	idempotency_key, COALESCE(event_id,''), COALESCE(reason,''),
-	settled_at, created_at`
+	settled_at, created_at, COALESCE(device_id,'')`
 
 // scanInstant scans one instant_topup row into an InstantRecord.
 func scanInstant(row interface{ Scan(...any) error }) (contribution.InstantRecord, error) {
@@ -50,7 +50,7 @@ func scanInstant(row interface{ Scan(...any) error }) (contribution.InstantRecor
 	err := row.Scan(&rec.Topup.TenantID, &rec.Topup.Reference, &rec.Topup.MemberID,
 		&rec.Topup.Rail, &rec.SessionID, &amount, &status, &rec.Topup.EFCCReportable,
 		&rec.IdempotencyKey, &rec.EventID, &rec.Topup.FailureReason,
-		&settledAt, &rec.Topup.InitiatedAt)
+		&settledAt, &rec.Topup.InitiatedAt, &rec.Topup.DeviceID)
 	if err != nil {
 		return contribution.InstantRecord{}, err
 	}
@@ -80,20 +80,22 @@ func (r *InstantRepo) Save(ctx context.Context, rec contribution.InstantRecord) 
 			INSERT INTO instant_topup
 				(tenant_id, reference, member_id, rail, session_id, amount_kobo,
 				 status, efcc_reportable, idempotency_key, event_id, reason,
-				 settled_at, created_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+				 settled_at, created_at, device_id)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 			ON CONFLICT (tenant_id, reference) DO UPDATE SET
 				status       = EXCLUDED.status,
 				event_id     = COALESCE(EXCLUDED.event_id, instant_topup.event_id),
 				reason       = EXCLUDED.reason,
 				settled_at   = EXCLUDED.settled_at,
+				device_id    = COALESCE(instant_topup.device_id, EXCLUDED.device_id),
 				updated_at   = now()
 			WHERE instant_topup.status = 'PENDING'`,
 			rec.Topup.TenantID, rec.Topup.Reference, rec.Topup.MemberID,
 			rec.Topup.Rail, nullString(rec.SessionID), int64(rec.Topup.Amount),
 			string(rec.Topup.Status), rec.Topup.EFCCReportable, rec.IdempotencyKey,
 			nullString(rec.EventID), nullString(rec.Topup.FailureReason),
-			nullTimePtr(rec.Topup.SettledAt), rec.Topup.InitiatedAt)
+			nullTimePtr(rec.Topup.SettledAt), rec.Topup.InitiatedAt,
+			nullString(rec.Topup.DeviceID))
 		return err
 	})
 }
