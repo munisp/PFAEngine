@@ -22,11 +22,11 @@ import (
 // tigerbeetle-go's tb.Client satisfies it (verified at compile time
 // below); tests use FakeClient.
 //
-// Result-code contract (TigerBeetle semantics): CreateAccounts /
-// CreateTransfers return a result row ONLY for events that did not
-// apply cleanly — an empty slice means everything was created.
-// "Already exists" is reported as AccountExists / TransferExists and
-// the Engine treats exactly those codes as idempotent success.
+// Result-code contract (tigerbeetle-go v0.17.0 semantics): CreateAccounts /
+// CreateTransfers return one result row PER EVENT, in submission order —
+// AccountCreated / TransferCreated mark clean applies (with the cluster
+// timestamp), AccountExists / TransferExists mark idempotent replays,
+// and any other code is a rejection the Engine treats as an error.
 type Client interface {
 	CreateAccounts(accounts []tb.Account) ([]tb.CreateAccountResult, error)
 	CreateTransfers(transfers []tb.Transfer) ([]tb.CreateTransferResult, error)
@@ -77,8 +77,9 @@ func NewFromEnv() (Client, bool, error) {
 
 // ---- recording fake ---------------------------------------------------------
 
-// FakeClient is an in-memory Client that reproduces TigerBeetle's
-// result-code semantics closely enough to test the Engine: duplicate
+// FakeClient is an in-memory Client that reproduces the v0.17.0
+// result-code contract closely enough to test the Engine: one result row
+// per event (AccountCreated / TransferCreated for clean applies), duplicate
 // account ids answer AccountExists, duplicate transfer ids answer
 // TransferExists (with identical content — a same-id/different-content
 // resubmission answers TransferExistsWithDifferentAmount), lookups see
@@ -125,6 +126,8 @@ func (f *FakeClient) CreateAccounts(accounts []tb.Account) ([]tb.CreateAccountRe
 			continue
 		}
 		f.Accounts[key] = a
+		// v0.17.0: one result row per event, Created on clean apply.
+		results = append(results, tb.CreateAccountResult{Status: tb.AccountCreated})
 	}
 	return results, nil
 }
@@ -139,26 +142,28 @@ func (f *FakeClient) CreateTransfers(transfers []tb.Transfer) ([]tb.CreateTransf
 	// Linked-chain atomicity: validate every event first; any hard
 	// failure (unknown account) fails the whole batch the way a linked
 	// chain does. Duplicates (TransferExists) are idempotent no-ops.
-	var results []tb.CreateTransferResult
+	// v0.17.0: one result row per event, in submission order.
+	results := make([]tb.CreateTransferResult, len(transfers))
 	hardFail := false
-	for _, t := range transfers {
+	for i, t := range transfers {
 		key := t.ID.Bytes()
+		results[i].Status = tb.TransferCreated
 		if prev, ok := f.Transfers[key]; ok {
 			if prev.Amount != t.Amount {
-				results = append(results, tb.CreateTransferResult{Status: tb.TransferExistsWithDifferentAmount})
+				results[i].Status = tb.TransferExistsWithDifferentAmount
 				hardFail = true
 			} else {
-				results = append(results, tb.CreateTransferResult{Status: tb.TransferExists})
+				results[i].Status = tb.TransferExists
 			}
 			continue
 		}
 		if _, ok := f.Accounts[t.DebitAccountID.Bytes()]; !ok {
-			results = append(results, tb.CreateTransferResult{Status: tb.TransferDebitAccountNotFound})
+			results[i].Status = tb.TransferDebitAccountNotFound
 			hardFail = true
 			continue
 		}
 		if _, ok := f.Accounts[t.CreditAccountID.Bytes()]; !ok {
-			results = append(results, tb.CreateTransferResult{Status: tb.TransferCreditAccountNotFound})
+			results[i].Status = tb.TransferCreditAccountNotFound
 			hardFail = true
 			continue
 		}

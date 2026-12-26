@@ -11,6 +11,7 @@ package stream
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"strconv"
@@ -97,6 +98,14 @@ func (p *Publisher) writerFor(topic string) *kafka.Writer {
 		BatchTimeout: p.batchTimeout,
 		Compression:  kafka.Lz4, // cheap CPU, big win on JSON envelopes
 		RequiredAcks: p.requiredAcks,
+		// kafka-go defaults AllowAutoTopicCreation=false, which made every
+		// first publish to a not-yet-existing topic fail with
+		// UnknownTopicOrPartition even on brokers with
+		// auto.create.topics.enable=true (the dev compose default) — the
+		// BusAdapter would then silently drop events (fail-soft). Allow the
+		// broker to auto-create; hardened prod brokers that pre-create
+		// topics and disable auto-creation are unaffected by this flag.
+		AllowAutoTopicCreation: true,
 	}
 	p.writers[topic] = w
 	return w
@@ -114,10 +123,26 @@ func (p *Publisher) Publish(ctx context.Context, e events.Envelope) error {
 	if err != nil {
 		return err
 	}
-	return p.writerFor(e.Topic).WriteMessages(ctx, kafka.Message{
+	msg := kafka.Message{
 		Key:   []byte(e.TenantID + ":" + e.AggregateID),
 		Value: body,
-	})
+	}
+	err = p.writerFor(e.Topic).WriteMessages(ctx, msg)
+	// Live-found (Wave verify): on brokers with auto.create.topics.enable
+	// the FIRST publish to a not-yet-existing topic races asynchronous
+	// topic creation and comes back UnknownTopicOrPartition even though
+	// the topic is created a moment later. Retry once after a short wait
+	// — bounded by ctx (BusAdapter caps the wait at 5s, and a hardened
+	// broker without auto-creation just fails twice, same as before).
+	if errors.Is(err, kafka.UnknownTopicOrPartition) {
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(500 * time.Millisecond):
+		}
+		err = p.writerFor(e.Topic).WriteMessages(ctx, msg)
+	}
+	return err
 }
 
 func (p *Publisher) Close() {
@@ -154,6 +179,14 @@ func Subscribe(ctx context.Context, brokersCSV, topic, group string, handle func
 		GroupID:  groupID(group, topic),
 		MinBytes: 1, MaxBytes: 10 << 20,
 		CommitInterval: time.Second,
+		// Live-found (Wave verify): when the consumer group joins before
+		// the topic exists (dev auto-create, or a topic provisioned after
+		// the service boots), the member is assigned ZERO partitions and
+		// starves silently until the next rebalance — which never comes on
+		// its own. Watching for partition changes (incl. 0->1 when the
+		// topic is auto-created) triggers that rebalance; interval
+		// defaults to 5s.
+		WatchPartitionChanges: true,
 	})
 	go func() {
 		defer r.Close()

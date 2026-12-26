@@ -1,0 +1,147 @@
+# OpenSearch — Live Verification
+
+Date: 2026-12-27. This documents the first live run of OpenSearch against
+PFAEngine code: what exists, what was verified end-to-end, live-found bugs
+and their fixes, and honest gaps.
+
+## TL;DR
+
+- **Before this exercise no Go or Python code referenced OpenSearch at
+  all** — the tuning pack (Wave 17) and the compose service existed, but
+  nothing wrote to or queried the node. That was the honest finding.
+- Minimal wiring now exists in the **audit service** (the workload the
+  tuning file sizes for: "log/audit search"): `internal/audit/opensearch.go`
+  is a fail-soft write-through `Indexer` (same convention as the Wave-6
+  `Repo` write-through), and `GET /v1/audit/search` prefers OpenSearch when
+  `OPENSEARCH_URL` is set, falling back to the in-memory projection scan
+  otherwise. Verified live end-to-end.
+
+## Environment
+
+| Item | Value |
+|---|---|
+| OpenSearch | 2.19.1 (`linux-x64` tar, artifacts.opensearch.org; Lucene 9.12.1) |
+| JDK | Sandbox has OpenJDK 17.0.20. OpenSearch 2.19.1 **defaults to its bundled Adoptium JDK 21.0.6** and also boots green on the sandbox JDK 17 (`OPENSEARCH_JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64`) — both verified live; data dir shared across the switch. |
+| Layout | single node, `discovery.type: single-node`, loopback only |
+| Security | `plugins.security.disabled: true` (dev route per tuning file; matches compose `DISABLE_SECURITY_PLUGIN=true`) |
+| Heap | `-Xms1g -Xmx1g` via `OPENSEARCH_JAVA_OPTS` (compose dev profile uses 512m; the 16g in `opensearch-jvm.options` is the documented 32 GB-node example, not applicable here) |
+
+## Tuning-file keys: live parse check
+
+`deploy/tuning/opensearch.yml` carries three active keys; all three were
+applied verbatim to `config/opensearch.yml` and the node booted and
+reached green with them:
+
+```
+discovery.type: single-node          # booted green, 1 node, no quorum
+indices.memory.index_buffer_size: 10%  # confirmed in _cluster/settings defaults
+indices.queries.cache.size: 10%        # confirmed in _cluster/settings defaults
+```
+
+Everything else in the file is comments/templates. The file's own claim
+that `index.refresh_interval` cannot be set cluster-wide was honoured: it
+is applied per-index by `EnsureIndex` (see mapping below) and confirmed in
+`_settings`. **No tuning key broke boot — zero config bugs found.**
+
+## Index contract (code-owned, auto-created)
+
+`EnsureIndex` (HEAD → PUT on 404) creates `audit-events` — the name
+matches the tuning file's `audit-*` template guidance:
+
+```json
+{
+  "settings": {"index.refresh_interval": "30s", "number_of_shards": 1, "number_of_replicas": 0},
+  "mappings": {"properties": {
+    "seq": "long", "tenant_id": "keyword",
+    "actor":  "text(analyzer=simple) + .keyword",
+    "action": "text(analyzer=simple) + .keyword",
+    "entity_type": "keyword", "entity_id": "keyword",
+    "before": {"type": "object", "enabled": false},
+    "after":  {"type": "object", "enabled": false},
+    "search_text": "text(analyzer=simple)",
+    "consent_ref": "keyword", "kyc_ref": "keyword",
+    "at": "date", "prev_hash": "keyword", "hash": "keyword" }}
+}
+```
+
+The document body is the WORM `audit.Event` plus a denormalized
+`search_text` field (recursive leaf-flatten of before/after; kobo
+literals preserved via `json.Number`). Doc ID `{tenant_id}-{seq}` makes
+re-indexing idempotent.
+
+## Live-found bugs (fixed in this change)
+
+1. **No OpenSearch client existed anywhere** → added
+   `internal/audit/opensearch.go` + wiring in `cmd/audit/main.go` +
+   `GET /v1/audit/search`.
+2. **`action` as pure keyword made search useless**: `multi_match` over a
+   keyword field is exact-term-only, so `q=reassign` returned **0 hits**
+   against `case.reassign` (caught in the first live transcript).
+3. **Standard analyzer keeps dotted tokens whole**: even as text,
+   `case.reassign` tokenizes as ONE `<ALPHANUM>` token (hostname rule) —
+   verified via `_analyze`. Fixed with `analyzer: simple` on
+   actor/action/search_text (splits on non-letters).
+4. **`flat_object` text search is broken on 2.19.1** for this use: single
+   token `match` on `after.note` returned 0 hits; `_analyze` on the
+   subfield 500s with `NullPointerException` ("analyzer is null"). Only
+   full-string `match`, `wildcard` and `term` queries worked. Replaced
+   with stored-but-not-indexed objects + denormalized `search_text`.
+5. **`audit.OnError` was only wired when `DATABASE_URL` was set**, so
+   in-memory dev mode would have silently dropped index write failures.
+   `cmd/audit/main.go` now wires the logger unconditionally.
+
+## Transcript (live, this sandbox)
+
+```
+# write path (real service route, tenant header)
+POST :8090/v1/audit/events  X-Tenant-ID: tenant-a
+  {"actor":"ops-agent-1","action":"case.reassign","entity_type":"case",
+   "entity_id":"C-101","after":{"assignee":"agent-1","note":"sla breach escalation"}}
+→ 201 {"seq":1,...,"hash":"88259ec1..."}      # chain + index write-through
+
+# query path
+GET :8090/v1/audit/search?q=reassign   → {"engine":"opensearch","count":3, [C-101,C-102,C-103]}
+GET :8090/v1/audit/search?q=sla        → {"engine":"opensearch","count":3}   # payload leaf search
+GET :8090/v1/audit/search?q=M-77       → {"engine":"opensearch","count":1}   # keyword entity_id
+GET :8090/v1/audit/search?q=case (tenant-b) → {"engine":"opensearch","count":1,[C-999]}  # tenant isolation
+POST :8090/v1/audit/verify → {"verified":true,"events":5}
+
+# fail-soft, verified live with OpenSearch KILLED:
+GET .../search?q=reassign → {"engine":"projection","count":3}   # logged fallback
+POST .../events           → 201 seq=6                            # hot path unaffected
+# recovery: engine returns to opensearch; the seq=6 doc written during the
+# outage is NOT in the index (see Gaps — no reindex yet). Chain verify
+# after a 2000-event load: {"verified":true,"events":2000}.
+```
+
+## Throughput sample (this sandbox, 1 GB heap, single node)
+
+| Path | Result |
+|---|---|
+| Service write path (`POST /v1/audit/events`, 20 concurrent, 2000 events: hash chain + projection + synchronous index write-through) | **399 docs/s**, 2000/2000 ok, chain verified |
+| Direct `_bulk` API, batch=100 | **14,403 docs/s** (2000 docs) |
+| Direct `_bulk` API, batch=1000 | **37,491 docs/s** (2000 docs) |
+
+The gap is expected: the hot path does one synchronous HTTP `_doc` PUT per
+event. A bulk/flush indexer (or the index template's 30s refresh absorbing
+bursts) is the documented scaling lever if audit ingest ever outgrows the
+direct path; the durable chain stays authoritative regardless.
+
+## Gaps (honest)
+
+- **Single node, security disabled** — dev profile only. Prod needs the
+  security plugin + TLS and must not expose 9200 to the app network
+  (tuning file says this; not done here).
+- **No reindex/replay**: events written during an OpenSearch outage stay
+  out of the index (verified live: `tenant-a-6` absent after recovery).
+  The durable chain (Postgres `audit_event`, or the in-memory projection
+  in dev) is authoritative; a reindex-from-chain tool is future work.
+- **No ISM/rollover**: one `audit-events` index; the tuning file's
+  ISM/force-merge guidance for daily `audit-*` indices is not implemented.
+- **Write-through is synchronous** on the audit hot path (bounded by a 5s
+  client timeout; failures degrade via `OnError`, never fail the append).
+- **`top_queries-*` system index** (query-insights plugin) booted with 1
+  replica on a single node → yellow until `number_of_replicas: 0` was set
+  live. Not our tuning, but it is the only yellow-health surprise.
+- Search is `multi_match` over five fields; no date filters/pagination
+  beyond `limit` yet.

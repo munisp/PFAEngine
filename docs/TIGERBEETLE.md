@@ -106,3 +106,165 @@ toolchain and this repo builds on Go 1.23. If the module graph ever
 resolves `@latest`, build with `GOTOOLCHAIN=local` (and never bump the
 `go` directive for this). The pin is documented in
 `internal/tbledger/mapping.go`.
+
+## Live cluster verification (Wave 26)
+
+First-ever run of the TB path against a **real TigerBeetle cluster**
+(the `TB_ADDRESSES`-gated smoke test had never executed against a live
+cluster before this wave). Date: 2026-12-26 (UTC).
+
+### Versions and topology
+
+- TigerBeetle server **0.17.0** (`0.17.0+ac79031`, asset
+  `tigerbeetle-x86_64-linux.zip` from the GitHub 0.17.0 release; the
+  release notes pair it with `tigerbeetle-go@v0.17.0` — the pinned client
+  in `go.mod`; no sha256 checksum is published on the release page, noted
+  honestly). The release's `Oldest supported client version` is 0.16.4,
+  so our client choice is wire-correct.
+- Cluster: `replica_count=3` on localhost (`--addresses=3000,3001,3002`,
+  data files `/tmp/tb3-{0,1,2}.tigerbeetle`, cluster id 0), plus a
+  single-node cluster (`replica_count=1`, port 3000) for the smoke test.
+- **Sandbox constraint (material)**: this box has 4 GiB RAM and no swap.
+  Each 0.17.0 replica statically allocates ~1.3–1.4 GiB anonymous memory
+  even with minimized caches (`--experimental --development
+  --cache-grid=33MiB --cache-accounts=1MiB --cache-transfers=1MiB
+  --cache-transfers-pending=1MiB --memory-lsm-manifest=8MiB`; the
+  `--development` flag was needed to permit the small caches; the default
+  `memory_size_max` is a 1 GiB compile-time pool and is not
+  runtime-configurable). Three simultaneous replicas OOM (one was
+  OOM-killed at boot, `CONSTRAINT_NONE`), so all drills ran with **at most
+  2 of 3 replicas resident** — always quorum for `replica_count=3`, but
+  warm-standby failover could not be measured. `--development` relaxes
+  some safety checks; production drills must rerun on real hosts.
+
+### Live-found bugs (fixed this wave)
+
+1. **v0.17.0 result-code semantics** (`internal/tbledger/engine.go`,
+   `client.go`): tigerbeetle-go v0.17.0 returns **one result row per
+   event** with `AccountCreated`/`TransferCreated` for clean applies
+   (the pre-0.17 contract returned rows only for failures). The engine
+   treated `...Created` as a rejection, so **every** `OpenAccount`/`Post`
+   failed against a real cluster (`smoke: create account cash:
+   AccountCreated`). Fix: accept `AccountCreated`/`AccountExists` and
+   `TransferCreated`/`TransferExists`; FakeClient now mirrors the
+   one-row-per-event contract.
+2. **`GetAccountTransfers` limit** (`engine.go` `Journal`): `Limit: 8192`
+   exceeds the max transfers per reply message; the real client returns
+   `ErrTooMuchData` (`too much data was sent or requested in this
+   batch`). Fix: `Limit: 8189`.
+
+Both bugs were invisible to the in-memory fake and only surfaced against
+the live cluster — exactly what the gate is for.
+
+### Drill transcripts (summaries)
+
+**(a) Writes through tbledger (real client, 2-of-3 resident quorum).**
+`zzdrill basic` (temporary harness, since removed): opened
+cash/rsa/fee (first open 596 ms, idempotent re-opens ~0 ms), posted two
+entries (`drill-a1`: cash dr ₦100 → rsa cr ₦95 + fee cr ₦5; `drill-a2`:
+rsa dr ₦20 → cash cr ₦20), then read back cluster-native state:
+`balance cash=8000 rsa=7500 fee=500` (kobo), journal line counts
+3/2/1. **PASS.**
+
+**(b) Leader failover.** Write loop (~5 writes/s, ₦1 cash→rsa each).
+Primary identified as replica 0 by I/O deltas (`/proc/<pid>/io` —
+`transition_to_normal ... primary` log lines are block-buffered and lag).
+Killed primary (PID 8026) at 17:03:27.449Z after write #142; the
+tigerbeetle-go client **blocked the in-flight write instead of
+erroring** (no error surfaced at any point). Quorum reformed when
+replica 1 (empty data file) was started at 17:03:55.570Z; replica 1
+state-synced (logs show missed ops `op=49..145` replayed) and became
+**primary at view=4 (17:04:02.668Z)**; write #143 completed at
+17:04:05.546Z — **37.97 s total stall, of which ~28 s was the manual
+restart delay and ~10 s replica cold-boot + state sync + view change**.
+Zero failed writes, zero double-applies across 673 committed loop writes
+(final balances cash=75300/rsa=74800/fee=500 kobo reconcile exactly with
+the journal: 9500+500+673×100 dr vs 2000 cr on cash). Warm-standby
+failover (expected sub-second view change) could not be measured — see
+sandbox constraint. **PASS with caveat.**
+
+**(c) Follower restart + catch-up.** Killed backup replica 2 at
+17:05:13.878Z (write #484 stalled); restarted long-dead replica 0 at
+17:05:18.880Z; replica 0 rejoined as **backup at view=4 within ~1.5 s**
+of boot and write #484 committed after **6.302 s** (its stall window).
+Replica 0 had missed ~340 writes + the failover; its log shows the
+recovering→view_change→normal transition and state sync; subsequent
+reads reconcile exactly. A *fresh* replica (empty file) joining quorum
+and state-syncing was additionally proven by replica 1 in drill (b).
+Continuous writes during a follower outage require 3 residents — not
+possible here (sandbox constraint). **PASS with caveat.**
+
+**(d) Backup/restore.** TB 0.17.0 exposes `format|start|recover|version|
+repl` — **no logical export** (noted honestly).
+1. *Quiesced file copy*: stopped replica 0, copied its data file
+   (sha256 `26399f46…` both copies), deleted the original ("loss"),
+   restored from the copy, restarted — replica rejoined and balances
+   read back exact (75300/74800/500). **PASS.**
+2. *Total loss via `tigerbeetle recover`*: destroyed replica 2's data
+   file; `recover --cluster=0 --addresses=3000,3001,3002 --replica=2
+   --replica-count=3` **blocks until a live quorum is reachable**
+   (observed: it sat retrying connections until a second replica was
+   started, then printed `2: success`); the recovered replica booted
+   `recovering→view_change→normal backup (view=7)` and full state sync
+   from peers restored every write — balances/journal line counts exact
+   afterwards. **PASS.**
+`scripts/backup-tb.sh` (quiesced `tb-snapshot` + canonical
+`journal-export` replay from the Postgres WORM journal) matches what TB
+actually offers; the journal dump remains the deterministic off-box
+restore source.
+
+**(e) Ledger replay parity (AC-05) against the live cluster + PG15.**
+PG15.18 with migrations 0001–0041 applied (0010_postgis skipped), 85
+tables. member-svc booted `LEDGER_BACKEND=dual` with
+`TB_ADDRESSES=…3000,3001,3002` and a **dev-override evidence file**
+(`/tmp/tb-gate-evidence-dev.json`, clearly labelled; the repo evidence
+stays honest — see below): `ledger backend mode=dual primary_ok=true
+shadow_lag=0`. Real API flow (`AUTH_DEV_MODE` staff headers): created
+member `prs-1` (KYC in dev), opened its Fund VII FCY account
+(DOMICILIARY source), posted contributions
+`fcy:demo|prs-1|drill-tx-1` ($2,500.00) and `…drill-tx-2` ($1,000.00);
+**replaying tx-2 returned the same reference with no double-post**
+(total stayed 350000 cents). PG shadow `ledger_entry`/`ledger_posting`
+hold rows `le-1`/`le-2` exactly; `tb_account_map` write-through rows
+persisted for all accounts.
+`POST /api/v1/jobs/tb-parity` (tenant `demo`):
+
+```json
+{"mode":"tigerbeetle","status":"match","accounts_compared":2,"matched":2,"divergences":[]}
+```
+
+Cross-checked cluster-natively via `tbledger.Journal`/`Balance`:
+`fcy-custody-usd:demo` 350000 dr, `fcy-usd:prs-1` 350000 cr, 2 journal
+lines each — line-for-line identical to the PG shadow. **PASS.**
+
+**Fail-closed gate check (live):** rebooting member-svc with the honest
+repo evidence file aborts boot as designed:
+`AC-05 gate not passed — LEDGER_BACKEND=dual blocked, missing
+capabilities: dual-control-export, soak-test-72h … failing closed`.
+Dual mode is therefore **dev-verifiable end-to-end**, but remains gated
+(and `LEDGER_BACKEND` default `postgres` is unchanged) until the two
+outstanding capabilities pass for real.
+
+### Gates after code changes
+
+`gofmt -l` clean; `go vet` clean; `go build` clean;
+`go test ./internal/tbledger ./internal/ledgerswitch
+./internal/ledgerparity ./internal/tbgate` and
+`go test ./cmd/member-svc -run "LedgerBackend|TBParity|Parity"` all
+green; `TB_ADDRESSES`-gated `TestSmokeRealCluster` **passes against the
+live single-node cluster** (first time ever).
+
+### Honest remaining gaps
+
+- **localhost ≠ multi-AZ**: all replicas share one kernel/disk; no
+  network partition, clock-skew, or correlated-failure realism.
+- **No 72 h soak** (`soak-test-72h` stays false in the gate evidence).
+- **No production data**; drill volumes are small (hundreds of writes).
+- Only 2-of-3 replicas resident during drills (4 GiB sandbox RAM);
+  warm-standby failover latency unmeasured; `--development` flag used to
+  shrink caches (relaxes some safety checks).
+- `dual-control-export` stays false (not addressed this wave).
+- The parity job compares the live dual-write window (the TB feed is the
+  engine journal of posts made in this process lifetime); boot-time
+  cluster-replay restore remains future work, as documented in
+  `engine.go`.

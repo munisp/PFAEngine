@@ -1,0 +1,195 @@
+{
+  "generated_at": 1798304285,
+  "dataset": {
+    "members": 800,
+    "months": 10,
+    "seed": 4242
+  },
+  "scoring": "live GNN embeddings from each version's own registered gnn.pt over the serving graph index (champion on its native feature prefix)",
+  "champion": {
+    "version": "fraudfusion:v4",
+    "threshold": 0.2935996903576292,
+    "tab_dim": 27,
+    "gnn_artifact": true,
+    "val_auc_cold": 0.9693,
+    "val_auc_live": 0.9692,
+    "cold": {
+      "a5_recall": 0.9167,
+      "a5_ring_recall": 0.9545,
+      "a5_ring_support": 22,
+      "h9_fp_rate": 0.8378,
+      "h9_support": 148
+    },
+    "live": {
+      "a5_recall": 0.9167,
+      "a5_ring_recall": 0.9545,
+      "a5_ring_support": 22,
+      "h9_fp_rate": 0.8378,
+      "h9_support": 148
+    },
+    "val_archetype_stats_live": {
+      "A1": {
+        "support": 43,
+        "recall": 0.6744,
+        "wilson95": [
+          0.5252,
+          0.7951
+        ]
+      },
+      "A2": {
+        "support": 45,
+        "recall": 0.4667,
+        "wilson95": [
+          0.3293,
+          0.6092
+        ]
+      },
+      "A3": {
+        "support": 30,
+        "recall": 0.5667,
+        "wilson95": [
+          0.392,
+          0.7262
+        ]
+      },
+      "A4": {
+        "support": 30,
+        "recall": 0.5667,
+        "wilson95": [
+          0.392,
+          0.7262
+        ]
+      },
+      "A5": {
+        "support": 30,
+        "recall": 0.9667,
+        "wilson95": [
+          0.8333,
+          0.9941
+        ]
+      }
+    }
+  },
+  "challenger": {
+    "version": "fraudfusion:v6",
+    "threshold": 0.22437455858606395,
+    "tab_dim": 33,
+    "gnn_artifact": true,
+    "val_auc_cold": 0.9803,
+    "val_auc_live": 0.9806,
+    "cold": {
+      "a5_recall": 0.6944,
+      "a5_ring_recall": 0.5455,
+      "a5_ring_support": 22,
+      "h9_fp_rate": 0.5068,
+      "h9_support": 148
+    },
+    "live": {
+      "a5_recall": 0.75,
+      "a5_ring_recall": 0.5909,
+      "a5_ring_support": 22,
+      "h9_fp_rate": 0.5338,
+      "h9_support": 148
+    },
+    "val_archetype_stats_live": {
+      "A1": {
+        "support": 43,
+        "recall": 0.7209,
+        "wilson95": [
+          0.5731,
+          0.8325
+        ]
+      },
+      "A2": {
+        "support": 45,
+        "recall": 0.9111,
+        "wilson95": [
+          0.7927,
+          0.9649
+        ]
+      },
+      "A3": {
+        "support": 30,
+        "recall": 1.0,
+        "wilson95": [
+          0.8865,
+          1.0
+        ]
+      },
+      "A4": {
+        "support": 30,
+        "recall": 0.5667,
+        "wilson95": [
+          0.392,
+          0.7262
+        ]
+      },
+      "A5": {
+        "support": 30,
+        "recall": 0.7667,
+        "wilson95": [
+          0.5907,
+          0.8821
+        ]
+      }
+    }
+  },
+  "gate": {
+    "basis": "same-window-live-graph",
+    "champion_window_auc": 0.9692,
+    "challenger_window_auc": 0.9806,
+    "auc_gain": 0.0114,
+    "min_gain": 0.005,
+    "auc_ok": true,
+    "archetype_gate": {
+      "ok": false,
+      "regressions": [
+        "A5"
+      ],
+      "max_regression": 0.1,
+      "compared": {
+        "A1": {
+          "challenger_lb": 0.5731,
+          "champion_lb": 0.5252,
+          "delta": 0.0479,
+          "challenger_support": 43,
+          "champion_support": 43
+        },
+        "A2": {
+          "challenger_lb": 0.7927,
+          "champion_lb": 0.3293,
+          "delta": 0.4634,
+          "challenger_support": 45,
+          "champion_support": 45
+        },
+        "A3": {
+          "challenger_lb": 0.8865,
+          "champion_lb": 0.392,
+          "delta": 0.4945,
+          "challenger_support": 30,
+          "champion_support": 30
+        },
+        "A4": {
+          "challenger_lb": 0.392,
+          "champion_lb": 0.392,
+          "delta": 0.0,
+          "challenger_support": 30,
+          "champion_support": 30
+        },
+        "A5": {
+          "challenger_lb": 0.5907,
+          "champion_lb": 0.8333,
+          "delta": -0.2426,
+          "challenger_support": 30,
+          "champion_support": 30
+        }
+      },
+      "note": "Wilson lower-bound guard vs small-n flips; only archetypes with support on both sides are compared"
+    }
+  },
+  "promotion_decision": {
+    "promote": false,
+    "reason": "archetype regression on ['A5']"
+  },
+  "degraded": false
+}

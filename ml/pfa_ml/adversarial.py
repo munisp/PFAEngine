@@ -72,19 +72,25 @@ def load_champion_model(registry: Registry | None = None,
         f"fraudfusion:v{rec['version']}"
 
 
-def score_sample(model: FraudFusion, txn: dict, history: list[dict]) -> float:
-    """Score one (txn, history) exactly like the serving path does for a
-    member without a precomputed graph embedding (cold start zeros).
+def score_sample(model: FraudFusion, txn: dict, history: list[dict],
+                 embeddings: dict | None = None) -> float:
+    """Score one (txn, history) exactly like the serving path.
     Features are append-only (pfa_ml.features): when the model was
     trained on an older, narrower encoder it is scored on the matching
     PREFIX of the current vector — the same contract the promotion gate
-    uses (continuous._champion_window_scores)."""
+    uses (continuous._champion_window_scores).
+    `embeddings` maps member_id -> live 32-dim GNN embedding (the
+    serving graph index, pfa_ml.graph_index); None = cold-start zeros
+    for members without a precomputed graph embedding."""
     tab = encode_tabular(txn, history)
     tab_dim = getattr(model, "tab_dim", tab.shape[0])
     if tab.shape[0] > tab_dim:
         tab = tab[:tab_dim]
     seq = encode_sequence(history)
-    return model.score(tab, seq, _EMB_ZEROS)
+    emb = _EMB_ZEROS
+    if embeddings is not None:
+        emb = embeddings.get(txn["member_id"], _EMB_ZEROS)
+    return model.score(tab, seq, emb)
 
 
 # ------------------------------------------------------- evasion mutations
@@ -207,9 +213,11 @@ def fraud_samples_by_archetype(samples, per_archetype: int | None = None):
 
 
 def evasion_suite(model: FraudFusion, threshold: float, samples,
-                  seed: int = 13) -> dict:
+                  seed: int = 13, embeddings: dict | None = None) -> dict:
     """Run every mutation plan against every fraud sample. Evasion success
-    = all mutated variants score below threshold."""
+    = all mutated variants score below threshold. `embeddings` (member_id
+    -> live GNN embedding) scores the way the production /score path does
+    with the serving graph index; None = cold-start zeros."""
     rng = random.Random(seed)
     by_arch = fraud_samples_by_archetype(samples)
     result, tot_n, tot_evaded, rates = {}, 0, 0, []
@@ -220,7 +228,8 @@ def evasion_suite(model: FraudFusion, threshold: float, samples,
             evaded = 0
             for txn, hist in group:
                 variants = fn(txn, hist, rng)
-                scores = [score_sample(model, t, h) for t, h in variants]
+                scores = [score_sample(model, t, h, embeddings)
+                          for t, h in variants]
                 if scores and max(scores) < threshold:
                     evaded += 1
             rate = evaded / len(group) if group else 0.0
@@ -243,15 +252,17 @@ def evasion_suite(model: FraudFusion, threshold: float, samples,
 
 
 def per_archetype_recall(model: FraudFusion, threshold: float,
-                         samples) -> dict:
-    """Recall at `threshold` broken down by fraud archetype."""
+                         samples, embeddings: dict | None = None) -> dict:
+    """Recall at `threshold` broken down by fraud archetype.
+    `embeddings`: member_id -> live GNN embedding (serving graph index);
+    None = cold-start zeros."""
     out = {}
     for arch, group in fraud_samples_by_archetype(samples).items():
         if not group:
             out[arch] = {"support": 0, "recall": None}
             continue
         hits = sum(1 for t, h in group
-                   if score_sample(model, t, h) >= threshold)
+                   if score_sample(model, t, h, embeddings) >= threshold)
         out[arch] = {"support": len(group),
                      "recall": round(hits / len(group), 4)}
     return out
@@ -375,6 +386,27 @@ def poisoning_guard(samples, reference=None, *,
                 "checks": checks}
 
 
+def live_graph_embeddings(rec: dict, data_dir,
+                          tenant: str = "eval") -> dict | None:
+    """Member_id -> live GNN embedding for a registered model version,
+    computed the way the production /score path does: the serving graph
+    index (pfa_ml.graph_index) built from the same data window the
+    features come from, embedded with the version's OWN registered GNN
+    artifact (gnn.pt — GraphSAGE is inductive, no serve-time training).
+    Returns None when the version has no GNN artifact."""
+    from pfa_ml.graph_index import GraphContextIndex
+    from pfa_ml.models.gnn import GraphSAGEFraud
+    gnn_p = Path(rec["path"]) / "gnn.pt"
+    if not gnn_p.exists():
+        return None
+    gnn = GraphSAGEFraud()
+    gnn.load_state_dict(torch.load(gnn_p, map_location="cpu",
+                                   weights_only=True))
+    gnn.eval()
+    idx = GraphContextIndex.from_data_dir(data_dir, tenant=tenant)
+    return idx.embeddings(gnn, tenant)
+
+
 # --------------------------------------------------------------- reporting
 def write_report(report: dict, path: str | Path = REPORT_PATH) -> Path:
     """Atomic JSON write (tmp file + rename): a reader never sees a torn
@@ -392,21 +424,23 @@ def run_evasion_report(registry: Registry | None = None,
                        members: int = 800, months: int = 10,
                        seed: int = 4242,
                        version: int | None = None,
-                       extra_metrics: dict | None = None) -> dict:
+                       extra_metrics: dict | None = None,
+                       graph_context: bool | None = None) -> dict:
     """Generate a fresh synthetic attack set, run the evasion suite against
     the champion, and write the JSON report. Returns the report dict.
 
     `out` defaults to <registry_root>/adversarial_report.json.
-    Scoring uses the cold-start zero GNN embedding, matching the
-    production /score path when no embedding is supplied.
+    Scoring matches the production /score path: live GNN member
+    embeddings from the serving graph index (pfa_ml.graph_index) when
+    the evaluated version carries a GNN artifact, cold-start zeros
+    otherwise. `graph_context` overrides the auto behaviour (True/False
+    forces live/cold).
 
     When no champion exists the report is still written, with
     "degraded": true and no evasion numbers (fail-closed)."""
     reg = registry or Registry()
     out = Path(out) if out else Path(reg.root) / "adversarial_report.json"
-    report: dict = {"generated_at": int(time.time()), "degraded": True,
-                    "scoring": "zero GNN embedding (production /score "
-                               "cold-start path)"}
+    report: dict = {"generated_at": int(time.time()), "degraded": True}
     model, threshold, meta, version_str = load_champion_model(
         reg, version=version)
     report.update(model=version_str or None, threshold=threshold)
@@ -417,15 +451,33 @@ def run_evasion_report(registry: Registry | None = None,
         with tempfile.TemporaryDirectory() as tmp:
             g.run(Path(tmp))
             _, _, samples = load_samples(Path(tmp))
-        report["evasion"] = evasion_suite(model, threshold, samples,
-                                          seed=seed)
-        report["per_archetype_recall"] = per_archetype_recall(
-            model, threshold, samples)
+            emb = None
+            if graph_context is not False:
+                try:
+                    if version is None:
+                        rec = reg.get("fraudfusion", "champion")
+                    else:
+                        history = reg.history("fraudfusion")
+                        rec = (history[version - 1]
+                               if 1 <= version <= len(history) else None)
+                    emb = live_graph_embeddings(rec, tmp) if rec else None
+                except Exception as e:  # best-effort; cold still valid
+                    report["graph_context_error"] = str(e)
+            report["scoring"] = (
+                "live GNN embedding (serving graph index, production "
+                "/score path)" if emb is not None else
+                "zero GNN embedding (production /score cold-start path)")
+            report["evasion"] = evasion_suite(model, threshold, samples,
+                                              seed=seed, embeddings=emb)
+            report["per_archetype_recall"] = per_archetype_recall(
+                model, threshold, samples, embeddings=emb)
         report["dataset"] = {"members": members, "months": months,
                              "seed": seed,
                              "note": "fresh synthetic attack set; ground "
                                      "truth labels from synthgen"}
         report["degraded"] = False
+    else:
+        report["scoring"] = "unavailable (no champion)"
     if extra_metrics:
         report["extra"] = extra_metrics
     write_report(report, out)

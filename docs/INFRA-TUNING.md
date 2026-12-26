@@ -60,6 +60,8 @@ authoritative.
 **Tuning:** `deploy/tuning/opensearch.yml` + `opensearch-jvm.options` —
 heap 50% RAM capped at 32G, single-node dev vs zen prod, 30s refresh
 for log/audit indices, shard sizing rules of thumb.
+**Live:** verified end-to-end against 2.19.1 (audit-svc write-through +
+`GET /v1/audit/search`, tuning keys boot-checked) — docs/OPENSEARCH-LIVE.md.
 **Verdict:** keep for observability/audit search; do not put business
 queries on it.
 

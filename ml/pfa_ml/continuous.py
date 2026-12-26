@@ -177,7 +177,7 @@ def archetype_gate(challenger_stats: dict, champion_stats: dict,
                           "challenger_support": cs["support"],
                           "champion_support": ps["support"]}
         if delta < -max_regression:
-            regressions.append(arch)
+            regressions.append(str(arch))
     return {"ok": not regressions, "regressions": regressions,
             "max_regression": max_regression, "compared": compared,
             "note": "Wilson lower-bound guard vs small-n flips; only "

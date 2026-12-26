@@ -289,3 +289,55 @@ deployment of `deploy/apisix/`; it fails on missing `#END`, undeclared
 response-rewrite bodies, non-`$ENV://` consumer keys, ambiguous URI
 overlap, wrong standalone role/`enable_admin` combination, and gateway
 mounts in `cmd/api-gateway/main.go` not covered by the route table.
+
+### 8.5 Load test (hey v0.1.4, same live 3.16.0 node)
+
+Same rootless deb as §8.1, same two stub upstreams, `worker_processes
+auto` on a 2-CPU box (2 workers). `hey` note: `hey@latest` needs Go ≥1.24;
+`go install github.com/rakyll/hey@v0.1.4` built fine on the repo's Go
+1.23.4. (Container caveat: `ulimit -n` is capped at 1024 unprivileged —
+APISIX warns; with `worker_connections` default this did not bind at the
+concurrency levels below.)
+
+**api-via-gateway (configured 1.5 r/s, burst 3)** — `hey -z 60s -c 8`:
+
+- 87 × 200, **999,913 × 429** in 62 s → sustained accepted throughput
+  **≈1.40 r/s**, i.e. the configured 1.5 r/s (small startup-token
+  discount), rejections served cheap (aggregate p50 0.2 ms, p99 1.1 ms —
+  dominated by the fast 429 path).
+
+**webhook-instant-rails (configured 0.5 r/s, burst 5)** — two runs:
+
+- `hey -z 60s -c 4` (concurrency ≤ burst): 35 × 200 in 68 s ≈ **0.51 r/s,
+  zero 429s**. limit-req runs in *delay* mode here (no `nodelay`), so
+  requests inside the burst budget are queued and slowed (observed mean
+  ≈7 s at the self-limited rate) rather than rejected.
+- `hey -z 45s -c 12` (concurrency > burst): 29 × 200 in 54 s ≈ **0.54 r/s**
+  + **780,937 × 429** — once the delay budget (burst/rate) is exceeded,
+  overflow is rejected with the documented
+  `{"error_msg":"{\"error\":\"rate_limited\",…}"}` envelope.
+
+So under sustained load the 429/200 split **stabilizes at the configured
+rate** on both routes; overload is shed, not queued unboundedly.
+
+**Per-worker caveat — confirmed (and narrowed).** §5 documents that
+limit-req counters are per APISIX *replica*. This run shows they are NOT
+per nginx worker: with 2 workers the effective accepted rate was ≈1× the
+configured rate (1.4 r/s and 0.51 r/s), not 2×. The shared-dict bucket is
+node-wide; the only multiplier to plan for is replica count (as §5 says).
+
+**Under-limit 200-path latency** — `hey -z 30s -c 1 -q 1` (1 r/s, under
+the limit): 30/30 × 200, p50 = 1.0 ms, p95 = 2.4 ms end-to-end through
+APISIX to the loopback stub. Nothing in the platform path (route match,
+real-ip, limit-req, request-id, proxy-rewrite) costs measurable latency at
+this scale.
+
+**Cross-cutting under load**: `X-Request-Id` present on 200s, on 429s
+(sampled: `HTTP/1.1 429 … X-Request-Id: 9e889803-…`), and on the injected
+503 envelope; 503 injection mid-run kept the uniform
+`{"error":"upstream_unavailable",…}` body with status preserved and
+`X-APISIX-Upstream-Status: 503`. Prometheus (:9091) split the traffic
+per route as expected — e.g. `apisix_http_status{code="429",
+route="api-via-gateway"} 1041073`,
+`apisix_http_status{code="200",route="webhook-instant-rails"} 65`,
+`apisix_http_status{code="503",route="webhook-instant-rails"} 1`.

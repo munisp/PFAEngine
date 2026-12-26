@@ -1,0 +1,32 @@
+[
+  {
+    "name": "replication-3node",
+    "passed": true,
+    "evidence": "2026-12-26 Wave 26 live drill (docs/TIGERBEETLE.md#live-cluster-verification-wave-26): real TigerBeetle 0.17.0 replica_count=3 cluster on localhost, quorum commits (2/3), state-sync catch-up of rejoining replicas verified in replica logs and via client reads. CAVEAT: 4GiB sandbox RAM allowed only 2 replicas resident simultaneously (each 0.17.0 replica statically allocates ~1.3-1.4GiB even with minimized caches); the third replica was rotated in/out for drills rather than running warm."
+  },
+  {
+    "name": "failover-drill",
+    "passed": true,
+    "evidence": "2026-12-26 Wave 26 live drill (docs/TIGERBEETLE.md#live-cluster-verification-wave-26): primary (replica 0) killed mid-write-loop at 17:03:27Z; tigerbeetle-go v0.17.0 client blocked in flight (no error, no double-apply); quorum reformed with rejoining replica 1, new primary elected (view=4); writes resumed after 37.97s total (~28s manual restart delay, ~10s replica cold-boot + state sync + view change). Warm-standby failover (3 residents) not measurable in this sandbox — see replication-3node caveat."
+  },
+  {
+    "name": "backup-restore-drill",
+    "passed": true,
+    "evidence": "2026-12-26 Wave 26 live drill (docs/TIGERBEETLE.md#live-cluster-verification-wave-26): quiesced-replica data-file copy (sha256-verified) restored after simulated loss — replica rejoined, balances exact; total-loss path via `tigerbeetle recover` (needs live quorum) re-synced a destroyed data file from peers, balances/journal line-counts exact afterwards. TB has no logical export; scripts/backup-tb.sh journal-replay remains the canonical off-box restore."
+  },
+  {
+    "name": "soak-test-72h",
+    "passed": false,
+    "evidence": ""
+  },
+  {
+    "name": "dual-control-export",
+    "passed": false,
+    "evidence": ""
+  },
+  {
+    "name": "ledger-replay-parity",
+    "passed": true,
+    "evidence": "2026-12-26 Wave 26 live run: member-svc booted LEDGER_BACKEND=dual against the real 3-node TigerBeetle cluster + PG15 (migrations 0001-0041, 0010 skipped); FCY contributions posted via API through DualBackend (TB primary + PG shadow, idempotent replay verified); POST /api/v1/jobs/tb-parity returned status=match, accounts_compared=2, matched=2, divergences=[]; cluster-native reads (tbledger.Journal/Balance) cross-checked line-for-line against ledger_entry/ledger_posting rows (350000 minor units both sides)."
+  }
+]

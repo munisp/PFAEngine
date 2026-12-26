@@ -98,6 +98,7 @@ type Store struct {
 	known    map[string]map[uint64]bool // tenant -> seqs already projected
 	restored map[string]bool            // tenant -> fast-forwarded from Repo
 	repo     Repo
+	indexer  Indexer // fail-soft search write-through (opensearch.go)
 }
 
 func NewStore() *Store {
@@ -189,6 +190,7 @@ func (s *Store) Append(r Record) Event {
 		if ev, err := s.repo.Append(bgCtx(), e); err == nil {
 			s.appendLocked(ev)
 			s.refreshLocked(bgCtx(), e.TenantID, baseSeq)
+			s.indexLocked(ev)
 			return ev
 		} else {
 			OnError(err) // degraded: fall through to the local chain
@@ -199,6 +201,7 @@ func (s *Store) Append(r Record) Event {
 	e.PrevHash = s.tips[e.TenantID]
 	e.Hash = computeHash(e.PrevHash, &e)
 	s.appendLocked(e)
+	s.indexLocked(e)
 	return e
 }
 

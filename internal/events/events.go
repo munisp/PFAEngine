@@ -1,6 +1,7 @@
 // Package events implements the append-only event backbone (AR-01, §3.1
 // event-driven decision). In-process bus for single-binary/dev; the same
-// envelopes map 1:1 onto Kafka topics in deploy/.
+// envelopes map 1:1 onto Kafka topics (auto-created on first publish when
+// the broker allows it, otherwise pre-provisioned — docs/KAFKA-LIVE.md).
 package events
 
 import (

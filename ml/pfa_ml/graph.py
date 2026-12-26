@@ -34,12 +34,21 @@ class FraudGraph:
                    open(data_dir / "members.jsonl")]
         txns = [json.loads(l) for l in
                 open(data_dir / "transactions.jsonl")]
+        return cls.from_records(members, txns)
+
+    @classmethod
+    def from_records(cls, members: list[dict],
+                     txns: list[dict]) -> "FraudGraph":
+        """Build from in-memory records (same schema as the jsonl window).
+        Shared by build() (training) and pfa_ml.graph_index (serving), so
+        node features and edge construction can never drift between the
+        two paths."""
         g = cls()
         for i, m in enumerate(members):
             g.member_idx[m["member_id"]] = i
         offset = len(members)
-        for e in sorted({m["employer_id"] for m in members}
-                        | {m["agent_id"] for m in members}
+        for e in sorted({m[k] for m in members
+                         for k in ("employer_id", "agent_id") if m.get(k)}
                         | {t["device_id"] for t in txns}):
             g.ent_idx[e] = offset
             offset += 1
@@ -55,7 +64,10 @@ class FraudGraph:
         for m in members:
             mi = g.member_idx[m["member_id"]]
             for key in ("employer_id", "agent_id"):
-                ei = g.ent_idx[m[key]]
+                eid = m.get(key)
+                if not eid:  # serving graphs may lack employer/agent
+                    continue
+                ei = g.ent_idx[eid]
                 g.edges.append((mi, ei))
                 g.edges.append((ei, mi))
         # node features: [is_member, is_employer, is_agent, is_device,

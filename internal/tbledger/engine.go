@@ -8,7 +8,8 @@ package tbledger
 //
 // Idempotency scheme (must stay in sync with mapping.go):
 //   - accounts:  deterministic u128 from sha256(tenant|account_id);
-//     CreateAccounts is exists-ok (AccountExists = success).
+//     CreateAccounts is exists-ok (AccountCreated/AccountExists = success —
+//     tigerbeetle-go v0.17.0 returns one result row per event).
 //   - transfers: deterministic u128 from sha256(tenant|ref|debit|
 //     credit|seq) per posting pair, so re-Post-ing a reference
 //     reproduces identical transfer ids and TigerBeetle answers
@@ -122,7 +123,9 @@ func (e *Engine) OpenAccount(ctx context.Context, a ledger.Account) error {
 		return fmt.Errorf("tbledger: create account %s: %w", a.ID, err)
 	}
 	for _, r := range results {
-		if r.Status != tb.AccountExists {
+		// tigerbeetle-go v0.17.0 returns one result row per event:
+		// AccountCreated = applied, AccountExists = idempotent re-open.
+		if r.Status != tb.AccountCreated && r.Status != tb.AccountExists {
 			return fmt.Errorf("tbledger: create account %s: %s", a.ID, r.Status)
 		}
 	}
@@ -165,6 +168,9 @@ func (e *Engine) Post(ctx context.Context, tenantID, memo, reference string, pos
 	exists := 0
 	for _, r := range results {
 		switch r.Status {
+		case tb.TransferCreated:
+			// tigerbeetle-go v0.17.0 returns one result row per event;
+			// TransferCreated = applied.
 		case tb.TransferExists:
 			exists++
 		default:
@@ -365,8 +371,10 @@ func (e *Engine) Journal(ctx context.Context, tenantID, accountID string) ([]tbg
 	}
 	transfers, err := client.GetAccountTransfers(tb.AccountFilter{
 		AccountID: AccountID(tenantID, accountID),
-		Limit:     8192,
-		Flags:     tb.AccountFilterFlags{Debits: true, Credits: true}.ToUint32(),
+		// 8189 is the most transfers that fit one reply message; 8192+
+		// is rejected with TooMuchData (live-found against 0.17.0).
+		Limit: 8189,
+		Flags: tb.AccountFilterFlags{Debits: true, Credits: true}.ToUint32(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("tbledger: history %s: %w", accountID, err)

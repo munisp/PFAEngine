@@ -6,6 +6,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"strconv"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
@@ -15,6 +16,13 @@ import (
 
 func main() {
 	aud := audit.NewStore()
+
+	// Never silent: write-through failures (durable Repo AND the OpenSearch
+	// search index below) are fail-soft by contract but must always hit the
+	// log. Previously this was only wired inside the DATABASE_URL branch,
+	// so in-memory dev mode dropped OpenSearch index errors without a trace
+	// (found during live verification).
+	audit.OnError = func(err error) { log.Printf("audit: write-through: %v", err) }
 
 	// Wave 6 (durability): when DATABASE_URL is set the chain write-throughs
 	// to the WORM audit_event table (tenant-scoped, fork-safe — see
@@ -30,7 +38,6 @@ func main() {
 		}
 		defer pool.Close()
 		db = pool
-		audit.OnError = func(err error) { log.Printf("audit: durable write-through: %v", err) }
 		aud.AttachRepo(store.NewAuditRepo(pool))
 		if n, err := aud.RestoreAll(context.Background()); err != nil {
 			// Never boot silent: the projection is degraded but the durable
@@ -41,6 +48,25 @@ func main() {
 		}
 	} else {
 		log.Printf("audit: DATABASE_URL unset — in-memory WORM chain only (state evaporates on restart)")
+	}
+
+	// Search write-through (internal/audit/opensearch.go): when
+	// OPENSEARCH_URL is set, appended events are indexed into OpenSearch in
+	// parallel (fail-soft — chain append never blocks on it) and
+	// GET /v1/audit/search prefers it. Without it the endpoint searches the
+	// in-memory projection. The WORM chain stays authoritative either way.
+	var indexer audit.Indexer
+	if url := appx.Env("OPENSEARCH_URL", ""); url != "" {
+		osIdx := audit.NewOSIndexer(url)
+		if err := osIdx.EnsureIndex(context.Background()); err != nil {
+			// Degraded, not fatal: writes continue to the chain and search
+			// falls back to the in-memory projection.
+			log.Printf("audit: OPENSEARCH_URL set but EnsureIndex failed: %v (search falls back to projection)", err)
+		} else {
+			aud.AttachIndexer(osIdx)
+			indexer = osIdx
+			log.Printf("audit: opensearch: write-through to %s index %s", url, osIdx.IndexName)
+		}
 	}
 
 	mux := http.NewServeMux()
@@ -55,6 +81,39 @@ func main() {
 		rec.TenantID = appx.TenantOf(r)
 		e := aud.Append(rec)
 		appx.JSON(w, 201, e)
+	})
+
+	// Search over the tenant's audit events. Engine preference: OpenSearch
+	// when attached (fail-soft — on error log and fall back), otherwise the
+	// in-memory projection scan. Response reports which engine answered.
+	mux.HandleFunc("GET /v1/audit/search", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		limit := 50
+		if raw := r.URL.Query().Get("limit"); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				limit = min(n, 500)
+			}
+		}
+		tenant := appx.TenantOf(r)
+		engine := "projection"
+		var events []audit.Event
+		if indexer != nil {
+			if out, err := indexer.Search(r.Context(), tenant, q, limit); err == nil {
+				events, engine = out, "opensearch"
+			} else {
+				log.Printf("audit: opensearch search failed, falling back to projection: %v", err)
+			}
+		}
+		if engine == "projection" {
+			events = aud.Search(tenant, q, limit)
+		}
+		appx.JSON(w, 200, map[string]any{
+			"tenant_id": tenant,
+			"engine":    engine,
+			"query":     q,
+			"count":     len(events),
+			"events":    events,
+		})
 	})
 
 	mux.HandleFunc("POST /v1/audit/verify", func(w http.ResponseWriter, r *http.Request) {

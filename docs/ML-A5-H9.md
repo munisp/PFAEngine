@@ -172,3 +172,107 @@ separates it, and the cold-start scoring path zeroes embeddings.
   `ml/models/adversarial_report.json`, not recall alone.
 - Threshold policy and cost anchors unchanged (v6: mcmc 0.2244 binding,
   cost threshold 0.0367 non-binding — same shape as v4/v5).
+
+## 6. Wave 26 — serving graph-context gap CLOSED; gate re-run honestly, v6 still fails on A5
+
+Wave 26 ML-track work item: close the "A5-ring vs H9 remains
+per-transaction irreducible without serving GNN embeddings at /score
+time" infra gap (§5), then re-run the full promotion gate with graph
+context LIVE. **Outcome: the gap is closed in serve.py and the
+adversarial harness, but the measured effect of live embeddings is
+SMALL on a disjoint window (v6 A5 recall 0.6944 -> 0.7500), and v6
+FAILS the archetype Wilson-LB guard on A5 (delta -0.2426 < -0.10)
+despite PASSING the AUC gate (+0.0114 >= +0.005). v4 remains champion;
+v6 remains challenger.** All numbers reproducible from
+`ml/models/graph_context_eval.json` (`python3 -m pfa_ml.graph_eval`).
+
+### What shipped (serving change)
+
+- `pfa_ml/graph_index.py` (new): a tenant-scoped serving-time
+  device<->member index plus live GNN embedding computation. It is
+  built from the SAME data source the features come from — synthetic
+  mode: the same window (`members.jsonl` / `transactions.jsonl`); PG
+  mode: the lakehouse parquet from `pfa_ml.extract` (contribution /
+  rsa_account tables). **Documented PG caveat:** the current production
+  contribution extract carries NO `device_id` (contributions arrive via
+  employer remittance files — `extract.EXTRACTION_SQL`), so PG-mode
+  graph context starts member-only and device edges accrue from /score
+  traffic itself until device capture lands. Node/edge construction is
+  shared with training via `FraudGraph.from_records` (refactored out of
+  `FraudGraph.build`) so train/serve cannot drift.
+- `serve.py`: loads the champion version's OWN `gnn.pt` alongside
+  `fraudfusion.pt` (GraphSAGE is inductive — the trained weights embed
+  the live graph; no serve-time training, no transductive label leak).
+  `/score` resolves the GNN tower input in priority order: explicit
+  `gnn_embedding` body override > live index lookup > honest zeros.
+  Every scored txn and its history are observed into the index AFTER
+  the lookup, so a first-seen member keeps the genuine cold zero on
+  that request while their device edges link up for subsequent scores.
+  The response carries `"gnn": "override" | "live" | "cold" |
+  "unavailable"` — cold-start honesty is now explicit in the API.
+  `ML_GRAPH_DATA_DIR` seeds the index at startup; `ML_GRAPH_TENANT`
+  scopes it (no cross-tenant leak — node keys are tenant-namespaced).
+- `adversarial.py`: `score_sample` / `evasion_suite` /
+  `per_archetype_recall` accept a live `embeddings` map;
+  `run_evasion_report` now defaults to live-graph scoring when the
+  evaluated version carries a GNN artifact (matching production) and
+  records the scoring mode in the report.
+- `pfa_ml/graph_eval.py` (new): the Wave-26 re-evaluation harness —
+  scores champion (native feature prefix) and challenger with live
+  embeddings from their own registered `gnn.pt` over the serving index
+  built from the attack window (nightly-snapshot semantics, matching
+  training-time graph construction), then runs the full promotion gate
+  with continuous.py semantics. Never writes the registry.
+- Tests: `tests/test_graph_index.py` (9 tests — ring device found,
+  cold-start zero then live, ring neighbourhood, no cross-tenant leak,
+  observe idempotency/cache invalidation, jsonl+parquet loading, /score
+  live-vs-cold-vs-override end to end). Suite: 109 tests, all green.
+
+### Measured effect (attack set: seed 4242, 800 members, 10 months)
+
+Cold vs live, full-set surface (from `graph_context_eval.json`):
+
+| model | A5 recall cold | A5 recall live | A5-ring recall cold | A5-ring recall live | H9 FP cold | H9 FP live |
+|---|---|---|---|---|---|---|
+| v4 champion (27-dim prefix) | 0.9167 | 0.9167 | 0.9545 | 0.9545 | 0.8378 | 0.8378 |
+| v6 challenger (33-dim) | 0.6944 | **0.7500** | 0.5455 | **0.5909** | 0.5068 | 0.5338 |
+
+Gate on the same validation window (last 20% of days), live embeddings:
+
+- AUC: v6 0.9806 vs v4 0.9692 -> gain **+0.0114 >= +0.005: PASS**.
+- Archetype Wilson-LB guard: A1 +0.0479, A2 +0.4634, A3 +0.4945,
+  A4 0.0 — all inside the band — but **A5 -0.2426 < -0.10: FAIL**
+  (v6 LB 0.5907 vs v4 LB 0.8333). Decision: **NO promotion**; v4 stays
+  champion, v6 stays challenger. The gate did its job a third time:
+  the challenger wins AUC overall while remaining materially weaker on
+  A5's Wilson lower bound, and the guard reads that as a regression.
+
+### Why live embeddings help less than the gate-window numbers suggested
+
+The §5 figure (v6 gate-window A5 recall 0.9333 "with real embeddings")
+came from out-of-fold embeddings TRAINED on that same window — the GNN
+had fitted that exact graph's structure. Wave-26 measures the
+production-faithful path instead: the REGISTERED `gnn.pt` applied
+inductively to a fresh, disjoint graph. Transfer is real but modest
+(v6 A5 +0.056, A5-ring +0.045), and even window-trained out-of-fold
+embeddings on the attack graph land at the same level (A5 0.7222,
+A5-ring 0.5455) — the ring-device signal in a fresh graph is simply
+weak next to the tabular/sequence towers, and v4's apparent A5
+dominance remains bought by flagging 84% of H9 (unchanged by graph
+context: 0.8378 both ways). In production, where the nightly graph
+CONTAINS the served members' own long histories (not a disjoint
+population), transfer should sit between these two measurements; the
+honest statement is that the infra gap is closed and the residual
+A5-ring surface is now a MODEL problem, not a serving one.
+
+### Remaining work
+
+- PG device capture: contributions/benefits carry no `device_id` today;
+  until they do, production device-sharing edges accrue only from
+  /score traffic (documented above).
+- Nightly re-embedding job: the serving index supports it
+  (`embeddings()` is cached and invalidated on change); wiring a
+  scheduled snapshot+embed publication is the ops follow-up.
+- If a future challenger is to beat v4 on A5 honestly, it must raise
+  A5's Wilson LB WITHOUT v4's H9 false-positive strategy — the
+  `h9_fp_rate` surface in `graph_context_eval.json` is the check.

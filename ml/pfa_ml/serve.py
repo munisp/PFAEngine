@@ -16,6 +16,12 @@ Endpoints:
 Request body for /score:
   {"member_id": "...", "txn": {<transaction fields>},
    "history": [<prior txns>]}
+Optional "gnn_embedding": explicit 32-dim override; otherwise the GNN
+tower input comes from the LIVE serving graph index
+(pfa_ml.graph_index, seeded from ML_GRAPH_DATA_DIR and updated by every
+scored txn) — the response's "gnn" field reports "override" | "live" |
+"cold" | "unavailable". "cold" is the honest zero for a member with no
+observed history.
 
 Fail-closed: if no champion is registered, every response has
 "degraded": true and the Go client falls back to the rules engine.
@@ -45,7 +51,9 @@ import torch
 from pfa_ml.abtest import ABExperiment
 from pfa_ml.drift import psi
 from pfa_ml.features import encode_tabular, encode_sequence
+from pfa_ml.graph_index import GraphContextIndex
 from pfa_ml.models.fraud_fusion import FraudFusion
+from pfa_ml.models.gnn import GraphSAGEFraud
 from pfa_ml.registry import Registry
 
 torch.set_num_threads(4)
@@ -85,8 +93,79 @@ def _authorized(headers) -> bool:
 
 
 _lock = threading.Lock()
-_state = {"model": None, "threshold": 0.5, "version": None, "meta": {}}
+_state = {"model": None, "threshold": 0.5, "version": None, "meta": {},
+          "gnn": None}
 _ab = ABExperiment("fraud-fusion-v1", challenger_pct=10)
+
+# ------------------------------------------------------- graph context
+# Serving-time device<->member index (pfa_ml.graph_index): closes the
+# documented cold-start gap where /score zeroed the GNN tower input
+# (docs/ML-A5-H9.md §5). Seeded from ML_GRAPH_DATA_DIR (the same data
+# source the features come from: synthetic window jsonl, or the
+# lakehouse parquet from pfa_ml.extract in PG mode), then kept LIVE:
+# every scored txn (and its history) is observed into the index, so an
+# existing device shared across members produces real neighbor
+# embeddings while a genuinely unseen member keeps the honest zero.
+# ML_GRAPH_TENANT scopes the index (no cross-tenant leak).
+_graph_index = GraphContextIndex()
+_graph_tenant = os.environ.get("ML_GRAPH_TENANT", "dev")
+
+
+def init_graph_context(data_dir: str | None = None) -> bool:
+    """Seed the serving graph index. Returns True when a data source was
+    loaded; otherwise the index starts empty and fills from /score
+    traffic (cold start is then the honest zero for unseen members)."""
+    global _graph_index, _graph_tenant
+    data_dir = data_dir or os.environ.get("ML_GRAPH_DATA_DIR")
+    if not data_dir:
+        return False
+    try:
+        idx = GraphContextIndex.from_data_dir(data_dir,
+                                              tenant=_graph_tenant)
+    except Exception as e:  # fail-open: serving works cold, never down
+        print(f"[ml-serve] WARNING: graph context load failed ({e}); "
+              "starting cold", flush=True)
+        return False
+    with _lock:
+        _graph_index = idx
+    print(f"[ml-serve] graph context loaded from {data_dir} "
+          f"(tenant={_graph_tenant}, members={len(idx.members)}, "
+          f"devices={len(idx.device_members)})", flush=True)
+    return True
+
+
+def _live_gnn_embedding(member_id: str, txn: dict,
+                        history: list[dict]) -> tuple[np.ndarray, str]:
+    """GNN embedding for /score from the live graph index.
+
+    Returns (embedding, source) where source is "live" (member known to
+    the graph), "cold" (genuinely unseen member — the honest zero), or
+    "unavailable" (no GNN artifact for the serving version — legacy
+    fallback to zeros). The embedding reflects the graph state BEFORE
+    this txn; the txn and its history are observed into the index AFTER
+    the lookup, so first-seen members get the honest cold zero on this
+    request while their device edges link up for subsequent scores."""
+    with _lock:
+        gnn = _state["gnn"]
+    cold = not _graph_index.known_member(member_id,
+                                         tenant=_graph_tenant)
+    if cold or gnn is None:
+        emb = np.zeros(32, dtype=np.float32)
+        source = "unavailable" if gnn is None else "cold"
+    else:
+        emb, _ = _graph_index.member_embedding(
+            member_id, gnn, tenant=_graph_tenant)
+        source = "live"
+    # observe history edges (the member's own device footprint) and the
+    # current txn — the index is what lets an EXISTING device with
+    # history produce real cross-member neighbor features on the next
+    # score.
+    for h in history:
+        _graph_index.observe_txn(member_id, h.get("device_id"),
+                                 tenant=_graph_tenant)
+    _graph_index.observe_txn(member_id, txn.get("device_id"),
+                             tenant=_graph_tenant)
+    return emb, source
 
 # ------------------------------------------------------------- monitoring
 # In-memory Prometheus-style metrics (no client lib; plain-text
@@ -214,10 +293,22 @@ def load_champion(reg: Registry | None = None) -> bool:
     model = FraudFusion.from_state_dict(torch.load(
         f"{path}/fraudfusion.pt", map_location="cpu", weights_only=True))
     model.eval()
+    # The version's GNN artifact powers serving-time graph embeddings
+    # (pfa_ml.graph_index). GraphSAGE is inductive: the trained weights
+    # embed the live serving graph without any serve-time training.
+    # Older versions without gnn.pt degrade to the legacy zero path.
+    gnn = None
+    gnn_p = f"{path}/gnn.pt"
+    if os.path.exists(gnn_p):
+        gnn = GraphSAGEFraud()
+        gnn.load_state_dict(torch.load(gnn_p, map_location="cpu",
+                                       weights_only=True))
+        gnn.eval()
     meta = json.loads(open(f"{path}/meta.json").read())
     with _lock:
         _state.update(model=model, threshold=meta["threshold"],
-                      version=f"fraudfusion:v{rec['version']}", meta=meta)
+                      version=f"fraudfusion:v{rec['version']}", meta=meta,
+                      gnn=gnn)
     return True
 
 
@@ -288,19 +379,25 @@ class Handler(BaseHTTPRequestHandler):
         tab_dim = getattr(model, "tab_dim", tab.shape[0])
         score_tab = tab[:tab_dim] if tab.shape[0] > tab_dim else tab
         seq = encode_sequence(hist)
-        gnn_emb = np.zeros(32, dtype=np.float32)
+        member_id = body.get("member_id", "anon")
         if "gnn_embedding" in body:
+            # explicit override (e.g. nightly batch pipeline supplies the
+            # embedding) — wins over the live index
             gnn_emb = np.asarray(body["gnn_embedding"], dtype=np.float32)
+            gnn_source = "override"
+        else:
+            gnn_emb, gnn_source = _live_gnn_embedding(member_id, txn,
+                                                      hist)
         t0 = time.perf_counter()
         score = model.score(score_tab, seq, gnn_emb)
         latency = time.perf_counter() - t0
-        arm = _ab.arm(body.get("member_id", "anon"))
+        arm = _ab.arm(member_id)
         flagged = score >= threshold
         _observe_result("flagged" if flagged else "ok", arm, latency)
         _observe_features(tab)
         self._json(200, {"score": round(score, 6), "threshold": threshold,
                          "flagged": flagged, "model": version,
-                         "arm": arm, "degraded": False})
+                         "arm": arm, "gnn": gnn_source, "degraded": False})
 
 
 def main():
@@ -308,6 +405,7 @@ def main():
     ap.add_argument("--port", type=int, default=8077)
     args = ap.parse_args()
     _auth_or_exit()
+    init_graph_context()
     load_champion()
     srv = ThreadingHTTPServer(("0.0.0.0", args.port), Handler)
     print(f"[ml-serve] listening :{args.port} champion={_state['version']}")
