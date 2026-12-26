@@ -75,7 +75,7 @@ func newPayoutFixture(t *testing.T) *payoutFixture {
 	// verified-claims auth, dev-mode header bridge on (AUTH_DEV_MODE). The
 	// Wave-8 PenCom stage is exercised against a fake PenCas rail.
 	cas := fakePenCas(t)
-	srv := httptest.NewServer(secure(authn.NewVerifier(testSigningSecret), true, newMux(svc, audit.NewStore(), lg, death.NewEngine(), cas)))
+	srv := httptest.NewServer(secure(authn.NewVerifier(testSigningSecret), true, newMux(svc, audit.NewStore(), lg, death.NewEngine(), cas, nil)))
 	t.Cleanup(srv.Close)
 	return &payoutFixture{t: t, srv: srv, lg: lg, cas: cas}
 }
@@ -316,7 +316,7 @@ func TestDeathClaimPenCasUnconfigured(t *testing.T) {
 	svc := benefit.NewService()
 	svc.AttachLedger(lg)
 	// nil PenCas client = unconfigured channel.
-	srv := httptest.NewServer(secure(authn.NewVerifier(testSigningSecret), true, newMux(svc, audit.NewStore(), lg, death.NewEngine(), nil)))
+	srv := httptest.NewServer(secure(authn.NewVerifier(testSigningSecret), true, newMux(svc, audit.NewStore(), lg, death.NewEngine(), nil, nil)))
 	defer srv.Close()
 	f := &payoutFixture{t: t, srv: srv, lg: lg}
 
@@ -516,7 +516,7 @@ func TestClaimReadMemberTokenRSAIDs(t *testing.T) {
 	svc := benefit.NewService()
 	svc.AttachLedger(lg)
 	// No death-claim flow in this test — PenCas channel left unconfigured.
-	srv := httptest.NewServer(secure(auth, false, newMux(svc, audit.NewStore(), lg, death.NewEngine(), nil)))
+	srv := httptest.NewServer(secure(auth, false, newMux(svc, audit.NewStore(), lg, death.NewEngine(), nil, nil)))
 	defer srv.Close()
 
 	do := func(method, path, tok, body string) (int, map[string]any) {
@@ -723,7 +723,7 @@ func TestStrictModeDualControl(t *testing.T) {
 	svc.AttachLedger(lg)
 	// Fake PenCas channel so the Wave-8 PenCom stage can be walked end to
 	// end in strict mode.
-	srv := httptest.NewServer(secure(auth, false, newMux(svc, audit.NewStore(), lg, death.NewEngine(), fakePenCas(t))))
+	srv := httptest.NewServer(secure(auth, false, newMux(svc, audit.NewStore(), lg, death.NewEngine(), fakePenCas(t), nil)))
 	defer srv.Close()
 
 	doTok := func(method, path, tok, body string, headers ...string) (int, map[string]any) {

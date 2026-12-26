@@ -200,3 +200,135 @@ TEMPORAL_HOST_PORT=127.0.0.1:7233 TRANSFER_SERVICE_URL=http://localhost:8093 /tm
 - `cmd/scheduler`-driven enqueue of the liveness campaign (cron → member-svc →
   `StartLivenessCampaign`) was bypassed — the workflow was started directly via
   the CLI.
+
+## Failure modes (live) — second pass, 2026-12-26 (same sandbox)
+
+Wave 22 proved the happy path; this pass proved the **failure semantics**
+live against a fresh dev server (in-memory sqlite — the earlier server was
+gone after the /tmp wipe) and a fresh PG15 cluster (migrations `0001`–`0041`,
+no `0042` present; `0010_postgis` skipped). Same builds/env as above.
+**No code changes were required — no live-found bugs.**
+
+### (a) transfer-svc down at workflow start → activity retry backoff → recovery
+
+Workflow `failmode-transfer-a` (`TransferWorkflow`, `TransferID: trf-1`)
+started while transfer-svc was **down** (`:8093` connection refused). Worker
+log — the retry policy (`MaximumAttempts: 5`, default backoff: initial 1s,
+coefficient 2.0) in action:
+
+```
+21:22:49 Attempt 1 ValidateTransfer ERROR ... connection refused (retryable)
+21:22:50 Attempt 2 ValidateTransfer ERROR ... connection refused (retryable)   (+1s)
+21:22:52 Attempt 3 ValidateTransfer ERROR ... connection refused (retryable)   (+2s)
+21:22:56 Attempt 4 ValidateTransfer ERROR ... connection refused (retryable)   (+4s)
+21:23:04 Attempt 5 ValidateTransfer ERROR ... connection refused (retryable)   (+8s)
+→ workflow FAILED (attempts exhausted, ~15s window after ~15s of backoff)
+```
+
+`temporal workflow describe` mid-retry showed the pending activity with the
+live attempt counter, next `ScheduledTime` and classified `LastFailure`:
+
+```
+ActivityId 5  Type ValidateTransfer  State Scheduled
+Attempt 5     MaximumAttempts 5      ScheduledTime 7 seconds from now
+LastFailure  "GET http://localhost:8093/v1/transfers/trf-1: ... connection refused (retryable)"
+```
+
+Rerun as `failmode-transfer-b` with transfer-svc restarted **inside the
+backoff window** (service up + `trf-1` recreated at t≈+5.5s): attempts 1–3
+failed (t+0/+1/+3s), **attempt 4 at t+7s succeeded**, then
+`AwaitRTSWindow`/`SubmitToRTS` completed on Attempt 1 → `AWAITING_SETTLEMENT`
+→ (after signal + worker restart, below) **COMPLETED, result "NOTIFIED"**.
+Event history shows the 7-second gap between schedule and start of the first
+activity — the retried attempts are otherwise invisible in history (they live
+in the pending-activity mutable state, as shown by `describe`):
+
+```
+ 5  13:23:51Z  ActivityTaskScheduled  ValidateTransfer
+ 6  13:23:58Z  ActivityTaskStarted    ← 7s = 3 failed attempts + backoff
+ 7  13:23:58Z  ActivityTaskCompleted
+```
+
+Honest caveat: transfer-svc keeps transfers **in-memory** (restart loses
+state), so the recovery included re-creating `trf-1` via `POST /v1/transfers`
+after the service restarted. The Temporal semantics (retry → resume →
+complete) are proven; the service's own statelessness is a known
+documented gap (see Wave-22 notes).
+
+Bonus classification evidence: workflow `transfer:trf-dedupe` referenced a
+nonexistent transfer → `GET ... -> 404` surfaced as
+`(type: HTTP_404, retryable: false)` and the workflow failed on **Attempt 1**
+— the 4xx-non-retryable / network-error-retryable classification
+(`internal/workflow/activities.go: httpError`) works live.
+
+### (b) Duplicate workflow start → deduped, treated as success
+
+Deterministic workflow IDs (`transfer:{id}`) make a retried enqueue a no-op.
+Live proof at three layers:
+
+1. **App enqueue path live**: transfer-svc started with
+   `TEMPORAL_HOST_PORT=127.0.0.1:7233`; `POST /v1/transfers` logged
+   `transfer: TransferWorkflow started id=transfer:trf-1 for transfer trf-1`
+   and the workflow appeared running.
+2. **Duplicate start against the live server** (CLI and raw SDK): both
+   returned the **existing run** (same RunId `01a2b287-…`, history still has
+   exactly ONE `WorkflowExecutionStarted`) with no error. Mechanism: the Go
+   SDK (v1.29.1, `internal_workflow_client.go:1637`) swallows
+   `WorkflowExecutionAlreadyStarted` by default
+   (`WorkflowExecutionErrorWhenAlreadyStarted=false`) and returns the
+   existing run.
+3. **Starter mapping**: `internal/workflow/starter.go: start()` maps
+   `WorkflowExecutionAlreadyStarted` to `nil` explicitly (belt-and-braces
+   for the reuse-policy/conflict-policy paths where the error does surface);
+   unit test `TestStartDedupesAlreadyStarted` — PASS.
+
+Net: duplicate orchestration cannot happen; exactly-once for side effects
+remains activity-level idempotency (as designed, see starter.go header).
+
+### (c) Query mid-flight (state visibility)
+
+While `failmode-transfer-b` was parked on the 30-day settlement selector:
+
+```
+$ temporal workflow query --workflow-id failmode-transfer-b --type state
+QueryResult  "AWAITING_SETTLEMENT"
+```
+
+matches the workflow's `SetQueryHandler(QueryState)` selector point. With
+the worker killed (below), the same query **times out** (`query timed out
+before a worker could process it`) — live proof the query handler executes
+on the worker, and that the workflow itself is paused-but-intact, not lost.
+
+### (d) Worker kill + restart mid-workflow → durable resume
+
+Worker (PID 5879) killed while `failmode-transfer-b` awaited settlement;
+signal sent into the void; worker restarted ~44s later. Event history:
+
+```
+23  13:23:58Z  TimerStarted               (30-day SLA timer)
+24  13:24:23Z  WorkflowExecutionSignaled  rts-settlement   ← durably recorded server-side
+25  13:24:23Z  WorkflowTaskScheduled
+26  13:24:28Z  WorkflowTaskTimedOut       ← worker dead; task returned to the queue
+27  13:24:28Z  WorkflowTaskScheduled      ← waits ~39s, nothing lost
+28  13:25:07Z  WorkflowTaskStarted        ← restarted worker (PID 6715) picks it up
+30  ActivityTaskScheduled  SettleTransferValue → Completed
+36  ActivityTaskScheduled  NotifyMember       → Completed
+42  13:25:07Z  WorkflowExecutionCompleted  Result "NOTIFIED"
+```
+
+Service-side effect confirmed post-resume: `GET /v1/transfers/trf-1` →
+`"state":"NOTIFIED"`, `settled_at` set. The signal sent while no worker was
+polling was **not** lost — it was recorded in history (event 24) and
+processed on resume.
+
+### Verdict (failure modes)
+
+| Experiment | Result |
+|---|---|
+| (a) activity down at start | Retry w/ exponential backoff (1s→8s observed), attempts visible in `describe`; recovery to COMPLETED when service returns inside the retry window; FAILED cleanly (no stuck workflow) when it doesn't |
+| (b) duplicate start | Deduped to the existing run at SDK+starter layers; single `WorkflowExecutionStarted` in history |
+| (c) mid-flight query | Returns live workflow state; times out (correctly) when the worker is down |
+| (d) worker kill/restart | `WorkflowTaskTimedOut` → task re-queued → resumed and COMPLETED; signal not lost |
+
+All four behaviors match the code's documented semantics; **no code
+changes**. All processes started for this pass were killed by PID at the end.

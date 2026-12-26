@@ -282,12 +282,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         txn, hist = body["txn"], body.get("history") or []
         tab = encode_tabular(txn, hist)
+        # Append-only contract (pfa_ml.features): a champion trained on
+        # an older, narrower encoder is scored on the matching PREFIX of
+        # the current feature vector (same rule as the promotion gate).
+        tab_dim = getattr(model, "tab_dim", tab.shape[0])
+        score_tab = tab[:tab_dim] if tab.shape[0] > tab_dim else tab
         seq = encode_sequence(hist)
         gnn_emb = np.zeros(32, dtype=np.float32)
         if "gnn_embedding" in body:
             gnn_emb = np.asarray(body["gnn_embedding"], dtype=np.float32)
         t0 = time.perf_counter()
-        score = model.score(tab, seq, gnn_emb)
+        score = model.score(score_tab, seq, gnn_emb)
         latency = time.perf_counter() - t0
         arm = _ab.arm(body.get("member_id", "anon"))
         flagged = score >= threshold

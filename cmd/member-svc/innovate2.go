@@ -14,6 +14,7 @@ import (
 	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/fraud"
 	"github.com/munisp/pfaengine/internal/httpsrv"
+	"github.com/munisp/pfaengine/internal/liveness"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/mortgage"
 	"github.com/munisp/pfaengine/internal/permify"
@@ -207,13 +208,32 @@ func (d *deps) claimsGet(w http.ResponseWriter, r *http.Request) {
 
 // ---- 8. succession ---------------------------------------------------------
 
+// successionNominate handles POST /api/v1/succession/nominations — the
+// nominee CREATE/UPDATE mutation (a nomination replaces the current one in
+// full, so update and delete ride the same route).
+//
+// Wave 20 pairing rollout: nominee changes are ALWAYS paired regardless of
+// amount — a nomination silently redirects every future death-benefit
+// payout, an identity-level change with no meaningful kobo threshold. The
+// caller must present a single-use liveness pairing ticket bound to
+// action_type "nominee.update", action_ref = member_id (fail-closed: 403
+// LIVENESS_PAIRING_REQUIRED; 503 when LIVENESS_PAIRING_KEY is unset).
+// Reads (successionGet / successionDue) stay unpaired.
 func (d *deps) successionNominate(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		MemberID      string                   `json:"member_id"`
-		Beneficiaries []succession.Beneficiary `json:"beneficiaries"`
+		MemberID       string                   `json:"member_id"`
+		Beneficiaries  []succession.Beneficiary `json:"beneficiaries"`
+		LivenessTicket string                   `json:"liveness_ticket,omitempty"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
+		return
+	}
+	if strings.TrimSpace(in.MemberID) == "" {
+		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", errStr("member_id is required"))
+		return
+	}
+	if !d.requireLivenessPairing(w, r, liveness.ActionTypeNomineeUpdate, in.MemberID, in.LivenessTicket) {
 		return
 	}
 	tenant := httpsrv.TenantOf(r)

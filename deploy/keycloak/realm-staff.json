@@ -1,0 +1,131 @@
+{
+  "realm": "staff",
+  "enabled": true,
+  "displayName": "PFAEngine Staff",
+  "displayNameHtml": "<div>PFAEngine <strong>Staff</strong></div>",
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": true,
+  "bruteForceProtected": true,
+  "permanentLockout": false,
+  "maxFailureWaitSeconds": 900,
+  "failureFactor": 5,
+
+  "accessTokenLifespan": 300,
+  "accessTokenLifespanForImplicitFlow": 0,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 28800,
+  "ssoSessionIdleTimeoutRememberMe": 0,
+  "ssoSessionMaxLifespanRememberMe": 0,
+  "offlineSessionIdleTimeout": 2592000,
+  "accessCodeLifespan": 60,
+  "accessCodeLifespanUserAction": 300,
+  "accessCodeLifespanLogin": 1800,
+  "revokeRefreshToken": true,
+  "refreshTokenMaxReuse": 0,
+
+  "roles": {
+    "realm": [
+      {
+        "name": "TENANT_ADMIN",
+        "description": "PFAEngine platform role: full tenant administration (Permify relation pfa_admin; implies every staff role in RequireRole)."
+      },
+      {
+        "name": "ADMIN",
+        "description": "PFAEngine legacy staff role alias (Permify relation pfa_admin)."
+      },
+      {
+        "name": "OPS",
+        "description": "PFAEngine platform role: operations (Permify relation ops)."
+      },
+      {
+        "name": "COMPLIANCE",
+        "description": "PFAEngine platform role: compliance / regulator-facing actions (Permify relation compliance)."
+      },
+      {
+        "name": "STAFF",
+        "description": "PFAEngine legacy staff role alias (Permify relation support)."
+      },
+      {
+        "name": "AUDITOR",
+        "description": "PFAEngine platform role: read-only audit access (Permify relation readonly)."
+      }
+    ]
+  },
+
+  "clients": [
+    {
+      "clientId": "pfaengine-staff",
+      "name": "PFAEngine Staff Portal / API audience",
+      "description": "Audience (aud) accepted by the PFAEngine Keycloak token validator (KEYCLOAK_AUDIENCE=pfaengine-staff). Confidential client used by the staff portal / oauth2-proxy forward-auth seam; direct access grants enabled for CLI/service login in dev.",
+      "enabled": true,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "CHANGE-ME-pfaengine-staff-secret",
+      "publicClient": false,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "frontchannelLogout": true,
+      "protocol": "openid-connect",
+      "fullScopeAllowed": true,
+      "redirectUris": [
+        "http://localhost/staff/*",
+        "http://localhost:8085/*",
+        "http://localhost:4180/oauth2/callback"
+      ],
+      "webOrigins": [
+        "http://localhost",
+        "http://localhost:8085"
+      ],
+      "defaultClientScopes": [
+        "profile",
+        "email",
+        "roles",
+        "web-origins"
+      ],
+      "protocolMappers": [
+        {
+          "name": "audience-pfaengine-staff",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "pfaengine-staff",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ],
+      "optionalClientScopes": [
+        "offline_access",
+        "address",
+        "phone",
+        "microprofile-jwt"
+      ]
+    }
+  ],
+
+  "users": [
+    {
+      "username": "bootstrap.admin",
+      "email": "bootstrap.admin@pfa.ng",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Bootstrap",
+      "lastName": "Admin",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "ChangeMe!123",
+          "temporary": true
+        }
+      ],
+      "realmRoles": ["TENANT_ADMIN"],
+      "requiredActions": ["CONFIGURE_TOTP"]
+    }
+  ]
+}

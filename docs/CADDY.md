@@ -84,23 +84,39 @@ open-appsec officially ships attachments for NGINX, Kong, Envoy and APISIX
    (signatures vs. open-appsec's ML); viable if the community attachment
    proves unstable.
 
-### 2.3 Caddy ↔ Keycloak (staff SSO seam)
+### 2.3 Caddy ↔ Keycloak (staff SSO seam — DOCUMENTED OPTIONAL)
 
 In-house authn (HMAC identity headers reified at the gateway) stays the
-primary API mechanism. The Caddyfile ships a **commented** `forward_auth`
-block for `/staff/*` targeting oauth2-proxy (or caddy-security) backed by
-the existing `keycloak` service. To enable:
+primary and only REQUIRED mechanism. The Caddyfile ships a **commented,
+documented-optional** `forward_auth` block for `/staff/*` targeting
+oauth2-proxy backed by the compose `keycloak` service.
 
-1. Create a `staff` realm + `staff-portal` client (confidential, standard
-   flow) in Keycloak (compose: `http://keycloak:8080`).
+What is now real (Keycloak wave — see docs/KEYCLOAK.md for the full
+architecture):
+
+- The compose `keycloak` service imports the **staff realm** on first
+  boot (`deploy/keycloak/realm-staff.json`, `--import-realm`): client
+  `pfaengine-staff` (the accepted `aud`), realm roles TENANT_ADMIN,
+  ADMIN, OPS, COMPLIANCE, STAFF, AUDITOR, and a bootstrap user.
+- The Go side accepts Keycloak RS256 bearer tokens as an ALTERNATIVE
+  issuer when `KEYCLOAK_ISSUER`/`KEYCLOAK_AUDIENCE` are set on the
+  identity service (`internal/keycloak`) — fail-closed, JWKS-cached.
+
+To enable the edge SSO gate:
+
+1. `docker compose up -d keycloak` (realm imports automatically;
+   bootstrap admin `bootstrap.admin` / `ChangeMe!123` — password reset is
+   forced on first login; see docs/KEYCLOAK.md §Operations).
 2. Add an `oauth2-proxy` service (`quay.io/oauth2-proxy/oauth2-proxy`),
    `--provider=keycloak-oidc`, `--oidc-issuer-url=http://keycloak:8080/realms/staff`,
+   `--client-id=pfaengine-staff`, `--client-secret` from `.env` (rotate
+   the imported placeholder — never commit the real secret),
    `--reverse-proxy=true`, `--upstream=static://202`, cookie secret from
-   `.env` (never committed).
+   `.env`.
 3. Uncomment the `forward_auth` block in `deploy/caddy/Caddyfile`
    (`oauth2-proxy:4180`, `copy_headers X-Auth-Request-User ...`) and reload.
-4. Staff APIs remain claims-gated app-side; forward-auth is a UX/SSO gate,
-   not an authorization boundary.
+4. Staff APIs remain claims-gated app-side; forward-auth is a UX/SSO
+   gate, not an authorization boundary.
 
 ### 2.4 Caddy ↔ api-gateway (defense in depth)
 

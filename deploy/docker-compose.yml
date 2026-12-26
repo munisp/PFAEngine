@@ -68,15 +68,48 @@ services:
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       CLUSTER_ID: pfaengine-kraft-cluster-001
 
+  # Keycloak — OPTIONAL alternative OIDC issuer for staff tokens
+  # (internal/keycloak, docs/KEYCLOAK.md). In-house HMAC authn stays
+  # primary; this service is not on the critical path of any Go service.
+  #
+  # DEV ONLY: start-dev (embedded dev-file store, weak admin credentials,
+  # relaxed hostname checks). NEVER ship start-dev to production — use
+  # `start` with Postgres + KC_DB and a real KC_HOSTNAME (docs/KEYCLOAK.md
+  # §Operations).
   keycloak:
     image: quay.io/keycloak/keycloak:26.0
-    command: start-dev
+    # --import-realm loads deploy/keycloak/realm-staff.json (client
+    # pfaengine-staff + staff realm roles + bootstrap user). Realms that
+    # already exist in kcdata are NOT re-imported; `docker compose down -v`
+    # (or delete the realm) to re-import.
+    command: start-dev --import-realm
     environment:
       KEYCLOAK_ADMIN: admin
       KEYCLOAK_ADMIN_PASSWORD: admin
+      # Canonical issuer URL for the compose network: the iss claim in
+      # minted tokens is http://keycloak:8080/realms/staff, which is
+      # exactly what Go services validate via KEYCLOAK_ISSUER. Host-side
+      # browsers reach the console at http://localhost:8085 (start-dev
+      # relaxes hostname checks); see docs/KEYCLOAK.md §Operations.
+      KC_HOSTNAME: http://keycloak:8080
+      # KC 25+ serves /health/* on the management port (default 9000).
+      KC_HEALTH_ENABLED: "true"
     ports: ["8085:8080"]
-    # start-dev uses the embedded dev-file store under /opt/keycloak/data.
-    volumes: ["kcdata:/opt/keycloak/data"]
+    volumes:
+      - "kcdata:/opt/keycloak/data"
+      - "./keycloak:/opt/keycloak/data/import:ro"
+    # Healthcheck: the image ships no curl/wget; use bash /dev/tcp against
+    # the management port readiness endpoint.
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\r\nHost: keycloak\r\nConnection: close\r\n\r\n' >&3 && grep -q '200 OK' <&3"
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
 
   temporal:
     image: temporalio/auto-setup:1.25
@@ -776,8 +809,19 @@ services:
       context: ./caddy
       args:
         # Optional open-appsec WAF module — set CADDY_WITH_OPENAPPSEC=true in
-        # .env AND run an open-appsec agent before enabling the Caddyfile block.
+        # .env, start the agent (`docker compose --profile waf up` — service
+        # below), THEN uncomment the Caddyfile block (deploy/caddy/Caddyfile
+        # tail). Full procedure: docs/OPENAPPSEC.md.
         WITH_OPENAPPSEC: ${CADDY_WITH_OPENAPPSEC:-false}
+    # Shareable IPC namespace so the open-appsec agent (profile `waf`) can
+    # join it with `ipc: service:caddy` — the attachment↔engine shm
+    # transport needs a COMMON /dev/shm (the agent creates
+    # /dev/shm/check-point/* sockets and __cp_nano_* ring queues there).
+    # Harmless when the profile is off: caddy simply gets its own IPC
+    # namespace. docs/OPENAPPSEC.md §IPC. (The module docs' alternative is
+    # `ipc: host` on BOTH services; we deliberately do NOT expose the host
+    # IPC namespace to the edge.)
+    ipc: shareable
     environment:
       # Public FQDN for automatic HTTPS. Default "localhost" uses Caddy's
       # internal CA (dev). Production: DOMAIN=api.<your-domain> in .env.
@@ -807,6 +851,52 @@ services:
       timeout: 3s
       retries: 3
       start_period: 10s
+
+  # ---- WAF: open-appsec agent (OPT-IN — profile `waf`, docs/OPENAPPSEC.md)
+  # Nano engine that receives /api/* traffic for inspection from the Caddy
+  # attachment (github.com/580132/caddy-openappsec, compiled in when
+  # CADDY_WITH_OPENAPPSEC=true) over a shared-memory transport. Everything
+  # is OFF by default: `docker compose up` never starts this service, the
+  # stock caddy build has no module, and the Caddyfile block is commented.
+  # Enable:  1) CADDY_WITH_OPENAPPSEC=true docker compose --profile waf build caddy
+  #          2) uncomment the openappsec block in deploy/caddy/Caddyfile
+  #          3) docker compose --profile waf up -d
+  openappsec-agent:
+    # Pinned tag+digest (amd64 manifest digest resolved 2026-12-26 via the
+    # ghcr.io registry API). NEVER :latest — upstream has shipped shared-
+    # memory protocol revisions on :latest that break every attachment
+    # ("isCorruptedShmem"; see the caddy-openappsec module's
+    # docs/real-agent-deployment.md). Bump deliberately and re-verify.
+    image: ghcr.io/openappsec/agent:1.1.31@sha256:e101ff04e5cd3f9a3096f10151228868c86a8d32830b426c9b00d955da25c669
+    profiles: ["waf"]
+    # Join caddy's IPC namespace (caddy is `ipc: shareable`): the shm
+    # transport lives entirely in the shared /dev/shm.
+    ipc: service:caddy
+    environment:
+      # Standalone LOCAL management: no AGENT_TOKEN (no SaaS WebUI). The
+      # declarative policy is read from the mounted /ext/appsec volume
+      # (deploy/openappsec/local_policy.yaml — REAL policy: detect-learn
+      # ladder, API-tuned practice, webhook-signature exception).
+      # autoPolicyLoad re-applies the file automatically (~30s) on edits;
+      # manual equivalent: open-appsec-ctl --apply-policy.
+      autoPolicyLoad: "true"
+      registered_server: "Caddy Server"
+      # user_email: ${APPSEC_EMAIL:-}  # optional SaaS registration only
+    volumes:
+      # /ext/appsec MUST contain local_policy.yaml for standalone mode
+      # (mount the directory, not the file — the agent also writes its
+      # applied-policy state alongside it).
+      - ./openappsec:/ext/appsec
+      - appsec_conf:/etc/cp/conf
+      - appsec_data:/etc/cp/data
+      - appsec_logs:/var/log/nano_agent
+    # --no-upgrade: the agent must never self-upgrade past the pinned image
+    # (shm protocol compatibility is pinned with the tag, see above).
+    command: /cp-nano-agent --no-upgrade
+    depends_on:
+      caddy:
+        condition: service_started
+    restart: unless-stopped
 
   # ---- API plane: APISIX standalone behind the Caddy edge (docs/APISIX.md) ----
   apisix:
@@ -910,3 +1000,8 @@ volumes:
   backupdata:
   caddy_data:
   caddy_config:
+  # open-appsec agent state (profile `waf` only) — policy state, learned
+  # model data, and engine logs persist across recreations.
+  appsec_conf:
+  appsec_data:
+  appsec_logs:

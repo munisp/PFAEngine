@@ -23,6 +23,7 @@ import (
 	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/capital"
 	"github.com/munisp/pfaengine/internal/httpsrv"
+	"github.com/munisp/pfaengine/internal/keycloak"
 	"github.com/munisp/pfaengine/internal/kyc"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/onboarding"
@@ -430,6 +431,13 @@ func main() {
 		appx.JSON(w, 200, kycSvc.Consents(r.URL.Query().Get("person_id")))
 	})
 
+	// Keycloak (optional alternative issuer): a visibility log only — the
+	// composition happens in secure(). In-house HMAC authn stays primary;
+	// unset KEYCLOAK_ISSUER means zero behaviour change.
+	if kc := keycloak.ConfigFromEnv(); kc.Enabled() {
+		log.Printf("identity: keycloak OIDC alternative issuer enabled (issuer=%s audience=%q) — in-house HMAC authn stays primary", kc.Issuer, kc.Audience)
+	}
+
 	// Route auth (remediation wave): fail-closed verified-claims on every
 	// route except the anonymous allowlist (token issuance). Tenant
 	// resolution stays outermost, matching the member-svc chain order.
@@ -445,9 +453,13 @@ func identityPublicPath(r *http.Request) bool {
 }
 
 // secure wraps the identity mux with verified-claims auth inside tenant
-// resolution (same chain order as member-svc).
+// resolution (same chain order as member-svc). When KEYCLOAK_ISSUER is
+// set, Keycloak OIDC RS256 tokens are accepted as an ALTERNATIVE issuer
+// (JWT-shaped tokens the in-house HMAC verifier rejects are tried against
+// the realm JWKS, fail-closed); unset, the verifier is returned unchanged
+// and in-house HMAC authn stays the only issuer (docs/KEYCLOAK.md).
 func secure(v authn.Verifier, devMode bool, next http.Handler) http.Handler {
-	return appx.TenantMiddleware(httpsrv.RequireAuth(v, devMode, identityPublicPath)(next))
+	return appx.TenantMiddleware(httpsrv.RequireAuth(keycloak.NewVerifierFromEnv(v), devMode, identityPublicPath)(next))
 }
 
 // writeOnbError maps onboarding domain errors onto HTTP statuses.

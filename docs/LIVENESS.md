@@ -117,12 +117,38 @@ proof non-fungible:
   `liveness.pairing.rejected` are appended to the WORM chain with the
   action tuple and a coarse reason — **never the ticket material**.
 
-### Enforcement points (this wave)
+### Enforcement points (coverage)
 
 | Flow | Rule |
 |---|---|
 | `POST /v1/members/{id}/micropension/withdrawals` | amount_kobo ≥ `LIVENESS_REQUIRED_ABOVE_KOBO` (default ₦1,000,000 = 100,000,000 kobo) requires a ticket bound to `withdrawal` / `micropension:{memberID}` (pass it as `liveness_ticket`). ₦1 below the threshold is free; the threshold itself requires pairing. |
 | `POST /v1/esign/sessions` + `.../sign` | sessions created with `"require_liveness": true` always require a ticket bound to `esign` / `{session_id}` at signing time (in addition to the OTP). The flag persists (`db/migrations/0040_esign_require_liveness.sql`) so a restart can never silently downgrade the requirement. |
+| `POST /v1/succession/nominations` (member-svc) | **always paired, regardless of amount**: a nomination silently redirects every future death-benefit payout — an identity-level change with no meaningful kobo threshold. Create, update (a nomination replaces the current one in full) and delete ride this route; the ticket is bound to `nominee.update` / `{member_id}`. Reads (`GET .../nominations`, `GET .../due`) are NOT paired. |
+| `POST /v1/claims/{id}/instruct-payment` (benefit-svc) | claim amount ≥ `LIVENESS_REQUIRED_ABOVE_KOBO` (default ₦1m) requires a ticket bound to `claim.instruct_payment` / `{claim_id}` (MoveMoney: debits the member RSA against PAYOUT-CLEARING). Below the threshold is free. |
+| `POST /v1/claims/{id}/confirm-paid` (benefit-svc) | same kobo threshold, ticket bound to `claim.confirm_paid` / `{claim_id}` (MoveMoney: settles PAYOUT-CLEARING → PAYOUT-SETTLED). |
+
+Benefit-svc pairing notes (Wave 20 rollout): pairing tickets are
+verified by the process that issued them (the engine is in-memory), so
+**benefit-svc mints its own tickets** with the same shared
+`internal/liveness` engine and the same `LIVENESS_PAIRING_KEY` — no
+duplicated crypto. Its challenge/verify routes live under the claims
+namespace because the gateway owns top-level `/api/v1/liveness` on
+member-svc:
+
+- `POST /v1/claims/liveness/challenges` `{session_id, action_type,
+  action_ref}` → bound challenge (staff-gated, like the payout routes).
+- `POST /v1/claims/liveness/verify` `{challenge_id, nonce, results}` →
+  verdict + `pairing_ticket` on PASS (fail-closed 503 when the HMAC key
+  is unset).
+
+The enforcement contract is identical everywhere: missing/invalid/
+expired/replayed/wrong-action ticket → `403 LIVENESS_PAIRING_REQUIRED`;
+`LIVENESS_PAIRING_KEY` unset → `503 LIVENESS_PAIRING_UNCONFIGURED`.
+Audit events `liveness.pairing.issued` / `.verified` / `.rejected` are
+appended with the action tuple and a coarse reason — never the ticket
+material. The death-claim payout path (`payoutDeathClaim`, internal
+service call after the PenCom dual-control stage) is deliberately not
+ticket-gated: it is not a client-reachable mutation.
 
 ### Env knobs (pairing)
 

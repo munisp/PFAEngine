@@ -13,7 +13,7 @@ older champion on a PREFIX view of a newer feature window
 (continuous._champion_window_scores), which is only valid while this
 contract holds.
 
-Tabular layout (TABULAR_DIM = 27):
+Tabular layout (TABULAR_DIM = 31):
   idx 0   log1p(amount) / 12
   idx 1   amount / mean(history amounts), capped /10
   idx 2   dormancy: days since last txn, capped at 365, /365
@@ -41,6 +41,19 @@ Tabular layout (TABULAR_DIM = 27):
           beneficiary_change event, capped at 90, /90 (1.0 = none/far)
   idx 26  account age at strike: days since first observed txn,
           capped at 720, /720 (0.0 = no history)
+  ---- Wave 21 burst-shape features (A2 throttle-evasion / A3 geo-jump
+  robustness; see docs/ML-A2-A4-EVASION.md) ----
+  idx 27  velocity over a trailing 24h window (cross-day), capped /12.
+          The 60-minute velocity at idx 3 is evaded by pushing the txn
+          one day out (adversarial.mut_throttle); a trailing-24h count
+          still sees yesterday's burst.
+  idx 28  channel diversity within the trailing 24h window including
+          the current txn, capped /3 (velocity rings hop channels).
+  idx 29  device diversity within the trailing 24h window including the
+          current txn, capped /2 (rings cycle handsets/SIMs).
+  idx 30  rapid cross-state movement: 1.0 iff any history txn within
+          the trailing 360 minutes is in a different state
+          (impossible-travel proxy for A3).
 
 No-leakage: every feature is a pure function of (txn, history) — the
 data available at scoring time. is_fraud / archetype / hn_kind are
@@ -56,10 +69,10 @@ from typing import Iterable
 
 import numpy as np
 
-FEATURE_VERSION = 2
+FEATURE_VERSION = 3
 CHANNELS = ["ussd", "mobile", "web", "branch", "agent"]
 KINDS = ["contribution", "withdrawal", "transfer", "inquiry", "beneficiary_change"]
-TABULAR_DIM = 27
+TABULAR_DIM = 31
 SEQ_LEN = 16
 SEQ_DIM = 8
 
@@ -77,8 +90,9 @@ def encode_tabular(txn: dict, history: list[dict]) -> np.ndarray:
 
     history: prior transactions (same member), oldest first.
     Indices 0..19 are frozen (see module docstring); Wave 20 features
-    live at indices 20..26 and are computed only from (txn, history) —
-    everything available at inference time.
+    live at indices 20..26 and Wave 21 burst-shape features at 27..30 —
+    all computed only from (txn, history), everything available at
+    inference time.
     """
     amount = txn["amount_kobo"] / 100.0  # naira
     hist_amts = [h["amount_kobo"] / 100.0 for h in history if h["amount_kobo"] > 0]
@@ -146,6 +160,35 @@ def encode_tabular(txn: dict, history: list[dict]) -> np.ndarray:
     f_acct_age = (min(txn["day"] - history[0]["day"], 720) / 720.0) \
         if history else 0.0
 
+    # ---- Wave 21: burst-shape features. A2's documented evasion
+    # regression is the throttle attack (push the txn +1 day so the
+    # 60-minute velocity window at idx 3 zeroes out); the generator's
+    # A2 was also single-channel/single-device, so "mobile-channel
+    # burst from the member's own phone" was the ONLY learned A2
+    # surface. These features widen that surface: a trailing-24h
+    # window the +1-day throttle cannot escape, and channel/device
+    # diversity inside the burst. A3 gets an impossible-travel proxy
+    # that does not depend on the novel-state flag alone.
+    def _within_min(h, minutes: int) -> bool:
+        dt = ((txn["day"] - h["day"]) * 1440
+              + txn["minute_of_day"] - h["minute_of_day"])
+        return 0 <= dt <= minutes
+
+    win24 = [h for h in history if _within_min(h, 1440)]
+    # 27: trailing-24h velocity (cross-day), capped /12.
+    f_vel_24h = min(len(win24), 12) / 12.0
+    # 28: channel diversity inside the 24h window, incl. current txn.
+    f_chan_div = min(len({h.get("channel") for h in win24}
+                       | {txn.get("channel")}), 3) / 3.0
+    # 29: device diversity inside the 24h window, incl. current txn.
+    f_dev_div = min(len({h.get("device_id") for h in win24}
+                      | {txn.get("device_id")}), 2) / 2.0
+    # 30: rapid cross-state movement (impossible travel proxy): any
+    # history txn within the trailing 6h in a different state.
+    f_state_move = 1.0 if any(h.get("state") != txn.get("state")
+                              and _within_min(h, 360)
+                              for h in history) else 0.0
+
     vec = (
         [math.log1p(amount) / 12.0, ratio / 10.0, dormancy, vel / 8.0,
          novel_dev, novel_state, txn["minute_of_day"] / 1440.0,
@@ -153,7 +196,8 @@ def encode_tabular(txn: dict, history: list[dict]) -> np.ndarray:
         + _one_hot(txn["channel"], CHANNELS)
         + _one_hot(txn["kind"], KINDS)
         + [f_days_contrib, f_contrib_cv, f_dorm_amt, f_prior_max,
-           f_channel_consist, f_bc_prox, f_acct_age]
+           f_channel_consist, f_bc_prox, f_acct_age,
+           f_vel_24h, f_chan_div, f_dev_div, f_state_move]
     )
     assert len(vec) == TABULAR_DIM, len(vec)
     return np.asarray(vec, dtype=np.float32)

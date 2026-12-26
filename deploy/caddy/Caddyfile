@@ -83,6 +83,42 @@
 	# preserving the gateway-bypass topology (HMAC is verified app-side,
 	# fail-closed). Identity headers already stripped above.
 	handle /api/* {
+		# ---- open-appsec WAF attachment (UNCOMMENT-READY, off by default) ----
+		# Requires: (1) CADDY_WITH_OPENAPPSEC=true build
+		# (deploy/caddy/Dockerfile), (2) the agent running
+		# (`docker compose --profile waf up`, deploy/openappsec/), (3) the
+		# detect-learn bake-in per docs/OPENAPPSEC.md before trusting
+		# verdicts. The attachment scopes the WAF to /api/* only — the
+		# static SPAs below are never inspected.
+		#
+		# Placement: the module registers `openappsec` BEFORE `reverse_proxy`
+		# in Caddy's directive order, so it wraps the proxy even with
+		# rate_limit textually after it; rate_limit runs first (cheap 429
+		# reject before engine inspection — verdict flow unaffected).
+		#
+		# mode prevent = the attachment ENFORCES engine verdicts; nothing is
+		# actually blocked while the agent policy is detect-learn (the
+		# engine returns ACCEPT verdicts and only logs). The detect→prevent
+		# ladder is therefore a POLICY-ONLY flip
+		# (deploy/openappsec/local_policy.yaml + autoPolicyLoad) — no Caddy
+		# reload needed.
+		#
+		# fail_open true: if the agent dies or the shm transport breaks,
+		# traffic passes uninspected — availability over inspection (NFR-01:
+		# a fail-closed WAF blocking member traffic is an availability
+		# incident). FLIP PROCEDURE (fail_open false): only after
+		# prevent-learn has run ≥1 full release cycle with zero unexplained
+		# blocks AND the agent has restart-on-fail coverage; steps in
+		# docs/OPENAPPSEC.md §fail-closed.
+		#
+		# openappsec {
+		# 	engine {
+		# 		transport shm      # linux shared-memory via shared /dev/shm
+		# 		family_name caddy  # names the __cp_nano_* ring queues; unique per Caddy instance
+		# 	}
+		# 	mode prevent
+		# 	fail_open true
+		# }
 		rate_limit {
 			zone api_public {
 				key {http.request.remote.host}
@@ -104,9 +140,13 @@
 	# When a staff-portal container exists, replace the file_server with:
 	#   reverse_proxy staff-portal:80
 	handle /staff/* {
-		# forward_auth seam — staff SSO via Keycloak OIDC (oauth2-proxy or
-		# caddy-security). DISABLED until the realm exists; enablement steps in
-		# docs/CADDY.md §Keycloak. In-house authn stays primary for APIs.
+		# DOCUMENTED-OPTIONAL: staff SSO forward-auth via Keycloak OIDC
+		# (oauth2-proxy). The staff realm is real — compose keycloak imports
+		# deploy/keycloak/realm-staff.json — but this block stays commented
+		# by default: in-house HMAC authn (verified app-side, fail-closed)
+		# remains the primary and only REQUIRED mechanism. Enablement steps:
+		# docs/CADDY.md §2.3. Even when enabled this is a UX/SSO gate for the
+		# portal SPA only — staff APIs keep their own verified-claims checks.
 		#
 		# forward_auth oauth2-proxy:4180 {
 		# 	uri /oauth2/auth
@@ -141,18 +181,10 @@
 		file_server
 	}
 
-	# ---- open-appsec WAF (community module github.com/580132/caddy-openappsec)
-	# Enable with a WITH_OPENAPPSEC=true build (deploy/caddy/Dockerfile) plus an
-	# open-appsec agent sidecar (ghcr.io/openappsec/agent, shared IPC/shm).
-	# fail_open true initially: an unreachable engine never blocks members;
-	# flip to false only after a learn/detect bake-in (docs/CADDY.md §WAF).
-	#
-	# openappsec {
-	# 	engine {
-	# 		transport shm
-	# 		family_name caddy
-	# 	}
-	# 	mode prevent
-	# 	fail_open true
-	# }
+	# ---- open-appsec WAF ---------------------------------------------------
+	# The live (uncomment-ready) attachment block sits inside `handle /api/*`
+	# above — scoped to the JSON APIs, with the full enable + ladder
+	# procedure. Agent policy: deploy/openappsec/local_policy.yaml
+	# (detect-learn start). Architecture, false-positive runbook and the
+	# promote-to-prevent / fail-closed runbooks: docs/OPENAPPSEC.md.
 }

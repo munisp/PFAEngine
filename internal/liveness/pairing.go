@@ -66,6 +66,19 @@ const (
 	// ActionTypeESign binds a ticket to one e-sign ceremony; the action_ref
 	// is the esign session id.
 	ActionTypeESign = "esign"
+	// ActionTypeNomineeUpdate binds a ticket to one nominee/succession
+	// change (create, update or delete of a member's nominations); the
+	// action_ref is the member/RSA id. Nominee changes are ALWAYS paired
+	// regardless of amount: they redirect every future death-benefit
+	// payout, an identity-level change with no kobo threshold.
+	ActionTypeNomineeUpdate = "nominee.update"
+	// ActionTypeClaimInstructPayment binds a ticket to one benefit-claim
+	// payment instruction (MoveMoney); the action_ref is the claim id.
+	ActionTypeClaimInstructPayment = "claim.instruct_payment"
+	// ActionTypeClaimConfirmPaid binds a ticket to one benefit-claim paid
+	// confirmation (settlement of the payout clearing account, MoveMoney);
+	// the action_ref is the claim id.
+	ActionTypeClaimConfirmPaid = "claim.confirm_paid"
 )
 
 var (

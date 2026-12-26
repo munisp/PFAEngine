@@ -53,10 +53,14 @@ var documentedElsewhere = map[string]string{
 	"POST /v1/death-claims/{id}/pencom-submit":                 "cmd/benefit",
 	"POST /v1/death-claims/{id}/pencom-decision":               "cmd/benefit",
 	"POST /v1/claims/{id}/pencom-decision":                     "cmd/benefit",
-	"POST /v1/transfers":                                       "cmd/transfer",
-	"GET /v1/funds/{id}/nav":                                   "cmd/fund-pricing",
-	"POST /v1/funds/{id}/nav":                                  "cmd/fund-pricing",
-	"POST /v1/webhooks":                                        "cmd/api-gateway (BFF route)",
+	// Wave 20 pairing rollout: benefit-svc action-bound liveness for the
+	// claim payout gates (top-level /v1/liveness stays on member-svc).
+	"POST /v1/claims/liveness/challenges": "cmd/benefit",
+	"POST /v1/claims/liveness/verify":     "cmd/benefit",
+	"POST /v1/transfers":                  "cmd/transfer",
+	"GET /v1/funds/{id}/nav":              "cmd/fund-pricing",
+	"POST /v1/funds/{id}/nav":             "cmd/fund-pricing",
+	"POST /v1/webhooks":                   "cmd/api-gateway (BFF route)",
 }
 
 // TestOpenAPIContract asserts the member-svc route table and

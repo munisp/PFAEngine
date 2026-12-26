@@ -7,9 +7,12 @@ Distributions are shaped from public-domain knowledge of the Nigerian CPS:
     contributions are small and irregular.
   - Fraud archetypes calibrated to common PFA fraud patterns:
       A1 dormant-then-large (long-inactive RSA suddenly moved)
-      A2 velocity spike (many transactions in minutes)
-      A3 geo-jump (logins from distant states within an hour)
-      A4 agent bust-out (field agent farms many new RSAs then drains)
+      A2 velocity spike (many transactions in minutes; Wave 21:
+         channel-hopping, device-cycling burst)
+      A3 geo-jump (logins from distant states within an hour; Wave 21:
+         variable gap/channel, sometimes a fresh ring device)
+      A4 agent bust-out (field agent farms many new RSAs then drains;
+         Wave 21: variable time/amount, sometimes off-agent-channel)
       A5 account takeover (channel flip + beneficiary change + withdrawal)
   - Hard negatives (H1-H5): LEGIT patterns that resemble fraud (salary-day
     bulk remittances, dormant-then-small reactivation, family device
@@ -348,32 +351,68 @@ class Generator:
                                      m.state, day, r.randint(0, 1439),
                                      dev, 1, "A1"))
             elif kind == "A2":  # velocity spike
-                base_min = r.randint(0, 1380)
+                # Wave 21 realism: real velocity fraud is channel/IP
+                # hopping — the ring drives the burst across channels
+                # (app session, USSD fallback, web) and cycles handsets
+                # (SIM-swap / ring devices), with jittered spacing and
+                # varying small amounts. The pre-Wave-21 generator
+                # hammered one fixed channel ("mobile") from the
+                # victim's own device at a fixed 0.3x salary — a
+                # generator-given surface the model overfit, which is
+                # why the throttle mutation evaded it (see
+                # docs/ML-A2-A4-EVASION.md).
+                base_min = r.randint(0, 1400)
+                burst_devs = [m.device_id] + \
+                    [f"{ring_dev}-a2{k}"
+                     for k in range(r.randint(1, 2))]
                 for k in range(r.randint(4, 8)):
+                    chan = r.choices(["mobile", "web", "ussd"],
+                                     weights=[0.55, 0.25, 0.20])[0]
                     self.txns.append(Txn(self._next_txn_id(), m.member_id,
                                          r.choice(["withdrawal", "transfer"]),
-                                         int(m.salary_monthly_kobo * 0.3),
-                                         "mobile", m.state, day,
-                                         min(base_min + k * r.randint(2, 8),
-                                             1439), m.device_id, 1, "A2"))
+                                         int(m.salary_monthly_kobo
+                                             * r.uniform(0.15, 0.45)),
+                                         chan, m.state, day,
+                                         min(base_min + k * r.randint(1, 15),
+                                             1439),
+                                         r.choice(burst_devs), 1, "A2"))
             elif kind == "A3":  # geo-jump
                 far_opts = [s for s in NG_STATES
                             if _haversine_km(m.state, s) > 700]
                 far = r.choice(far_opts) if far_opts else max(
                     NG_STATES, key=lambda s: _haversine_km(m.state, s))
+                # Wave 21 realism: the jump is not a clockwork 45-minute
+                # mobile-only hop on the victim's daily driver — the gap
+                # varies (20-120 min), the withdrawal channel varies,
+                # and ~25% ride a fresh ring device (SIM-swap path).
+                inq_min = r.randint(420, 1290)
+                dev = m.device_id if r.random() < 0.75 else ring_dev
+                chan = "mobile" if r.random() < 0.7 else "web"
                 self.txns.append(Txn(self._next_txn_id(), m.member_id,
                                      "inquiry", 0, "mobile", m.state, day,
-                                     700, m.device_id, 0))
+                                     inq_min, m.device_id, 0))
                 self.txns.append(Txn(self._next_txn_id(), m.member_id,
                                      "withdrawal",
-                                     int(m.salary_monthly_kobo * 1.5),
-                                     "mobile", far, day, 745, m.device_id,
-                                     1, "A3"))
+                                     int(m.salary_monthly_kobo
+                                         * r.uniform(1.2, 2.0)),
+                                     chan, far, day,
+                                     min(inq_min + r.randint(20, 120),
+                                         1439), dev, 1, "A3"))
             elif kind == "A4":  # agent bust-out: agent's device across many RSAs
+                # Wave 21 realism: the drain is not a clockwork 10:00
+                # "agent"-channel withdrawal of exactly 2x salary —
+                # agents cash out through the day, amounts vary, and
+                # ~30% route via web/ussd on the agent's own handset
+                # (assisted withdrawal), so the agent CHANNEL alone is
+                # not the whole footprint (the shared agent DEVICE is).
+                chan = "agent" if r.random() < 0.7 \
+                    else r.choice(["web", "ussd"])
                 self.txns.append(Txn(self._next_txn_id(), m.member_id,
                                      "withdrawal",
-                                     int(m.salary_monthly_kobo * 2.0), "agent",
-                                     m.state, day, 600,
+                                     int(m.salary_monthly_kobo
+                                         * r.uniform(1.5, 4.0)),
+                                     chan, m.state, day,
+                                     r.randint(480, 1200),
                                      f"dev-agent-{m.agent_id}", 1, "A4"))
             else:  # A5 account takeover
                 dev = ring_dev if r.random() < 0.6 else m.device_id
@@ -558,14 +597,22 @@ class Generator:
                     amount_kobo=amt, channel="mobile", state=far, day=day,
                     minute_of_day=745, device_id=m.device_id)
             elif kind == "H8":
-                # payday burst: several small txns inside ~an hour
+                # payday burst: several small txns inside ~an hour on
+                # payday. Wave 21: ~40% of bursts legitimately span
+                # channels (balance check on ussd, transfer on mobile,
+                # top-up on web) so burst channel diversity stays an
+                # honest OVERLAP with the new channel-hopping A2, not a
+                # free separator.
                 base_min = r.randint(0, 1400)
+                mixed = r.random() < 0.4
                 for k in range(r.randint(3, 6)):
                     add(hn_kind=kind, member_id=m.member_id,
                         kind=r.choice(["inquiry", "transfer", "contribution"]),
                         amount_kobo=int(m.salary_monthly_kobo * 0.3)
                         if k % 3 else 0,
-                        channel="mobile", state=m.state, day=day,
+                        channel=(r.choice(["mobile", "ussd", "web"])
+                                 if mixed and k else "mobile"),
+                        state=m.state, day=day,
                         minute_of_day=min(base_min + k * r.randint(3, 15),
                                           1439),
                         device_id=m.device_id)

@@ -74,8 +74,15 @@ def load_champion_model(registry: Registry | None = None,
 
 def score_sample(model: FraudFusion, txn: dict, history: list[dict]) -> float:
     """Score one (txn, history) exactly like the serving path does for a
-    member without a precomputed graph embedding (cold start zeros)."""
+    member without a precomputed graph embedding (cold start zeros).
+    Features are append-only (pfa_ml.features): when the model was
+    trained on an older, narrower encoder it is scored on the matching
+    PREFIX of the current vector — the same contract the promotion gate
+    uses (continuous._champion_window_scores)."""
     tab = encode_tabular(txn, history)
+    tab_dim = getattr(model, "tab_dim", tab.shape[0])
+    if tab.shape[0] > tab_dim:
+        tab = tab[:tab_dim]
     seq = encode_sequence(history)
     return model.score(tab, seq, _EMB_ZEROS)
 

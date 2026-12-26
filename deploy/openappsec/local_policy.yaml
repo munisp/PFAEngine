@@ -1,0 +1,165 @@
+# open-appsec LOCAL (declarative) policy for the PFAEngine edge.
+# Schema: v1beta1 — the stable local-policy schema understood by every
+# released agent (v1beta2 is still beta upstream; see
+# docs.openappsec.io "Local Policy File (Advanced)").
+#
+# Mounted into the agent container at /ext/appsec/local_policy.yaml
+# (deploy/docker-compose.yml, profile `waf`). With autoPolicyLoad=true the
+# agent re-applies this file automatically ~30 s after an edit; otherwise:
+#   docker compose --profile waf exec openappsec-agent open-appsec-ctl --apply-policy
+#
+# SCOPE: the Caddy attachment (github.com/580132/caddy-openappsec) is wired
+# ONLY around the /api/* handle block (deploy/caddy/Caddyfile), so this
+# policy governs JSON API traffic exclusively — the static SPAs never reach
+# the engine. Per-asset specific-rules can be added later if non-API
+# traffic is brought under the WAF.
+#
+# LADDER (docs/OPENAPPSEC.md §promote):
+#   1. detect-learn  (this file as shipped) — full inspection, zero blocking
+#   2. prevent-learn — flip policies.default.mode AND every override-mode
+#      below after the bake-in (grep this file for detect-learn)
+#   3. fail_open false — only after prevent-learn has run clean; a
+#      fail-closed WAF blocking member traffic is an availability incident
+#      (NFR-01).
+
+policies:
+  default:
+    # START MODE: detect-learn. The ML engine inspects everything and logs
+    # what it WOULD have prevented; verdicts stay ACCEPT so members are
+    # never blocked while the model learns the API's traffic shape.
+    mode: detect-learn
+    practices:
+      - pfaengine-api-practice
+    triggers:
+      - pfaengine-log-trigger
+    custom-response: pfaengine-api-403
+    exceptions:
+      - pfaengine-webhook-signature-fields
+  # No per-host/path overrides yet: the attachment already scopes
+  # inspection to /api/* (see header comment). Add entries here when a
+  # second asset class (e.g. the staff portal) is brought under the WAF.
+  specific-rules: []
+
+practices:
+  - name: pfaengine-api-practice
+    # Snort signature practice (SQLi/XSS/path-traversal/Log4Shell-class
+    # rules). configmap is k8s-only; on docker the signature set ships
+    # inside the agent image — an empty list means "use the bundled set".
+    # override-mode mirrors the policy ladder (flip with mode above).
+    snort-signatures:
+      configmap: []
+      override-mode: detect-learn
+    web-attacks:
+      # open-appsec's contextual ML engine. minimum-confidence high (not
+      # critical): during learn/detect we want visibility into medium-high
+      # confidence hits so the false-positive runbook has data to tune
+      # against; revisit to `critical` if detect volume is too noisy.
+      minimum-confidence: high
+      override-mode: detect-learn
+      # Sized to the platform edge contract, NOT the upstream defaults:
+      # the Caddy edge caps request bodies at 15 MiB
+      # (deploy/caddy/Caddyfile request_body.max_size 15728640), so the
+      # engine never sees more — 15360 KB == 15 MiB exactly. JSON API
+      # payloads (internal/httpsrv decode limits) stay far below this.
+      max-body-size-kb: 15360
+      max-url-size-bytes: 8192
+      max-header-size-bytes: 16384
+      max-object-depth: 40
+      protections:
+        # CSRF: inactive — the platform is a bearer-token JSON API, not a
+        # cookie-session web app; CSRF protection would fire on nothing.
+        csrf-protection: inactive
+        # Error disclosure: DETECT even in learn mode — leaking stack
+        # traces / SQL errors is a finding worth logging from day one.
+        error-disclosure: detect
+        non-valid-http-methods: false
+        # Open redirect: inactive — no redirect-based flows at the edge.
+        open-redirect: inactive
+    anti-bot:
+      # No injected/validated URIs: anti-bot requires browser-executed
+      # JS challenges, meaningless against JSON API clients. Left wired
+      # but inert; the engine does nothing with empty URI lists.
+      injected-URIs: []
+      validated-URIs: []
+      override-mode: detect-learn
+    openapi-schema-validation:
+      # Not yet supported upstream (marked "will be added soon" in the
+      # v1beta1 schema). Kept for forward compatibility; the engine
+      # ignores it until support lands.
+      configmap: []
+      override-mode: detect-learn
+
+# WHY THIS EXCEPTION EXISTS (false-positive avoidance, NOT an auth bypass):
+# the G9 instant-rail settlement callbacks
+# (POST /api/v1/webhooks/instant-rails — cmd/member-svc/routes_webhooks.go)
+# carry an HMAC-SHA256 signature in the X-InstantRail-Signature header
+# ("sha256=" + 64 lowercase hex chars) and high-entropy payment payloads
+# (rail references, free-text narrations). Long hex/base64 blobs and
+# arbitrary narration text are classic false-positive fuel for both the
+# snort signature set (XSS/SQLi patterns inside opaque blobs) and the ML
+# engine (never-seen character distributions). Authenticity is enforced
+# APP-SIDE and FAIL-CLOSED: unsigned or mis-signed callbacks are 401, an
+# unset INSTANT_RAIL_WEBHOOK_SECRET is 503, and event_id replay is a
+# no-op (idempotency anchor). Skipping WAF inspection of these fields
+# therefore removes zero real protection — a forged callback still fails
+# signature verification — while preventing alert noise that would train
+# operators to ignore the WAF.
+#
+# Scope is deliberately narrow: only the signature/credential PARAMETERS
+# on the webhook URL family are skipped; the rest of the request (and the
+# URL itself) is still inspected.
+exceptions:
+  - name: pfaengine-webhook-signature-fields
+    action: skip
+    url:
+      - /api/v1/webhooks/
+    paramName:
+      # Header carrying the HMAC on instant-rail callbacks
+      # (internal/vendors/webhooks.go: InstantRailSignatureHeader), plus
+      # the body-field spellings other vendor rails use.
+      - X-InstantRail-Signature
+      - signature
+      - sig
+    comment: "HMAC-verified fail-closed app-side (401 unsigned / 503 unconfigured); high-entropy signature fields are snort/ML false-positive fuel."
+
+log-triggers:
+  - name: pfaengine-log-trigger
+    access-control-logging:
+      allow-events: false
+      drop-events: true
+    appsec-logging:
+      # detect-events true is the whole point of the learn/detect phase:
+      # every would-be-prevent is logged so the promote-to-prevent
+      # decision is data-driven (docs/OPENAPPSEC.md §bake-in).
+      detect-events: true
+      prevent-events: true
+      all-web-requests: false
+    additional-suspicious-events-logging:
+      enabled: true
+      minimum-severity: high
+      response-body: false
+    extended-logging:
+      # Path+query logged for triage; headers/body stay OFF — API
+      # payloads carry member PII (BVN-adjacent identifiers, RSA PINs)
+      # and PenCom data-minimisation applies. Flip temporarily only
+      # during an active FP investigation, then flip back.
+      url-path: true
+      url-query: true
+      http-headers: false
+      request-body: false
+    log-destination:
+      # cloud: false — this is a LOCAL (standalone) deployment with no
+      # SaaS WebUI attachment; logs go to the container stdout (docker
+      # logs / journald) and /var/log/nano_agent on the volume.
+      cloud: false
+      stdout:
+        format: json
+
+custom-responses:
+  - name: pfaengine-api-403
+    # response-code-only: the clients behind /api/* are JSON API
+    # consumers (api-gateway, vendor rails) — an HTML block page would be
+    # parsed as a gateway error. A bare 403 maps cleanly onto the
+    # platform's existing error envelope expectations.
+    mode: response-code-only
+    http-response-code: 403

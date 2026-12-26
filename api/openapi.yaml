@@ -295,18 +295,28 @@ paths:
       responses: { '200': { description: Decided } }
   /v1/claims/{id}/instruct-payment:
     post:
-      summary: Instruct custodian payout; debits member RSA against PAYOUT-CLEARING on the shared ledger
+      summary: Instruct custodian payout; debits member RSA against PAYOUT-CLEARING on the shared ledger. Amounts at/above LIVENESS_REQUIRED_ABOVE_KOBO (default ₦1m) require a single-use liveness pairing ticket (liveness_ticket) bound to action_type claim.instruct_payment, action_ref = claim id
       tags: [Benefits & Transfers]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
-      responses: { '200': { description: PAYMENT_INSTRUCTED }, '409': { description: Bad state }, '422': { description: INSUFFICIENT_BALANCE } }
+      responses: { '200': { description: PAYMENT_INSTRUCTED }, '403': { description: LIVENESS_PAIRING_REQUIRED (ticket missing/invalid/expired/replayed/wrong action) }, '409': { description: Bad state }, '422': { description: INSUFFICIENT_BALANCE }, '503': { description: LIVENESS_PAIRING_UNCONFIGURED (LIVENESS_PAIRING_KEY unset, fail-closed) } }
   /v1/claims/{id}/confirm-paid:
     post:
-      summary: Confirm custodian payment (payment_ref/evidence); claim PAID; clearing settled to PAYOUT-SETTLED (nets zero)
+      summary: Confirm custodian payment (payment_ref/evidence); claim PAID; clearing settled to PAYOUT-SETTLED (nets zero). Same kobo-threshold liveness pairing as instruct-payment, ticket bound to action_type claim.confirm_paid, action_ref = claim id
       tags: [Benefits & Transfers]
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
-      responses: { '200': { description: PAID }, '404': { description: Unknown claim }, '409': { description: Not in PAYMENT_INSTRUCTED state } }
+      responses: { '200': { description: PAID }, '403': { description: LIVENESS_PAIRING_REQUIRED }, '404': { description: Unknown claim }, '409': { description: Not in PAYMENT_INSTRUCTED state }, '503': { description: LIVENESS_PAIRING_UNCONFIGURED } }
+  /v1/claims/liveness/challenges:
+    post:
+      summary: Issue an action-bound active-liveness challenge for a claim payout action (benefit-svc pairing; the top-level /v1/liveness surface is owned by member-svc)
+      tags: [Benefits & Transfers]
+      responses: { '201': { description: Action-bound challenge (id, actions, nonce, binding_hash, expires_at) }, '403': { description: Staff identity required } }
+  /v1/claims/liveness/verify:
+    post:
+      summary: Complete an action-bound challenge; returns a short-lived single-use pairing ticket on PASS (minted by benefit-svc for claim payout gates)
+      tags: [Benefits & Transfers]
+      responses: { '200': { description: Verdict + pairing ticket when action-bound and passed }, '403': { description: Staff identity required }, '503': { description: LIVENESS_PAIRING_UNCONFIGURED } }
   /v1/death-claims:
     post:
       summary: Submit death-benefit claim (FR-512/BR-20; doc_type WILL_PROBATE or LETTER_OF_ADMIN); staff-gated
@@ -631,9 +641,9 @@ paths:
       responses: { '200': { description: Pack } }
   /v1/succession/nominations:
     post:
-      summary: Nominate beneficiaries (shares must total 100%; versioned WORM history)
+      summary: Nominate beneficiaries (shares must total 100%; versioned WORM history). ALWAYS requires a single-use liveness pairing ticket (liveness_ticket) bound to action_type nominee.update, action_ref = member_id — nominee changes are identity-level and paired regardless of amount
       tags: [Innovation]
-      responses: { '201': { description: Nomination } }
+      responses: { '201': { description: Nomination }, '403': { description: LIVENESS_PAIRING_REQUIRED (ticket missing/invalid/expired/replayed/wrong action) }, '503': { description: LIVENESS_PAIRING_UNCONFIGURED (LIVENESS_PAIRING_KEY unset, fail-closed) } }
     get:
       summary: Current nomination for a member (member_id)
       tags: [Innovation]

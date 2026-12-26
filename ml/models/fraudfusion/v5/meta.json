@@ -1,0 +1,103 @@
+{
+  "feature_version": "26f490736479",
+  "dataset_sha256": "5f7d98fe58fa1cf4e49d55fcfbe3b1c5015838ad056653d234cafa674d4b75af",
+  "threshold": 0.2589965387382419,
+  "threshold_ci": [
+    0.062160089758518534,
+    0.47562547321683696
+  ],
+  "mcmc_threshold": 0.2589965387382419,
+  "cost_threshold": 0.055382291972637325,
+  "cost_threshold_ci95": [
+    0.05495362607055221,
+    0.09398794628054326
+  ],
+  "threshold_floor": null,
+  "threshold_policy": "max(mcmc_threshold, cost_threshold)",
+  "cost_model": {
+    "analyst_review_minutes_per_alert": 15.0,
+    "analyst_loaded_naira_per_hour": 2000.0,
+    "expected_fraud_loss_naira_per_missed_txn": 900000.0,
+    "expected_recovery_rate": 0.2,
+    "cost_fp_kobo": 50000,
+    "cost_fn_kobo": 72000000
+  },
+  "expected_cost_per_10k": {
+    "mcmc": {
+      "threshold": 0.2589965387382419,
+      "base_rate": 0.026095450739603683,
+      "expected_cost_kobo_per_10k": 1736463857.1029863,
+      "alerts_per_10k": 805.1911805749372,
+      "missed_fraud_per_10k": 23.723137036003347
+    },
+    "cost_optimal": {
+      "threshold": 0.055382291972637325,
+      "base_rate": 0.026095450739603683,
+      "expected_cost_kobo_per_10k": 53586380.12838403,
+      "alerts_per_10k": 1332.6821099637177,
+      "missed_fraud_per_10k": 0.0
+    },
+    "chosen": {
+      "threshold": 0.2589965387382419,
+      "base_rate": 0.026095450739603683,
+      "expected_cost_kobo_per_10k": 1736463857.1029863,
+      "alerts_per_10k": 805.1911805749372,
+      "missed_fraud_per_10k": 23.723137036003347
+    }
+  },
+  "metrics": {
+    "gnn_val_auc": 0.4625,
+    "fusion_val_auc": 0.9842,
+    "mcmc_threshold": 0.259,
+    "cost_threshold": 0.0554,
+    "chosen_threshold": 0.259,
+    "threshold_policy": "max(mcmc_threshold, cost_threshold)",
+    "precision": 0.2946,
+    "recall": 0.9091,
+    "per_archetype_recall": {
+      "A1": {
+        "support": 48,
+        "recall": 0.9375,
+        "wilson95": [
+          0.8316,
+          0.9785
+        ]
+      },
+      "A2": {
+        "support": 49,
+        "recall": 0.8776,
+        "wilson95": [
+          0.7576,
+          0.9427
+        ]
+      },
+      "A3": {
+        "support": 30,
+        "recall": 1.0,
+        "wilson95": [
+          0.8865,
+          1.0
+        ]
+      },
+      "A4": {
+        "support": 30,
+        "recall": 0.9333,
+        "wilson95": [
+          0.7868,
+          0.9815
+        ]
+      },
+      "A5": {
+        "support": 30,
+        "recall": 0.8,
+        "wilson95": [
+          0.6269,
+          0.905
+        ]
+      }
+    },
+    "min_archetype_recall": 0.8,
+    "train_seconds": 23.6
+  },
+  "data_source": "synthetic"
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/ledger"
+	"github.com/munisp/pfaengine/internal/liveness"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/pencomrails"
 	"github.com/munisp/pfaengine/internal/permify"
@@ -127,8 +128,18 @@ func main() {
 	authz, authzMode := permify.NewAuthorizerFromEnv()
 	log.Printf("benefit: authorizer: %s", authzMode)
 
+	// Wave 20 pairing rollout: action-paired liveness gates the claim
+	// money-movement routes (instruct-payment / confirm-paid at/above
+	// LIVENESS_REQUIRED_ABOVE_KOBO). The pairing engine is ALWAYS
+	// constructed; when LIVENESS_PAIRING_KEY is unset every ticket issue /
+	// verify fails CLOSED (enforced call-sites answer 503), never pass.
+	gate := livenessGateFromEnv()
+	if len(liveness.PairingKeyFromEnv()) == 0 {
+		log.Printf("benefit: liveness: LIVENESS_PAIRING_KEY unset — pairing-enforced payouts fail closed (503) until configured")
+	}
+
 	appx.Serve("benefit", appx.Env("PORT", "8092"),
-		secure(verifier, devMode, authzMiddleware(authz, authzMode, newMux(svc, aud, lg, dth, cas))))
+		secure(verifier, devMode, authzMiddleware(authz, authzMode, newMux(svc, aud, lg, dth, cas, gate))))
 }
 
 // benefitPublicPath is the anonymous allowlist: the health/readiness
@@ -149,9 +160,19 @@ func secure(v authn.Verifier, devMode bool, next http.Handler) http.Handler {
 	return appx.TenantMiddleware(httpsrv.RequireAuth(v, devMode, benefitPublicPath)(next))
 }
 
-func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *death.Engine, cas *pencomrails.PenCasClient) *http.ServeMux {
+func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *death.Engine, cas *pencomrails.PenCasClient, gate *livenessGate) *http.ServeMux {
+	if gate == nil {
+		gate = livenessGateFromEnv()
+	}
 	mux := http.NewServeMux()
 	appx.Health(mux, "benefit")
+
+	// Wave 20 pairing rollout: action-bound liveness challenge + verify
+	// for the claim payout routes. Mounted under /v1/claims/liveness/*
+	// because the gateway owns the top-level /api/v1/liveness surface on
+	// member-svc; the /api/v1/claims subtree mount already covers these.
+	mux.HandleFunc("POST /v1/claims/liveness/challenges", claimLivenessIssue(gate, aud))
+	mux.HandleFunc("POST /v1/claims/liveness/verify", claimLivenessVerify(gate, aud))
 
 	mux.HandleFunc("POST /v1/claims", func(w http.ResponseWriter, r *http.Request) {
 		actor, ok := staffActor(w, r)
@@ -220,12 +241,25 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 		if !ok {
 			return
 		}
-		var in struct{ CustodianRef string }
+		var in struct {
+			CustodianRef   string
+			LivenessTicket string `json:"liveness_ticket"`
+		}
 		if err := appx.Decode(r, &in); err != nil {
 			appx.Err(w, 400, "BAD_REQUEST", err)
 			return
 		}
 		id := appx.Path(r, "id")
+		// Wave 20 pairing rollout (MoveMoney): instructing payment for a
+		// claim at/above the kobo threshold requires a single-use pairing
+		// ticket bound to THIS claim (action_type claim.instruct_payment,
+		// action_ref = claim id). Unknown claims fall through to the
+		// service's own 404 (never a gate-side information leak).
+		if c, ok := svc.Get(id); ok && int64(c.Amount) >= gate.thresholdKobo() {
+			if !requireClaimPairing(w, r, gate, aud, actor, liveness.ActionTypeClaimInstructPayment, id, in.LivenessTicket) {
+				return
+			}
+		}
 		// Read-through: merge durable entries from other services (e.g.
 		// contributions posted by member-svc) before balance validation.
 		if n, err := lg.Restore(r.Context(), appx.TenantOf(r)); err != nil {
@@ -332,14 +366,24 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 			return
 		}
 		var in struct {
-			PaymentRef string `json:"payment_ref"`
-			Evidence   string `json:"evidence"`
+			PaymentRef     string `json:"payment_ref"`
+			Evidence       string `json:"evidence"`
+			LivenessTicket string `json:"liveness_ticket"`
 		}
 		if err := appx.Decode(r, &in); err != nil {
 			appx.Err(w, 400, "BAD_REQUEST", err)
 			return
 		}
 		id := appx.Path(r, "id")
+		// Wave 20 pairing rollout (MoveMoney): confirming a claim paid
+		// settles the payout clearing account — money movement gated by
+		// the same kobo threshold as instruct-payment, with the ticket
+		// bound to action_type claim.confirm_paid, action_ref = claim id.
+		if c, ok := svc.Get(id); ok && int64(c.Amount) >= gate.thresholdKobo() {
+			if !requireClaimPairing(w, r, gate, aud, actor, liveness.ActionTypeClaimConfirmPaid, id, in.LivenessTicket) {
+				return
+			}
+		}
 		ref := in.PaymentRef
 		if ref == "" {
 			ref = in.Evidence
