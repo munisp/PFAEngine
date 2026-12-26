@@ -85,6 +85,12 @@ var (
 	ErrNoDocumentSource     = errors.New("esign: document source not configured")
 	ErrDocumentNotFound     = errors.New("esign: document not found")
 	ErrDocumentHashMismatch = errors.New("esign: document bytes diverge from the upload-time SHA-256 (tamper evidence)")
+	// ErrOTPDestinationUnknown is the Wave 19 fail-closed outcome when a
+	// session has no resolvable OTP destination phone: no explicit phone
+	// was supplied and the wired PhoneResolver (member prefs/contact
+	// record) has no current number for the subject. No code is ever
+	// dispatched — never to a stale or wrong number.
+	ErrOTPDestinationUnknown = errors.New("esign: no resolvable OTP destination phone (fail-closed)")
 )
 
 // ReasonOTPSenderUnconfigured is the explicit fail-closed reason recorded
@@ -96,24 +102,30 @@ const OTPTTL = 10 * time.Minute
 
 // Session is one OTP-gated agreement-execution session.
 type Session struct {
-	TenantID        string      `json:"tenant_id"`
-	ID              string      `json:"id"`
-	SubjectType     SubjectType `json:"subject_type"`
-	SubjectID       string      `json:"subject_id"`
-	DocumentID      string      `json:"document_id"`
-	AgreementHash   string      `json:"agreement_hash"`
-	Status          Status      `json:"status"`
-	StatusReason    string      `json:"status_reason,omitempty"`
-	OTPRef          string      `json:"otp_ref,omitempty"`
-	OTPCodeHash     string      `json:"-"` // SHA-256 of the code; never serialized to clients
-	OTPExpiresAt    *time.Time  `json:"otp_expires_at,omitempty"`
-	SignedBy        string      `json:"signed_by,omitempty"`
-	SignedAt        *time.Time  `json:"signed_at,omitempty"`
-	SignerIP        string      `json:"signer_ip,omitempty"`
-	SignerDeviceID  string      `json:"signer_device_id,omitempty"`
-	SignerUserAgent string      `json:"signer_user_agent,omitempty"`
-	CreatedAt       time.Time   `json:"created_at"`
-	UpdatedAt       time.Time   `json:"updated_at"`
+	TenantID      string      `json:"tenant_id"`
+	ID            string      `json:"id"`
+	SubjectType   SubjectType `json:"subject_type"`
+	SubjectID     string      `json:"subject_id"`
+	DocumentID    string      `json:"document_id"`
+	AgreementHash string      `json:"agreement_hash"`
+	Status        Status      `json:"status"`
+	StatusReason  string      `json:"status_reason,omitempty"`
+	OTPRef        string      `json:"otp_ref,omitempty"`
+	OTPCodeHash   string      `json:"-"` // SHA-256 of the code; never serialized to clients
+	OTPExpiresAt  *time.Time  `json:"otp_expires_at,omitempty"`
+	// Destination is the resolved OTP phone (explicit input or the prefs
+	// resolution). Never serialized (PII): the WORM audit records only the
+	// resolution SOURCE, never the number.
+	Destination   string `json:"-"`
+	OTPDestSource string `json:"otp_dest_source,omitempty"` // explicit | prefs | legacy-subject
+
+	SignedBy        string     `json:"signed_by,omitempty"`
+	SignedAt        *time.Time `json:"signed_at,omitempty"`
+	SignerIP        string     `json:"signer_ip,omitempty"`
+	SignerDeviceID  string     `json:"signer_device_id,omitempty"`
+	SignerUserAgent string     `json:"signer_user_agent,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 // Freeze is one row of the executed-document freeze ledger. Rows form a
@@ -175,6 +187,16 @@ type OTPSender interface {
 	SendOTP(ctx context.Context, tenantID string, s Session, code string) (ref string, err error)
 }
 
+// PhoneResolver is the Wave 19 seam that resolves a session subject
+// (member id) to their CURRENT phone number from the member prefs /
+// contact record (internal/prefs PersistentStore in member-svc). The
+// engine consults it only when the request carries no explicit phone,
+// and fails CLOSED (ErrOTPDestinationUnknown) when the resolver has no
+// number — a code is never dispatched to a stale or wrong destination.
+type PhoneResolver interface {
+	PhoneFor(ctx context.Context, tenantID, subjectID string) (phone string, ok bool)
+}
+
 // Recorder is the WORM audit sink (*audit.Store satisfies it).
 type Recorder interface {
 	Append(audit.Record) audit.Event
@@ -212,6 +234,7 @@ type Engine struct {
 	restored map[string]bool               // tenant fast-forwarded from Repo
 	docs     DocumentSource
 	otp      OTPSender
+	phones   PhoneResolver
 	rec      Recorder
 	repo     Repo
 	now      func() time.Time // test seam; defaults to time.Now
@@ -245,6 +268,17 @@ func (e *Engine) SetOTPSender(s OTPSender) {
 	e.otp = s
 }
 
+// SetPhoneResolver wires the Wave 19 OTP-destination resolution seam
+// (member prefs/contact record). Nil restores the legacy behaviour:
+// without a resolver and without an explicit phone the sender falls back
+// to the subject id (dev/unwired seam only — production wiring always
+// attaches the prefs resolver, and a resolver MISS is fail-closed).
+func (e *Engine) SetPhoneResolver(r PhoneResolver) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.phones = r
+}
+
 // SetAudit wires the WORM audit recorder (nil-safe no-op).
 func (e *Engine) SetAudit(r Recorder) {
 	e.mu.Lock()
@@ -259,6 +293,10 @@ type NewSessionInput struct {
 	SubjectID   string
 	DocumentID  string
 	Actor       string // verified identity that opened the session
+	// Phone is the explicit OTP destination (E.164-ish). When empty the
+	// engine resolves the destination via the wired PhoneResolver (member
+	// prefs/contact record) and fails CLOSED when none is resolvable.
+	Phone string
 }
 
 // NewSession opens an OTP-gated signing session: the agreement hash is
@@ -312,6 +350,7 @@ func (e *Engine) NewSession(ctx context.Context, in NewSessionInput) (Session, e
 	e.sessions[s.ID] = s
 	out := *s
 	otp := e.otp
+	phones := e.phones
 	e.mu.Unlock()
 
 	// Fail-closed OTP issuance: no sender means the session stays PENDING
@@ -334,6 +373,41 @@ func (e *Engine) NewSession(ctx context.Context, in NewSessionInput) (Session, e
 		e.saveSession(out)
 		return out, nil
 	}
+	// Wave 19: resolve the OTP destination phone. An explicit request
+	// phone always wins; otherwise the wired PhoneResolver (member
+	// prefs/contact record) supplies the subject's CURRENT number. A
+	// resolver wired with no resolvable number is FAIL-CLOSED: no session
+	// is created, the outcome is audited, and no code is ever dispatched
+	// to a stale or wrong number. (No resolver wired = legacy dev seam:
+	// the sender falls back to the subject id, unchanged.)
+	dest := strings.TrimSpace(in.Phone)
+	source := "legacy-subject"
+	switch {
+	case dest != "":
+		source = "explicit"
+	case phones != nil:
+		if p, ok := phones.PhoneFor(ctx, in.TenantID, in.SubjectID); ok && strings.TrimSpace(p) != "" {
+			dest, source = strings.TrimSpace(p), "prefs"
+		} else {
+			e.mu.Lock()
+			delete(e.sessions, out.ID)
+			e.mu.Unlock()
+			// Audit the fail-closed outcome WITHOUT the phone (none was
+			// resolved) — the source of truth is the audit chain.
+			e.appendAudit(audit.Record{
+				TenantID: in.TenantID, Actor: in.Actor, Action: "esign.otp_destination_unknown",
+				EntityType: "esign_session", EntityID: out.ID,
+				After: map[string]any{
+					"subject_type": string(in.SubjectType), "subject_id": in.SubjectID,
+					"document_id": in.DocumentID, "reason": "no resolvable OTP destination phone (fail-closed)",
+				},
+			})
+			return Session{}, ErrOTPDestinationUnknown
+		}
+	}
+	out.Destination = dest
+	out.OTPDestSource = source
+
 	code, err := generateOTP()
 	if err != nil {
 		return Session{}, fmt.Errorf("esign: otp generate: %w", err)
@@ -358,6 +432,8 @@ func (e *Engine) NewSession(ctx context.Context, in NewSessionInput) (Session, e
 	s.OTPRef = ref
 	s.OTPCodeHash = hex.EncodeToString(codeHash[:])
 	s.OTPExpiresAt = &expires
+	s.Destination = dest
+	s.OTPDestSource = source
 	s.UpdatedAt = e.now().UTC().Truncate(time.Microsecond)
 	out = *s
 	e.mu.Unlock()
@@ -373,8 +449,9 @@ func (e *Engine) NewSession(ctx context.Context, in NewSessionInput) (Session, e
 	e.appendAudit(audit.Record{
 		TenantID: in.TenantID, Actor: in.Actor, Action: "esign.otp_issued",
 		EntityType: "esign_session", EntityID: s.ID,
-		// The code itself is never logged — ref + expiry only (OTP log).
-		After: map[string]any{"otp_ref": ref, "otp_expires_at": expires},
+		// The code itself is never logged — ref + expiry + the resolution
+		// SOURCE only (never the phone number — PII).
+		After: map[string]any{"otp_ref": ref, "otp_expires_at": expires, "otp_dest_source": source},
 	})
 	e.saveSession(out)
 	return out, nil

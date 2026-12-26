@@ -15,6 +15,7 @@ import (
 	"github.com/munisp/pfaengine/internal/contribution"
 	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/ledger"
+	"github.com/munisp/pfaengine/internal/ledgerswitch"
 	"github.com/munisp/pfaengine/internal/money"
 )
 
@@ -88,7 +89,10 @@ type Engine struct {
 	// Wave-2 money path: when a ledger is attached, resolutions post real
 	// double-entry movements (suspense -> member RSA / refund) and the
 	// member credit only lands after the posting succeeds.
-	lg         *ledger.Ledger
+	// Wave 19: the sink is the switchable ledgerswitch.Backend (never the
+	// concrete engine) so resolution postings route to the active primary
+	// in dual/TigerBeetle mode instead of bypassing it shadow-only.
+	lg         ledgerswitch.Backend
 	rsaAccount func(pin string) string
 	// Upload history powering DetectDefaults-style employer-default
 	// detection per tenant/employer/period.
@@ -114,10 +118,15 @@ func (e *Engine) SetBus(b events.Publisher) {
 	e.bus = b
 }
 
-// AttachLedger wires the double-entry ledger used for resolution postings
+// AttachLedger wires the double-entry backend used for resolution postings
 // and gives the engine the member RSA account-naming convention. It is
 // idempotent and safe to call once per process (or again per request).
-func (e *Engine) AttachLedger(l *ledger.Ledger, rsaAccount func(pin string) string) {
+// The backend is the ledgerswitch.Backend (Wave 19): cmd/member-svc passes
+// d.moneyLedger(), so in LEDGER_BACKEND=dual/tigerbeetle mode recon
+// postings hit the TigerBeetle primary (mirrored into the shadow by the
+// switch) instead of silently landing shadow-only. Reads (Entries ref-scan
+// idempotency) are served from the shadow per the switch contract.
+func (e *Engine) AttachLedger(l ledgerswitch.Backend, rsaAccount func(pin string) string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.lg = l

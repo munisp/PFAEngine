@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import tempfile
 import time
 from collections import defaultdict
@@ -23,13 +24,13 @@ import numpy as np
 import torch
 from torch import nn
 
-from pfa_ml.features import (batch_encode, encode_tabular,
-                             encode_sequence, feature_version_hash)
+from pfa_ml.features import batch_encode, feature_version_hash
 from pfa_ml.graph import FraudGraph
 from pfa_ml.models.fraud_fusion import FraudFusion
 from pfa_ml.models.gnn import GraphSAGEFraud
 from pfa_ml.models.mcmc import ThresholdMCMC
 from pfa_ml.registry import Registry
+from pfa_ml.threshold_policy import recommend_threshold
 
 
 def load_samples(data_dir: Path):
@@ -148,7 +149,10 @@ def train_fusion(samples, member_emb: dict[str, np.ndarray],
             print(f"  fusion epoch {ep}: loss={tot:.3f} val_auc={a:.4f}")
     if best_state:
         model.load_state_dict(best_state)
-    return model, best_auc, pv, vy, (Vtab, Vseq, Vemb)
+    # per-row archetype labels for the validation window ("" for
+    # non-fraud rows) — aligned with the arrays from batch_encode(val)
+    val_arch = [t.get("archetype") or "" for t, _ in val]
+    return model, best_auc, pv, vy, (Vtab, Vseq, Vemb), val_arch
 
 
 def out_of_fold_embeddings(g: FraudGraph, epochs: int, folds: int = 5,
@@ -176,30 +180,48 @@ def out_of_fold_embeddings(g: FraudGraph, epochs: int, folds: int = 5,
     return {mid: emb[i] for mid, i in g.member_idx.items()}
 
 
-def per_archetype_recall(model: FraudFusion, samples,
-                         member_emb: dict[str, np.ndarray],
-                         threshold: float) -> dict:
-    """Recall at `threshold` per fraud archetype on the chronological
-    validation window (last 20% of days), scored with the member's real
-    out-of-fold GNN embedding — the honest model-quality breakdown."""
-    max_day = max(t["day"] for t, _ in samples)
-    cut = int(max_day * 0.8)
-    stats: dict[str, list[int]] = {}
-    for t, h in samples:
-        if t["day"] < cut or not t.get("is_fraud"):
+def wilson_interval(k: int, n: int, z: float = 1.96
+                    ) -> tuple[float, float]:
+    """Wilson score interval for a binomial proportion — the honest CI
+    for small-n per-archetype recall (unlike the normal approximation it
+    respects [0, 1] and behaves at k=0 / k=n). n=0 is uninformative."""
+    if n <= 0:
+        return (0.0, 1.0)
+    p = k / n
+    denom = 1.0 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def archetype_stats(probs, labels, archetypes, threshold: float) -> dict:
+    """Recall at `threshold` per fraud archetype with Wilson 95% CIs.
+
+    probs/labels/archetypes are aligned arrays over a scored window;
+    only labelled-fraud rows carry an archetype ("" otherwise). Small
+    supports are reported honestly: recall is a point estimate, the
+    Wilson interval carries the uncertainty (Wave 17's A1 support=2
+    recall 0.0 vs 1.0 was statistically meaningless without it)."""
+    probs = np.asarray(probs, dtype=np.float64)
+    labels = np.asarray(labels).astype(int)
+    counts: dict[str, list[int]] = {}
+    for p, y, a in zip(probs, labels, archetypes):
+        if y != 1 or not a:
             continue
-        arch = t.get("archetype") or "unknown"
-        emb = member_emb.get(t["member_id"], np.zeros(32, np.float32))
-        s = model.score(encode_tabular(t, h), encode_sequence(h), emb)
-        st = stats.setdefault(arch, [0, 0])
+        st = counts.setdefault(a, [0, 0])
         st[1] += 1
-        st[0] += int(s >= threshold)
-    return {a: {"support": n, "recall": round(hits / n, 4)}
-            for a, (hits, n) in sorted(stats.items())}
+        st[0] += int(p >= threshold)
+    out = {}
+    for a, (hits, n) in sorted(counts.items()):
+        lo, hi = wilson_interval(hits, n)
+        out[a] = {"support": n, "recall": round(hits / n, 4),
+                  "wilson95": [round(lo, 4), round(hi, 4)]}
+    return out
 
 
 def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
-                 registry: Registry | None = None) -> dict:
+                 registry: Registry | None = None,
+                 threshold_floor: float | None = None) -> dict:
     data_dir = Path(data_dir)
     reg = registry or Registry()
     t0 = time.time()
@@ -214,21 +236,41 @@ def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
                                         verbose=verbose)
 
     _, _, samples = load_samples(data_dir)
-    fusion, fusion_auc, val_probs, val_labels, val_arrays = train_fusion(
-        samples, member_emb, epochs=epochs, verbose=verbose)
+    fusion, fusion_auc, val_probs, val_labels, val_arrays, val_arch = \
+        train_fusion(samples, member_emb, epochs=epochs, verbose=verbose)
 
     mcmc = ThresholdMCMC()
     cal = mcmc.sample(val_probs, val_labels)
 
-    arch_recall = per_archetype_recall(fusion, samples, member_emb,
-                                       cal["threshold_mean"])
+    # Wave 19 threshold policy: explicit cost model (analyst review cost
+    # vs expected fraud loss) solved on the validation window, combined
+    # with the MCMC calibration as max(mcmc, cost) — see
+    # pfa_ml/threshold_policy.py. `threshold_floor` is the ops override
+    # (ML_THRESHOLD_FLOOR) threaded through by continuous.py.
+    policy = recommend_threshold(val_probs, val_labels,
+                                 cal["threshold_mean"],
+                                 floor=threshold_floor)
+    thr = policy["chosen_threshold"]
+    pred = val_probs >= thr
+    tp = int((pred & (val_labels == 1)).sum())
+    fn = int(((~pred) & (val_labels == 1)).sum())
+    fp = int((pred & (val_labels == 0)).sum())
+    precision = tp / max(tp + fp, 1)
+    recall = tp / max(tp + fn, 1)
+
+    # per-archetype recall at the CHOSEN threshold with Wilson CIs,
+    # computed on the same validation arrays the gate uses
+    arch_recall = archetype_stats(val_probs, val_labels, val_arch, thr)
     arch_vals = [v["recall"] for v in arch_recall.values()]
 
     metrics = {"gnn_val_auc": round(gnn_auc, 4),
                "fusion_val_auc": round(fusion_auc, 4),
                "mcmc_threshold": round(cal["threshold_mean"], 4),
-               "precision": round(cal["precision"], 4),
-               "recall": round(cal["recall"], 4),
+               "cost_threshold": round(policy["cost_threshold"], 4),
+               "chosen_threshold": round(thr, 4),
+               "threshold_policy": policy["policy"],
+               "precision": round(precision, 4),
+               "recall": round(recall, 4),
                "per_archetype_recall": arch_recall,
                "min_archetype_recall": (round(min(arch_vals), 4)
                                         if arch_vals else None),
@@ -240,8 +282,16 @@ def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
         (tmp / "meta.json").write_text(json.dumps({
             "feature_version": feature_version_hash(),
             "dataset_sha256": manifest["dataset_sha256"],
-            "threshold": cal["threshold_mean"],
+            # serving reads `threshold` — the CHOSEN operating point
+            "threshold": thr,
             "threshold_ci": [cal["threshold_p05"], cal["threshold_p95"]],
+            "mcmc_threshold": cal["threshold_mean"],
+            "cost_threshold": policy["cost_threshold"],
+            "cost_threshold_ci95": policy["cost_threshold_ci95"],
+            "threshold_floor": policy["floor"],
+            "threshold_policy": policy["policy"],
+            "cost_model": policy["cost_model"],
+            "expected_cost_per_10k": policy["expected_cost_per_10k"],
             "metrics": metrics,
         }, indent=2))
         version = reg.register("fraudfusion", tmp, metrics,
@@ -255,8 +305,9 @@ def run_training(data_dir: str | Path, epochs: int = 8, verbose: bool = True,
     # the promotion gate compares like with like.
     Vtab, Vseq, Vemb = val_arrays
     return {"version": version, "metrics": metrics, "threshold": cal,
+            "threshold_policy": policy,
             "val": {"tab": Vtab, "seq": Vseq, "emb": Vemb,
-                    "y": val_labels}}
+                    "y": val_labels, "archetypes": val_arch}}
 
 
 def main():

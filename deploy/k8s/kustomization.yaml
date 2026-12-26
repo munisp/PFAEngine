@@ -30,5 +30,6 @@ resources:
   - backup-cronjob.yaml     # nightly pg_dump + retention + storage-svc upload
   - caddy.yaml              # Caddy edge: auto-TLS, rate-limit, WAF/OIDC seams (docs/CADDY.md)
   - apisix.yaml             # APISIX API plane behind the Caddy edge (docs/APISIX.md)
+  - permify.yaml            # Permify staff authz policy plane (docs/PERMIFY.md)
   - ingress.yaml            # public edge + vendor webhook fan-out
   - external-secrets.yaml   # ESO contract for the pfaengine-secrets Secret

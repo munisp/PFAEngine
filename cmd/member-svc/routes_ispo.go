@@ -43,7 +43,7 @@ func (d *deps) ispoEngine(w http.ResponseWriter) *ispo.Engine {
 		return nil
 	}
 	if d.ledger != nil {
-		d.ispo.SetLedger(d.ledger) // idempotent wiring (tests build deps directly)
+		d.ispo.SetLedger(d.moneyLedger()) // idempotent wiring (tests build deps directly); Wave 19: primary-routed
 	}
 	return d.ispo
 }

@@ -114,15 +114,17 @@ type deps struct {
 	// ledgerBackend is the Wave 16 Track B money-path backend
 	// (LEDGER_BACKEND; see internal/ledgerswitch). DESIGN CHOICE: d.ledger
 	// stays the concrete *ledger.Ledger because engine-specific wiring
-	// (AttachRepo / AttachAccountRecorder / SetBus / Restore) and
-	// concrete-type consumers (recon.AttachLedger, ispo.SetLedger,
-	// ledgerReferences) depend on it, and in dual/tigerbeetle mode
-	// d.ledger IS the shadow the backend mirrors into — so reads
+	// (AttachRepo / AttachAccountRecorder / SetBus / Restore) and the
+	// ledgerReferences ref-scans depend on it, and in dual/tigerbeetle
+	// mode d.ledger IS the shadow the backend mirrors into — so reads
 	// (Balance/Entries/TrialBalance/ref-scans) keep hitting the shadow
 	// exactly as the switch prescribes, and only the money paths
-	// (Post/OpenAccount) route through d.moneyLedger(). Minimal call-site
-	// churn; tests that build deps with only the engine keep working via
-	// the PostgresBackend fallback.
+	// (Post/OpenAccount) route through d.moneyLedger(). Wave 19 closed
+	// the known dual-mode bypass: recon.AttachLedger and ispo.SetLedger
+	// now take the ledgerswitch.Backend (wired with d.moneyLedger()), so
+	// their postings hit the primary instead of landing shadow-only.
+	// Minimal call-site churn; tests that build deps with only the engine
+	// keep working via the PostgresBackend fallback.
 	ledgerBackend ledgerswitch.Backend
 	recon         *recon.Engine
 	audit         *audit.Store
@@ -633,6 +635,10 @@ func main() {
 		d.esign.SetAudit(aud)
 		d.esign.SetDocumentSource(esignDocumentSource{d: d})
 		d.esign.SetOTPSender(d.esignOTPSender())
+		// Wave 19: OTP destination resolution via the member prefs/contact
+		// record — fail-closed (422 OTP_DESTINATION_UNKNOWN) when the
+		// subject has no current phone and the request carries none.
+		d.esign.SetPhoneResolver(esignPhoneResolver{d: d})
 		if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
 			if edb, err := store.Open(context.Background(), dsn); err != nil {
 				log.Printf("member-svc: esign store open failed: %v — e-sign runs in-memory", err)
@@ -672,7 +678,10 @@ func main() {
 	{
 		d.ispo = ispo.NewEngine()
 		if d.ledger != nil {
-			d.ispo.SetLedger(d.ledger)
+			// Wave 19: route execution postings through the active
+			// backend (TigerBeetle-primary in dual mode), never the
+			// shadow-only concrete engine.
+			d.ispo.SetLedger(d.moneyLedger())
 		}
 		if dsn := httpsrv.Getenv("DATABASE_URL", ""); dsn != "" {
 			if idb, err := store.Open(context.Background(), dsn); err != nil {
@@ -2077,7 +2086,10 @@ func (d *deps) uploadContributions(w http.ResponseWriter, r *http.Request) {
 	}
 	// Wave-2 money path: resolutions and suspense funding move real cash in
 	// the ledger (idempotent attach; the engine is a process singleton).
-	d.recon.AttachLedger(d.ledger, rsaAccount)
+	// Wave 19: attach the switchable backend so postings hit the primary.
+	if d.ledger != nil {
+		d.recon.AttachLedger(d.moneyLedger(), rsaAccount)
+	}
 	res := d.recon.Reconcile(sched, receipts)
 
 	// Tranche 20: new recon breaks auto-open OPERATIONS-queue cases so
@@ -2198,8 +2210,11 @@ func (d *deps) resolveException(w http.ResponseWriter, r *http.Request) {
 	}
 	// Wave-2 money path: resolutions post real double-entry movements
 	// (suspense -> member RSA / custodian refund); the member-visible
-	// credit only lands after the ledger posting succeeds.
-	d.recon.AttachLedger(d.ledger, rsaAccount)
+	// credit only lands after the ledger posting succeeds. Wave 19: attach
+	// the switchable backend so postings hit the primary.
+	if d.ledger != nil {
+		d.recon.AttachLedger(d.moneyLedger(), rsaAccount)
+	}
 	if err := d.recon.Resolve(id, in.Resolution, actor); err != nil {
 		status := http.StatusConflict
 		if strings.Contains(err.Error(), "not found") {

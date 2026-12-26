@@ -41,22 +41,28 @@ func (r *MojaloopRepo) nilDB() bool { return r == nil || r.db == nil }
 
 // mojaloopCols is the canonical column list for mojaloop_transfer scans.
 const mojaloopCols = `tenant_id, transfer_id, direction, state, rsa_pin,
-	amount_kobo, currency, counterparty, created_at, updated_at`
+	amount_kobo, currency, counterparty, ilp_condition, ilp_fulfil,
+	created_at, updated_at`
 
-// scanMojaloop scans one mojaloop_transfer row into a Transfer.
+// scanMojaloop scans one mojaloop_transfer row into a Transfer. The ILP
+// columns are NULL-able (0038): NULL maps to "" and marks a legacy row —
+// the engine's Restore then falls back to the in-memory condition.
 func scanMojaloop(row interface{ Scan(...any) error }) (mojaloop.Transfer, error) {
 	var t mojaloop.Transfer
 	var direction, state string
 	var amount int64
+	var condition, fulfil sql.NullString
 	err := row.Scan(&t.TenantID, &t.TransferID, &direction, &state,
 		&t.RSAPIN, &amount, &t.Currency, &t.Counterparty,
-		&t.CreatedAt, &t.UpdatedAt)
+		&condition, &fulfil, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
 		return mojaloop.Transfer{}, err
 	}
 	t.Direction = mojaloop.Direction(direction)
 	t.State = mojaloop.State(state)
 	t.Amount = money.Kobo(amount)
+	t.Condition = condition.String
+	t.Fulfil = fulfil.String
 	return t, nil
 }
 
@@ -74,15 +80,21 @@ func (r *MojaloopRepo) Upsert(ctx context.Context, t mojaloop.Transfer) error {
 		_, err := tx.ExecContext(ctx, `
 			INSERT INTO mojaloop_transfer
 				(tenant_id, transfer_id, direction, state, rsa_pin,
-				 amount_kobo, currency, counterparty, created_at, updated_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+				 amount_kobo, currency, counterparty, ilp_condition, ilp_fulfil,
+				 created_at, updated_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULLIF($9,''),NULLIF($10,''),$11,$12)
 			ON CONFLICT (tenant_id, transfer_id) DO UPDATE SET
-				state       = EXCLUDED.state,
+				state      = EXCLUDED.state,
+				-- Wave 19: a re-upsert only OVERWRITES the ILP material
+				-- when it carries a value, so a state-only write-through
+				-- never wipes the condition/fulfil recorded earlier.
+				ilp_condition = COALESCE(EXCLUDED.ilp_condition, mojaloop_transfer.ilp_condition),
+				ilp_fulfil    = COALESCE(EXCLUDED.ilp_fulfil, mojaloop_transfer.ilp_fulfil),
 				updated_at  = now()
 			WHERE mojaloop_transfer.state NOT IN ('SETTLED','REVERSED')`,
 			t.TenantID, t.TransferID, string(t.Direction), string(t.State),
 			t.RSAPIN, int64(t.Amount), t.Currency, t.Counterparty,
-			t.CreatedAt, t.UpdatedAt)
+			t.Condition, t.Fulfil, t.CreatedAt, t.UpdatedAt)
 		return err
 	})
 }

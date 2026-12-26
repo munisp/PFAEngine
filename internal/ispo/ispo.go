@@ -44,6 +44,7 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/ledger"
+	"github.com/munisp/pfaengine/internal/ledgerswitch"
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/persist"
 )
@@ -172,15 +173,16 @@ type PayrollSource interface {
 }
 
 // LedgerSink is the ledger seam the engine posts executed deductions
-// through; *ledger.Ledger satisfies it. Ref-idempotency mirrors recon
-// (scan Entries for the reference before posting). A nil sink skips the
-// posting (the deduction still transitions and ledger_ref stays empty —
-// write-through persistence is independent).
-type LedgerSink interface {
-	OpenAccount(a ledger.Account) error
-	Post(tenantID, memo, reference string, postings []ledger.Posting) (ledger.Entry, error)
-	Entries() []ledger.Entry
-}
+// through. Wave 19: it IS the switchable ledgerswitch.Backend (kept as an
+// alias so existing references keep compiling), so in
+// LEDGER_BACKEND=dual/tigerbeetle mode execution postings route to the
+// TigerBeetle primary (mirrored into the Postgres shadow by the switch)
+// instead of silently landing shadow-only. Ref-idempotency mirrors recon
+// (scan Entries for the reference before posting — served from the shadow
+// per the switch contract). A nil sink skips the posting (the deduction
+// still transitions and ledger_ref stays empty — write-through persistence
+// is independent).
+type LedgerSink = ledgerswitch.Backend
 
 // FAACClearingAccountID is the asset account the source allocation (e.g.
 // FAAC) cash clears through for one employer.

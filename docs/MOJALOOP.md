@@ -107,6 +107,14 @@ transfer semantics.
 - **Restore**: `Engine.Restore` rehydrates per tenant with DB-wins-per-
   transfer semantics (matching `internal/accrued`/`instant_topup`), so a
   hub callback for a pre-restart payout still settles.
+- **ILP condition persistence (Wave 19)**: the ILP condition recorded at
+  transfer creation and the fulfil observed at commit/settle are persisted
+  in `ilp_condition` / `ilp_fulfil` (db/migrations/0038_mojaloop_condition.sql),
+  so hub-mode fulfil verification (`HashFulfilVerifier`, fail-closed) checks
+  the PERSISTED condition and survives restarts. Rows written before 0038
+  carry NULL: `Engine.Restore` falls back to the in-memory condition for
+  those legacy rows (DB-wins is preserved for any row that has a persisted
+  condition).
 
 ## Security model
 

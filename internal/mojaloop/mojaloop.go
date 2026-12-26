@@ -165,10 +165,15 @@ const (
 )
 
 // Transfer is one FSPIOP transfer record (the mojaloop_transfer row).
-// Condition is intentionally NOT persisted: ILP material is transient
-// protocol state, the money evidence is the WORM ledger posting. Hub
-// mode therefore validates fulfil against a condition only while the
-// transfer lives in memory (documented in docs/MOJALOOP.md).
+// Wave 19: the ILP Condition (recorded at transfer creation on the
+// payee receive) and Fulfil (observed at commit / settle) are persisted
+// in ilp_condition/ilp_fulfil (db/migrations/0038), so hub-mode fulfil
+// verification (HashFulfilVerifier, fail-closed) reads the PERSISTED
+// condition and survives restarts. Rows written before 0038 carry NULL
+// ("" here); Engine.Restore falls back to the in-memory condition for
+// those legacy rows (documented in docs/MOJALOOP.md). The money evidence
+// stays the WORM ledger posting — the ILP material is protocol/audit
+// state, never money.
 type Transfer struct {
 	TenantID     string     `json:"tenant_id"`
 	TransferID   string     `json:"transfer_id"`
@@ -179,6 +184,7 @@ type Transfer struct {
 	Currency     string     `json:"currency"`
 	Counterparty string     `json:"counterparty"` // payer MSISDN (IN) / payee MSISDN (OUT)
 	Condition    string     `json:"condition,omitempty"`
+	Fulfil       string     `json:"fulfil,omitempty"`
 	CreatedAt    time.Time  `json:"created_at"`
 	UpdatedAt    time.Time  `json:"updated_at"`
 }

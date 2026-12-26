@@ -18,6 +18,9 @@ that retrains from platform data.
 - `pfa_ml/models/` — FraudFusion, GNN (GraphSAGE, pure PyTorch), MCMC calibrator
 - `pfa_ml/extract.py` — production Postgres -> parquet lakehouse extraction
 - `pfa_ml/train.py` — real training loops -> versioned artifacts + registry
+- `pfa_ml/threshold_policy.py` — documented cost model (analyst review
+  cost vs expected fraud loss) -> cost-optimal threshold with bootstrap
+  CI, combined with the MCMC calibration as max(mcmc, cost)
 - `pfa_ml/registry.py` — MLflow tracking if MLFLOW_TRACKING_URI set, else
   file-based registry (models/registry.json) with champion/challenger slots
 - `pfa_ml/serve.py` — CPU inference HTTP service (champion model, A/B split,
@@ -52,6 +55,59 @@ v2 won the gate by +0.0176 ≥ 0.005 min_gain. Its per-archetype recall and
 adversarial evasion rates are in `models/fraudfusion/v2/meta.json` and
 `models/adversarial_report.json`; the promotion decision is in
 `models/continuous_log.jsonl`.
+
+## Champion status (Wave 19)
+
+**Champion: fraudfusion v3** (`models/fraudfusion/v3/`), promoted by the
+continuous.py gate on the same boosted validation window:
+
+| version | recorded fusion_val_auc | same-window auc | stage |
+|---------|-------------------------|-----------------|-------|
+| v1      | 1.0 (inflated)          | —               | archived |
+| v2      | 0.9783 (honest)         | 0.9504          | archived |
+| v3      | 0.9848 (honest)         | 0.9848          | champion |
+
+Wave 19 closed the two honest-review findings from Wave 17:
+
+1. **Threshold cost model** (`pfa_ml/threshold_policy.py`). cost_fp = one
+   analyst review (15 min at ₦2,000/h loaded = ₦500 = 50,000 kobo);
+   cost_fn = expected net fraud loss per missed txn (₦900,000 gross, 20%
+   recovery = ₦720,000 = 72,000,000 kobo). The cost-optimal threshold on
+   the v3 validation window is 0.0029 (bootstrap 95% CI [0.0027, 0.0289])
+   — far BELOW the MCMC calibration 0.2088, because a missed fraud is
+   ~3 orders of magnitude costlier than a review. The policy therefore
+   kept the MCMC value: `chosen = max(mcmc, cost) = 0.2088`, i.e. the
+   precision complaint is an analyst-capacity/workflow issue, not a
+   threshold mis-calibration — reported as found, not tuned. An ops floor
+   (`ML_THRESHOLD_FLOOR`) can only raise the operating point. Both
+   thresholds, the CI, the cost model and the expected cost per 10k
+   txns of each operating point are recorded in
+   `models/fraudfusion/v3/meta.json` and wired into
+   `models/adversarial_report.json`.
+2. **Per-archetype validation support** (`pfa_ml/synthgen.py`). v2's
+   A1/A5 recall of 0.0 rested on support n=2/n=10 — statistically
+   meaningless. The generator now tops up each archetype to ≥30 fraud
+   txns inside the chronological validation window by adding victims
+   whose episodes land in that window (oversampling WITHIN the fraud
+   class, biased late — a documented distribution shift). The
+   transaction-level base rate stays far below the 5% bound (~0.6%
+   overall; the boost budget is derived from the cap with a 50% safety
+   margin, so on small datasets the bound wins and the target is
+   best-effort). Recall is now reported with Wilson 95% intervals, and
+   the promotion gate blocks any challenger that regresses an
+   archetype's Wilson lower bound by > 0.10 vs the champion on the same
+   window (small-n flip guard).
+
+v3 metrics (chosen threshold 0.2088): precision 0.3705, recall 0.8667.
+Per-archetype recall [Wilson 95% CI], support n=30 (A2 n=45):
+A1 0.367 [0.219, 0.545] — genuinely hard: dormant-then-large is
+near-identical to the H2c legit-retiree drain; A2 0.956 [0.852, 0.988];
+A3 1.0 [0.887, 1.0]; A4 1.0 [0.887, 1.0]; A5 0.967 [0.833, 0.994]
+(v2's Wilson LB on A5 was 0.006 on the same window — v3 fixed the A5
+blindness). Adversarial evasion: overall 0.627 (A1 0.969, A3 0.941,
+A4 1.0 remain the weak surface; A2 0.113). Gate record in
+`models/continuous_log.jsonl`. Data source: synthetic (PG unreachable
+from the training harness; tagged `data_source` in meta).
 
 ## Quick start
 

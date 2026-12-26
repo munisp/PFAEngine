@@ -241,3 +241,124 @@ func TestPenaltyRefVocabulary(t *testing.T) {
 		t.Fatalf("postings %+v", e.Postings)
 	}
 }
+
+// --- Wave 19 Track A: GET /v1/employers/{id}/penalties/settlements --------
+
+func settlementsReq(t *testing.T, h http.Handler, tenant, employer, actor string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/v1/employers/"+employer+"/penalties/settlements", nil)
+	req.Header.Set("X-Tenant-ID", tenant)
+	if actor != "" {
+		req.Header.Set("X-Actor", actor)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func settlementsList(t *testing.T, rec *httptest.ResponseRecorder) []any {
+	t.Helper()
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := body["settlements"].([]any)
+	return list
+}
+
+// TestPenaltySettlementsEmpty: no settlements recorded -> 200 with an
+// empty list (never an error).
+func TestPenaltySettlementsEmpty(t *testing.T) {
+	h, _, tenant := settleTestServer(t)
+	seedEmployer("emp-1", tenant)
+	rec := settlementsReq(t, h, tenant, "emp-1", "ops-1")
+	if rec.Code != 200 {
+		t.Fatalf("empty list = %d (%s)", rec.Code, rec.Body.String())
+	}
+	if got := settlementsList(t, rec); len(got) != 0 {
+		t.Fatalf("settlements = %v, want empty", got)
+	}
+}
+
+// TestPenaltySettlementsAfterSettle: a settled charge shows up on the
+// read side with its reference and integer-kobo amount.
+func TestPenaltySettlementsAfterSettle(t *testing.T) {
+	h, repo, tenant := settleTestServer(t)
+	seedEmployer("emp-1", tenant)
+
+	postCharge(t, repo, tenant, "emp-1", "2026-01", 1, money.NGN(2000))
+	postCharge(t, repo, tenant, "emp-1", "2026-01", 2, money.NGN(2000))
+
+	if rec := settlementsReq(t, h, tenant, "emp-1", "ops-1"); rec.Code != 200 || len(settlementsList(t, rec)) != 0 {
+		t.Fatalf("pre-settle list = %d %v", rec.Code, settlementsList(t, rec))
+	}
+	rec := settleReq(t, h, tenant, "ops-1", `{"period":"2026-01","month":1,"amount_kobo":200000,"bank_ref":"RRR-1"}`)
+	if rec.Code != 201 {
+		t.Fatalf("settle = %d (%s)", rec.Code, rec.Body.String())
+	}
+	rec = settlementsReq(t, h, tenant, "emp-1", "ops-1")
+	if rec.Code != 200 {
+		t.Fatalf("list = %d (%s)", rec.Code, rec.Body.String())
+	}
+	got := settlementsList(t, rec)
+	if len(got) != 1 {
+		t.Fatalf("settlements = %v, want exactly the m1 entry", got)
+	}
+	s, _ := got[0].(map[string]any)
+	if s["reference"] != "penalty-settle:"+tenant+"|emp-1|2026-01|m1" {
+		t.Fatalf("reference = %v", s["reference"])
+	}
+	if s["amount_kobo"] != float64(200000) || s["month"] != float64(1) || s["period"] != "2026-01" {
+		t.Fatalf("settlement row = %v", s)
+	}
+}
+
+// TestPenaltySettlementsTenantIsolation: settlements recorded under one
+// tenant never surface under another tenant, same employer id.
+func TestPenaltySettlementsTenantIsolation(t *testing.T) {
+	h, repo, tenantA := settleTestServer(t)
+	tenantB := tenantA + "-other"
+	seedEmployer("emp-1", tenantA)
+	seedEmployer("emp-1", tenantB)
+
+	postCharge(t, repo, tenantA, "emp-1", "2026-01", 1, money.NGN(1500))
+	rec := settleReq(t, h, tenantA, "ops-1", `{"period":"2026-01","month":1,"amount_kobo":150000,"bank_ref":"RRR-1"}`)
+	if rec.Code != 201 {
+		t.Fatalf("settle = %d (%s)", rec.Code, rec.Body.String())
+	}
+	if got := settlementsList(t, settlementsReq(t, h, tenantA, "emp-1", "ops-1")); len(got) != 1 {
+		t.Fatalf("tenant A settlements = %v, want 1", got)
+	}
+	rec = settlementsReq(t, h, tenantB, "emp-1", "ops-1")
+	if rec.Code != 200 {
+		t.Fatalf("tenant B list = %d", rec.Code)
+	}
+	if got := settlementsList(t, rec); len(got) != 0 {
+		t.Fatalf("tenant B settlements = %v, want empty (tenant isolation)", got)
+	}
+}
+
+// TestPenaltySettlementsGates: staff gate (403), unknown employer (404),
+// fail-closed 503 without the durable ledger — all hermetic (no DB).
+func TestPenaltySettlementsGates(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	mu.Lock()
+	employers = map[string]*Employer{}
+	caseByEmployer = map[string]string{}
+	mu.Unlock()
+	settleDB, settleRepo = nil, nil
+	mux := http.NewServeMux()
+	registerPenaltySettle(mux)
+	h := appx.TenantMiddleware(mux)
+	seedEmployer("emp-1", "acme")
+
+	if rec := settlementsReq(t, h, "acme", "emp-1", ""); rec.Code != 403 {
+		t.Fatalf("no actor = %d, want 403", rec.Code)
+	}
+	if rec := settlementsReq(t, h, "acme", "emp-unknown", "ops-1"); rec.Code != 404 {
+		t.Fatalf("unknown employer = %d, want 404", rec.Code)
+	}
+	if rec := settlementsReq(t, h, "acme", "emp-1", "ops-1"); rec.Code != 503 {
+		t.Fatalf("no ledger = %d, want 503", rec.Code)
+	}
+}

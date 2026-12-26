@@ -522,3 +522,150 @@ func TestSimHubClientLoopback(t *testing.T) {
 		t.Fatalf("loopback refs = %v, want reserve + settle", got)
 	}
 }
+
+// --- Wave 19: ILP condition/fulfil persistence (0038) ---------------------
+
+// TestReceivePersistsConditionRoundTrip: the condition recorded at
+// transfer creation is written through to the repo and survives a
+// Restore into a fresh engine (restore round-trip preserves the
+// condition AND the fulfil observed at receive).
+func TestReceivePersistsConditionRoundTrip(t *testing.T) {
+	repo := newMemRepo()
+	ctx := context.Background()
+
+	preimage := make([]byte, 32)
+	if _, err := rand.Read(preimage); err != nil {
+		t.Fatal(err)
+	}
+	fulfil := base64.RawURLEncoding.EncodeToString(preimage)
+	sum := sha256.Sum256(preimage)
+	condition := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	eng1, _ := newEngine(t, mojaloop.WithFulfilVerifier(mojaloop.HashFulfilVerifier{}))
+	eng1.AttachRepo(repo)
+	if _, res, err := eng1.ReceiveTransfer(ctx, "t1", mojaloop.IncomingTransfer{
+		TransferID: "tx-ilp", PayerMSISDN: "2348099999999", PayeeRSA: "PEN123",
+		Amount: money.NGN(50), Currency: "NGN", Condition: condition, Fulfilment: fulfil,
+	}); err != nil || res != mojaloop.ResultApplied {
+		t.Fatalf("receive res=%s err=%v", res, err)
+	}
+	// The write-through row carries the ILP material.
+	row := repo.rows[key("t1", "tx-ilp")]
+	if row.Condition != condition || row.Fulfil != fulfil {
+		t.Fatalf("repo row condition/fulfil = %q/%q", row.Condition, row.Fulfil)
+	}
+
+	// A fresh engine restoring from the repo sees the persisted values.
+	eng2, _ := newEngine(t, mojaloop.WithFulfilVerifier(mojaloop.HashFulfilVerifier{}))
+	eng2.AttachRepo(repo)
+	if err := eng2.Restore(ctx, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	tr, ok, err := eng2.Get(ctx, "t1", "tx-ilp")
+	if err != nil || !ok {
+		t.Fatal("restored transfer missing")
+	}
+	if tr.Condition != condition || tr.Fulfil != fulfil {
+		t.Fatalf("restored condition/fulfil = %q/%q", tr.Condition, tr.Fulfil)
+	}
+	if tr.State != mojaloop.StateCommitted {
+		t.Fatalf("restored state = %s, want COMMITTED", tr.State)
+	}
+}
+
+// TestFulfilVerifyUsesPersistedCondition: hub-mode settle verification
+// after a restart uses the PERSISTED condition — a wrong fulfilment is
+// rejected fail-closed and the correct preimage settles.
+func TestFulfilVerifyUsesPersistedCondition(t *testing.T) {
+	repo := newMemRepo()
+	ctx := context.Background()
+
+	preimage := make([]byte, 32)
+	if _, err := rand.Read(preimage); err != nil {
+		t.Fatal(err)
+	}
+	fulfil := base64.RawURLEncoding.EncodeToString(preimage)
+	sum := sha256.Sum256(preimage)
+	condition := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	// Seed a reserved-then-committed OUT transfer WITH a persisted
+	// condition (as written by the pre-restart process).
+	repo.rows[key("t1", "tx-out")] = mojaloop.Transfer{
+		TenantID: "t1", TransferID: "tx-out", Direction: mojaloop.DirectionOut,
+		State: mojaloop.StateCommitted, RSAPIN: "PEN123", Amount: money.NGN(75),
+		Currency: "NGN", Counterparty: "2348011111111", Condition: condition,
+	}
+
+	eng, _ := newEngine(t, mojaloop.WithFulfilVerifier(mojaloop.HashFulfilVerifier{}))
+	eng.AttachRepo(repo)
+	if err := eng.Restore(ctx, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.OpenHubAccounts("t1"); err != nil {
+		t.Fatal(err)
+	}
+	// Wrong fulfilment fails closed against the persisted condition.
+	if _, _, err := eng.FulfilCallback(ctx, "t1", "tx-out", mojaloop.SimFulfilment("other")); !errors.Is(err, mojaloop.ErrFulfilInvalid) {
+		t.Fatalf("wrong fulfil err = %v, want ErrFulfilInvalid", err)
+	}
+	// Correct preimage settles and the fulfil is persisted.
+	tr, res, err := eng.FulfilCallback(ctx, "t1", "tx-out", fulfil)
+	if err != nil || res != mojaloop.ResultApplied {
+		t.Fatalf("fulfil res=%s err=%v", res, err)
+	}
+	if tr.State != mojaloop.StateSettled || tr.Fulfil != fulfil {
+		t.Fatalf("settled transfer = %+v", tr)
+	}
+	if got := repo.rows[key("t1", "tx-out")].Fulfil; got != fulfil {
+		t.Fatalf("persisted fulfil = %q, want %q", got, fulfil)
+	}
+}
+
+// TestRestoreLegacyConditionFallback: a pre-0038 row (condition NULL in
+// the DB) keeps the in-memory condition on Restore — the legacy
+// fallback; a persisted condition always wins over memory.
+func TestRestoreLegacyConditionFallback(t *testing.T) {
+	repo := newMemRepo()
+	ctx := context.Background()
+
+	// Legacy row: NO persisted condition, non-terminal.
+	repo.rows[key("t1", "tx-legacy")] = mojaloop.Transfer{
+		TenantID: "t1", TransferID: "tx-legacy", Direction: mojaloop.DirectionOut,
+		State: mojaloop.StateCommitted, RSAPIN: "PEN123", Amount: money.NGN(10), Currency: "NGN",
+	}
+	// Persisted row: condition present — DB must win outright.
+	repo.rows[key("t1", "tx-persisted")] = mojaloop.Transfer{
+		TenantID: "t1", TransferID: "tx-persisted", Direction: mojaloop.DirectionOut,
+		State: mojaloop.StateCommitted, RSAPIN: "PEN123", Amount: money.NGN(10),
+		Currency: "NGN", Condition: "db-condition",
+	}
+
+	eng, _ := newEngine(t)
+	// In-memory state the DB doesn't know about (condition held only in
+	// memory, as a pre-0038 process would have left it).
+	eng.AttachRepo(newMemRepo()) // isolate the write-through from the seeded repo
+	if _, _, err := eng.ReceiveTransfer(ctx, "t1", mojaloop.IncomingTransfer{
+		TransferID: "tx-legacy", PayeeRSA: "PEN123", Amount: money.NGN(10),
+		Currency: "NGN", Condition: "mem-condition",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.ReceiveTransfer(ctx, "t1", mojaloop.IncomingTransfer{
+		TransferID: "tx-persisted", PayeeRSA: "PEN123", Amount: money.NGN(10),
+		Currency: "NGN", Condition: "stale-mem-condition",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eng.AttachRepo(repo)
+	if err := eng.Restore(ctx, "t1"); err != nil {
+		t.Fatal(err)
+	}
+	legacy, _, _ := eng.Get(ctx, "t1", "tx-legacy")
+	if legacy.Condition != "mem-condition" {
+		t.Fatalf("legacy fallback condition = %q, want in-memory value", legacy.Condition)
+	}
+	persisted, _, _ := eng.Get(ctx, "t1", "tx-persisted")
+	if persisted.Condition != "db-condition" {
+		t.Fatalf("DB-wins violated: condition = %q", persisted.Condition)
+	}
+}

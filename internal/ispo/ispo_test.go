@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/munisp/pfaengine/internal/ledger"
+	"github.com/munisp/pfaengine/internal/ledgerswitch"
 	"github.com/munisp/pfaengine/internal/money"
 )
 
@@ -248,7 +249,7 @@ func TestRecordExecutionBoundaries(t *testing.T) {
 
 	setup := func() (*Engine, Instrument) {
 		e := NewEngine()
-		e.SetLedger(ledger.New())
+		e.SetLedger(ledgerswitch.PostgresBackend{Engine: ledger.New()})
 		inst, _, _ := e.RegisterInstrument("t", fixedInput("emp", 100_000))
 		if _, err := e.GeneratePeriod(context.Background(), "t", "2026-02"); err != nil {
 			t.Fatal(err)
@@ -338,7 +339,7 @@ func TestRecordExecutionDataGapRecovery(t *testing.T) {
 	// cash is EXECUTED — any positive remittance covers the unknown
 	// expectation.
 	e := NewEngine()
-	e.SetLedger(ledger.New())
+	e.SetLedger(ledgerswitch.PostgresBackend{Engine: ledger.New()})
 	inst, _, _ := e.RegisterInstrument("t", RegisterInstrumentInput{
 		EmployerID: "emp", IssuerRef: "SO-2", Kind: ScheduleLinked, PayrollScheduleRef: "sch-x",
 		SignedOn: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), EffectiveFrom: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),

@@ -302,6 +302,26 @@ func (r *PrefsRepo) MemberForPhone(ctx context.Context, tenantID, phone string) 
 	return memberID, nil
 }
 
+// PhoneForMember resolves a member ID to their current phone (the Wave
+// 19 reverse lookup for the e-sign OTP destination); prefs.ErrNotFound
+// when the member has no bound number.
+func (r *PrefsRepo) PhoneForMember(ctx context.Context, tenantID, memberID string) (string, error) {
+	var phone sql.NullString
+	err := r.db.sql.QueryRowContext(ctx,
+		`SELECT phone_e164 FROM member_prefs WHERE tenant_id=$1 AND member_id=$2`,
+		tenantID, memberID).Scan(&phone)
+	if err == sql.ErrNoRows {
+		return "", prefs.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if !phone.Valid || phone.String == "" {
+		return "", prefs.ErrNotFound
+	}
+	return phone.String, nil
+}
+
 // LocaleForPhone resolves the locale for an inbound channel sender:
 // phone → member → locale, defaulting to prefs.DefaultLocale for unknown
 // numbers (matches prefs.Store.LocaleForPhone semantics).

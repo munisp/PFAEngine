@@ -2028,7 +2028,7 @@ func (d *deps) jobISPOGenerate(w http.ResponseWriter, r *http.Request) {
 	}
 	ispoEnsureRestored(r.Context(), d.ispo, tenant)
 	if d.ledger != nil {
-		d.ispo.SetLedger(d.ledger) // idempotent wiring (tests build deps directly)
+		d.ispo.SetLedger(d.moneyLedger()) // idempotent wiring (tests build deps directly); Wave 19: primary-routed
 	}
 	res, err := d.ispo.GeneratePeriod(r.Context(), tenant, period)
 	if err != nil {

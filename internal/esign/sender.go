@@ -85,10 +85,12 @@ var otpTemplate = notify.Template{
 }
 
 // NotifyOTPSender delivers signing codes through the templated notify
-// service. ResolveTo optionally maps the session subject (member id) to a
-// channel address (phone number); when nil the subject id is used as the
-// destination (the notify layer / lead wiring owns phone resolution — see
-// prefs phone linkage).
+// service. The Wave 19 engine-resolved Session.Destination (explicit
+// phone, or the member's current number from prefs — fail-closed when
+// unresolvable) is the preferred target; ResolveTo remains as the
+// optional legacy mapping of the session subject (member id) to a
+// channel address, and the subject id is the last-resort destination for
+// unwired dev flows.
 type NotifyOTPSender struct {
 	Svc       *notify.Service
 	ResolveTo func(tenantID, subjectID string) string
@@ -103,10 +105,13 @@ func (n NotifyOTPSender) SendOTP(_ context.Context, tenantID string, s Session, 
 	if n.Svc == nil {
 		return "", fmt.Errorf("esign: notify service not configured")
 	}
-	to := s.SubjectID
-	if n.ResolveTo != nil {
-		if resolved := n.ResolveTo(tenantID, s.SubjectID); resolved != "" {
-			to = resolved
+	to := s.Destination // Wave 19: engine-resolved phone (explicit | prefs)
+	if to == "" {
+		to = s.SubjectID
+		if n.ResolveTo != nil {
+			if resolved := n.ResolveTo(tenantID, s.SubjectID); resolved != "" {
+				to = resolved
+			}
 		}
 	}
 	n.Svc.RegisterTemplate(otpTemplate)

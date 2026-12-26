@@ -98,7 +98,30 @@ class Generator:
     # separable and validation AUC saturates at 1.0, which hides real model
     # weakness. See _inject_hard_negatives for the patterns.
     hard_negative_rate: float = 1.0
+    # Wave 19: per-archetype validation support. Per-archetype recall on
+    # the chronological validation window (last `val_window_frac` of days)
+    # was previously computed on as few as 2-10 fraud transactions (A1
+    # support=2, A5 support=10 in the v2 run) — recall 0.0 vs 1.0 there is
+    # statistically meaningless. `min_val_support` targets >= this many
+    # fraud transactions per archetype inside the validation window by
+    # adding extra fraud VICTIMS whose episodes land in that window
+    # (oversampling within the fraud class, biased toward the recent
+    # window — a documented distribution shift, recorded in the manifest
+    # as val_boost_victims). The bound that is NOT crossed is the
+    # transaction-level base rate: the boost budget is derived from
+    # `max_fraud_txn_rate` (with a 20% safety margin against the total-txn
+    # estimate), so the overall fraud rate stays far below 5%. On small
+    # datasets the budget binds first and the support target is
+    # best-effort (recorded honestly in the manifest).
+    min_val_support: int = 30
+    max_fraud_txn_rate: float = 0.05
+    val_window_frac: float = 0.8
     rng: random.Random = field(init=False)
+
+    # Conservative expected fraud-txn yield per victim episode, used for
+    # support accounting (A2 draws randint(4, 8) at injection time; using
+    # the low end overshoots rather than undershoots the target).
+    EPISODE_YIELD = {"A1": 1, "A2": 4, "A3": 1, "A4": 1, "A5": 2}
 
     def __post_init__(self):
         self.rng = random.Random(self.seed)
@@ -106,6 +129,7 @@ class Generator:
         self.txns: list[Txn] = []
         self._txn_n = 0
         self._hn_ids: set[str] = set()
+        self._boost_victims = 0
 
     # ---------- population ----------
     def _gen_members(self) -> None:
@@ -201,7 +225,62 @@ class Generator:
                 stop = max(0, day - r.randint(90, 220))
                 dormant_after[m.member_id] = stop
             assigns.append((vi, m, kind, day))
+        self._boost_val_support(assigns, dormant_after, archetypes)
         return assigns, dormant_after
+
+    def _boost_val_support(self, assigns: list[tuple],
+                           dormant_after: dict[str, int],
+                           archetypes: list[str]) -> None:
+        """Top up per-archetype support in the chronological validation
+        window (last `val_window_frac` of days) with extra victims whose
+        fraud episodes land in that window. The number of extra victims is
+        capped so the estimated transaction-level fraud rate stays under
+        `max_fraud_txn_rate` (with margin) — archetypes are oversampled
+        WITHIN the fraud class, never by inflating fraud past the bound."""
+        r = self.rng
+        # The validation cut train.py applies is int(max_day * frac) over
+        # REALISED transaction days, and the normal flow jitters up to
+        # (n_months-1)*30 + 7 (pay-day) + 28 (inquiry) = n_months*30 + 5.
+        # Target the worst-case window edge so every boosted episode lands
+        # inside the realised validation window regardless of jitter.
+        worst_max_day = self.n_months * 30 + 5
+        cut = int(worst_max_day * self.val_window_frac)
+        last_day = self.n_months * 30 - 2
+        if last_day < cut or self.min_val_support <= 0:
+            return
+        support = {a: 0 for a in archetypes}
+        for _, _, kind, day in assigns:
+            if day >= cut and kind in support:
+                support[kind] += self.EPISODE_YIELD[kind]
+        # Budget in victims: estimated total txns (normal flow ~1.06 per
+        # member-month plus ~2.6 hard-negative events per member) times
+        # the rate cap, with a 50% safety margin — the estimate runs high
+        # on small datasets (dormancy/H2 gaps cut the normal flow), and
+        # the documented bound (base rate <= 5%) takes precedence over
+        # the support target.
+        est_total = self.n_members * self.n_months * 1.06 \
+            + self.n_members * 2.6
+        est_existing = sum(self.EPISODE_YIELD[k] for _, _, k, _ in assigns)
+        budget_txns = est_total * self.max_fraud_txn_rate * 0.5
+        remaining_victims = int(max(0.0, budget_txns - est_existing)
+                                / sum(self.EPISODE_YIELD.values())
+                                * len(self.EPISODE_YIELD))
+        victim_ids = {m.member_id for _, m, _, _ in assigns}
+        pool = [m for m in self.members if m.member_id not in victim_ids]
+        r.shuffle(pool)
+        boost = 0
+        for arch in archetypes:
+            while (support.get(arch, 0) < self.min_val_support
+                   and pool and boost < remaining_victims):
+                m = pool.pop()
+                day = r.randint(cut, last_day)
+                if arch == "A1":
+                    stop = max(0, day - r.randint(90, 220))
+                    dormant_after[m.member_id] = stop
+                assigns.append((len(assigns), m, arch, day))
+                support[arch] += self.EPISODE_YIELD[arch]
+                boost += 1
+        self._boost_victims = boost
 
     def _inject_fraud(self, assigns: list[tuple]) -> None:
         r = self.rng
@@ -462,9 +541,24 @@ class Generator:
         h = hashlib.sha256()
         for p in (members_p, txns_p):
             h.update(p.read_bytes())
+        fraud_txns = sum(t.is_fraud for t in self.txns)
+        # Exact per-archetype support in the chronological validation
+        # window — the same cut train.py applies (last 20% of days).
+        max_day = max(t.day for t in self.txns)
+        val_cut = int(max_day * self.val_window_frac)
+        val_support: dict[str, int] = {}
+        for t in self.txns:
+            if t.is_fraud and t.day >= val_cut and t.archetype:
+                val_support[t.archetype] = val_support.get(t.archetype, 0) + 1
         manifest = {"seed": self.seed, "members": len(self.members),
                     "transactions": len(self.txns),
-                    "fraud_txns": sum(t.is_fraud for t in self.txns),
+                    "fraud_txns": fraud_txns,
+                    "fraud_txn_rate": round(fraud_txns / len(self.txns), 6),
+                    "fraud_victims": len({t.member_id for t in self.txns
+                                          if t.is_fraud}),
+                    "val_boost_victims": self._boost_victims,
+                    "val_support_per_archetype": dict(sorted(
+                        val_support.items())),
                     "hard_negative_txns": sum(
                         1 for t in self.txns
                         if not t.is_fraud and t.txn_id in self._hn_ids),

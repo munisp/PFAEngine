@@ -56,6 +56,43 @@ class TestSynthGen(unittest.TestCase):
             self.assertIsInstance(t["amount_kobo"], int)
 
 
+class TestSynthGenValSupport(unittest.TestCase):
+    """Wave 19: the chronological validation window must carry enough
+    per-archetype support for honest recall CIs, without inflating the
+    transaction-level fraud base rate past the documented 5% bound."""
+
+    def test_default_dataset_val_support_and_base_rate(self):
+        tmp = Path(tempfile.mkdtemp())
+        g = synthgen.Generator(seed=123)
+        manifest = g.run(tmp)
+        support = manifest["val_support_per_archetype"]
+        for arch in ("A1", "A2", "A3", "A4", "A5"):
+            self.assertGreaterEqual(support.get(arch, 0), 30,
+                                    f"{arch} validation support too low")
+        self.assertLessEqual(manifest["fraud_txn_rate"], 0.05)
+        self.assertGreater(manifest["val_boost_victims"], 0)
+        # recompute independently with train.py's exact cut semantics
+        txns = [json.loads(l) for l in open(tmp / "transactions.jsonl")]
+        max_day = max(t["day"] for t in txns)
+        cut = int(max_day * 0.8)
+        actual = {}
+        for t in txns:
+            if t["is_fraud"] and t["day"] >= cut and t["archetype"]:
+                actual[t["archetype"]] = actual.get(t["archetype"], 0) + 1
+        self.assertEqual(actual, support)
+        fraud = sum(t["is_fraud"] for t in txns)
+        self.assertLessEqual(fraud / len(txns), 0.05)
+
+    def test_small_dataset_bound_holds(self):
+        # on tiny datasets the rate bound takes precedence over the
+        # support target (best-effort, recorded in the manifest)
+        tmp = Path(tempfile.mkdtemp())
+        g = synthgen.Generator(seed=5, n_members=200, n_months=6)
+        manifest = g.run(tmp)
+        self.assertLessEqual(manifest["fraud_txn_rate"], 0.05)
+        self.assertIn("val_support_per_archetype", manifest)
+
+
 class TestFeatures(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

@@ -271,6 +271,79 @@ export class Api {
   penaltiesSettle(employerId: string, actor: string, body: PenaltySettleInput) {
     return this.reqActor<PenaltySettleResult>('POST', `/api/v1/employers/${employerId}/penalties/settle`, actor, body);
   }
+
+  // ---- Wave 15 Track B: accrued-rights actuarial valuation (staff).
+  // THE MODEL IS AN ASSUMED-MODEL: every response carries
+  // actuarial_review_required=true — the numbers are bond-documentation
+  // inputs pending actuary sign-off, never actuarial advice. The
+  // dual-control lifecycle COMPUTED -> REVIEWED -> SUBMITTED is
+  // engine-enforced (reviewer != computer, stamped from the verified
+  // claims actor — X-Actor is honoured via the AUTH_DEV_MODE bridge).
+  accruedRuns() {
+    return this.req<{ runs: AccruedRun[]; actuarial_review_required: boolean }>('GET', '/api/v1/accrued/valuations');
+  }
+  accruedRun(id: string) {
+    return this.req<{ run: AccruedRun; rights: AccruedRight[]; actuarial_review_required: boolean }>(
+      'GET', `/api/v1/accrued/valuations/${encodeURIComponent(id)}`);
+  }
+  accruedCreate(actor: string, body: AccruedCreateInput) {
+    return this.reqActor<{ run: AccruedRun; rights: AccruedRight[]; actuarial_review_required: boolean }>(
+      'POST', '/api/v1/accrued/valuations', actor, body);
+  }
+  accruedReview(id: string, actor: string) {
+    return this.reqActor<{ run: AccruedRun; actuarial_review_required: boolean }>(
+      'POST', `/api/v1/accrued/valuations/${encodeURIComponent(id)}/review`, actor, {});
+  }
+  accruedSubmit(id: string, actor: string) {
+    return this.reqActor<{ run: AccruedRun; actuarial_review_required: boolean }>(
+      'POST', `/api/v1/accrued/valuations/${encodeURIComponent(id)}/submit`, actor, {});
+  }
+  // The RBBRFA funded-ratio liability seam: 404 NO_SUBMITTED_RUN when the
+  // employer has no submitted run (never a silent zero liability).
+  accruedOutstanding(employerId: string) {
+    return this.req<{ employer_id: string; outstanding_kobo: number; actuarial_review_required: boolean }>(
+      'GET', `/api/v1/accrued/outstanding?employer_id=${encodeURIComponent(employerId)}`);
+  }
+  // The bond-documentation CSV is a download: fetch with the tenant/auth
+  // headers and hand the blob to the view (an <a href> cannot send them).
+  async accruedExportCsv(runId: string): Promise<Blob> {
+    const res = await fetch(`${this.base}/api/v1/accrued/valuations/${encodeURIComponent(runId)}/export`, {
+      headers: { 'X-Tenant-ID': this.tenantId, ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) },
+    });
+    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    return res.blob();
+  }
+  // RBBRFA funded-status projection (Wave 15 Track A): the funded ratio
+  // against the outstanding accrued liability (funded_ratio_mille null
+  // when the liability is unverified — never a fabricated ratio).
+  bondFundStatus(employerId: string) {
+    return this.req<{ status: BondFundStatus }>('GET', `/api/v1/bond-funds/${encodeURIComponent(employerId)}`);
+  }
+
+  // ---- Wave 15 Track C: ISPO (Irrevocable Standing Payment Order).
+  // Register/waive stamp the registrar/waver from the verified claims
+  // actor; the waiver is dual-controlled server-side (waver != registrar,
+  // 409 DUAL_CONTROL; only SHORTFALL/PARTIAL deductions are waivable).
+  ispoInstruments(employerId?: string) {
+    const q = employerId?.trim() ? `?employer_id=${encodeURIComponent(employerId.trim())}` : '';
+    return this.req<{ instruments: IspoInstrument[] }>('GET', `/api/v1/ispo/instruments${q}`);
+  }
+  ispoRegister(actor: string, body: IspoRegisterInput) {
+    return this.reqActor<{ instrument: IspoInstrument; superseded: IspoInstrument | null }>(
+      'POST', '/api/v1/ispo/instruments', actor, body);
+  }
+  ispoWaive(actor: string, instrumentId: string, period: string, reason: string) {
+    return this.reqActor<{ deduction: IspoDeduction }>(
+      'POST',
+      `/api/v1/ispo/deductions/${encodeURIComponent(instrumentId)}/${encodeURIComponent(period)}/waive`,
+      actor, { reason });
+  }
+  ispoCompliance(employerId: string, from: string, to: string) {
+    const p = new URLSearchParams({ employer_id: employerId });
+    if (from.trim()) p.set('from', from.trim());
+    if (to.trim()) p.set('to', to.trim());
+    return this.req<{ report: IspoComplianceReport }>('GET', `/api/v1/ispo/compliance?${p.toString()}`);
+  }
 }
 
 // ---- Wave 13 Track G interfaces ----
@@ -412,6 +485,80 @@ export interface KybInput {
   directors: { name: string; dob: string; role: string }[];
   ubos: { name: string; dob: string; ownership_pct: number }[];
   doc_refs: string[];
+}
+
+// ---- Wave 15 Track B: accrued-rights valuation contract ----
+export interface AccruedParams {
+  accrual_rate_mille: number; salary_escalation_bps: number; discount_bps: number;
+  retirement_age: number; life_expectancy_years: number;
+}
+export interface AccruedFactors {
+  annuity_factor_mille: number; escalation_factor_mille: number; discount_factor_mille: number;
+}
+export interface AccruedRight {
+  tenant_id: string; run_id: string; member_ref: string;
+  dob: string; hire_date: string; transition_date: string;
+  terminal_annual_salary_kobo: number; service_years_mille: number;
+  annual_pension_kobo: number; accrued_kobo: number; redeemed_kobo: number;
+  factors: AccruedFactors;
+}
+// Run statuses: COMPUTED -> REVIEWED -> SUBMITTED (terminal; the only
+// status the RBBRFA Outstanding liability seam counts).
+export interface AccruedRun {
+  tenant_id: string; id: string; employer_id: string; params: AccruedParams;
+  status: 'COMPUTED' | 'REVIEWED' | 'SUBMITTED';
+  members: number; total_accrued_kobo: number;
+  computed_by: string; computed_at: string;
+  reviewed_by?: string; reviewed_at?: string; submitted_at?: string; notes?: string;
+}
+export interface AccruedCreateRow {
+  member_ref: string; dob: string; hire_date: string; transition_date: string;
+  terminal_annual_salary_kobo: number;
+}
+export interface AccruedCreateInput {
+  employer_id: string; notes?: string; params: AccruedParams; rows: AccruedCreateRow[];
+}
+// RBBRFA funded-status projection (GET /api/v1/bond-funds/{employerId}).
+export interface BondFundStatus {
+  tenant_id: string; employer_id: string; status: string;
+  opened_at: string; closed_at?: string;
+  balance_kobo: number; total_allocated_kobo: number; total_redeemed_kobo: number;
+  allocations: number; redemptions: number;
+  liability_verified: boolean; outstanding_liability_kobo?: number;
+  funded_ratio_mille?: number; underfunded: boolean; liability_note?: string;
+}
+
+// ---- Wave 15 Track C: ISPO contract ----
+// Instrument statuses: ACTIVE (at most one per employer), SUSPENDED,
+// REVOKED (terminal — superseded or staff-revoked).
+export interface IspoInstrument {
+  tenant_id: string; id: string; employer_id: string; issuer_ref: string;
+  kind: 'FIXED_AMOUNT' | 'SCHEDULE_LINKED';
+  amount_kobo?: number; payroll_schedule_ref?: string;
+  status: 'ACTIVE' | 'SUSPENDED' | 'REVOKED';
+  signed_on: string; effective_from: string; revoked_on?: string;
+  registered_by?: string; created_at: string; updated_at: string;
+}
+export interface IspoDeduction {
+  tenant_id: string; instrument_id: string; period: string;
+  expected_kobo: number; executed_kobo: number;
+  status: 'EXPECTED' | 'EXECUTED' | 'PARTIAL' | 'SHORTFALL' | 'WAIVED';
+  executed_at?: string; ledger_ref?: string; shortfall_reason?: string;
+  waived_by?: string; created_at: string; updated_at: string;
+}
+export interface IspoRegisterInput {
+  employer_id: string; issuer_ref: string; kind: 'FIXED_AMOUNT' | 'SCHEDULE_LINKED';
+  amount_kobo?: number; payroll_schedule_ref?: string;
+  signed_on: string; effective_from: string;
+}
+// ComplianceReport: the per-mille score over the UNEXCUSED deductions
+// (waived periods excused, EXPECTED not yet due); full execution = 1000,
+// partial = half credit. SHORTFALL counts flag ISPO-provenance arrears
+// for the PRA s.11 penalty path.
+export interface IspoComplianceReport {
+  employer_id: string; from_period: string; to_period: string;
+  periods: number; executed: number; partial: number; shortfall: number; waived: number;
+  compliance_mille: number;
 }
 
 export const naira = (kobo: number) => (kobo / 100).toLocaleString('en-NG', { style: 'currency', currency: 'NGN' });

@@ -67,7 +67,9 @@ type penaltyCharge struct {
 }
 
 // registerPenaltySettle wires the Wave 13 Track G penalty-settlement
-// route (called from main()'s marked block).
+// route (called from main()'s marked block). Wave 19 adds the read side:
+// GET /v1/employers/{id}/penalties/settlements lists the recorded
+// settlements from the same WORM journal the POST writes through.
 func registerPenaltySettle(mux *http.ServeMux) {
 	if dsn := appx.Env("DATABASE_URL", ""); dsn != "" {
 		db, err := store.Open(context.Background(), dsn)
@@ -78,6 +80,7 @@ func registerPenaltySettle(mux *http.ServeMux) {
 		settleRepo = store.NewLedgerRepo(db)
 	}
 	mux.HandleFunc("POST /v1/employers/{id}/penalties/settle", penaltySettle)
+	mux.HandleFunc("GET /v1/employers/{id}/penalties/settlements", penaltySettlements)
 }
 
 // outstandingPenaltyCharges nets the employer's accrued penalty charges
@@ -345,5 +348,94 @@ func penaltySettle(w http.ResponseWriter, r *http.Request) {
 			"total_kobo": total, "bank_ref": strings.TrimSpace(in.BankRef),
 			"entries": settled,
 		},
+	})
+}
+
+// penaltySettlement is one recorded penalty settlement entry (the read
+// side of POST .../penalties/settle), sourced from the WORM ledger
+// journal. Amount is integer kobo (DA-03).
+type penaltySettlement struct {
+	Reference  string     `json:"reference"` // penalty-settle:{tenant}|{employer}|{period}|m{n}
+	EntryID    string     `json:"entry_id"`
+	Period     string     `json:"period"` // YYYY-MM (parsed from the reference)
+	Month      int        `json:"month"`  // started overdue month (parsed from the reference)
+	Memo       string     `json:"memo"`   // carries the staff-recorded bank reference
+	AmountKobo money.Kobo `json:"amount_kobo"`
+	PostedAt   time.Time  `json:"posted_at"`
+}
+
+// penaltySettlementsList reads the employer's recorded penalty
+// settlements from the shared WORM ledger journal: every
+// penalty-settle:{tenant}|{employer}|... entry and the credit it posted
+// to the employer's penalty-receivable account. Tenant-scoped via
+// WithTenant + the tenant-pinned reference prefix and account id.
+func penaltySettlementsList(ctx context.Context, db *store.DB, tenantID, employerID string) ([]penaltySettlement, error) {
+	out := []penaltySettlement{}
+	if db == nil {
+		return out, nil
+	}
+	arID := penalty.ReceivableAccountID(tenantID, employerID)
+	settlePrefix := penalty.SettleRefPrefix + tenantID + "|" + employerID + "|%"
+	err := db.WithTenant(ctx, tenantID, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT e.id, e.reference, e.memo, e.posted_at, COALESCE(SUM(p.credit_kobo), 0)
+			FROM ledger_entry e
+			JOIN ledger_posting p ON p.entry_id = e.id
+			WHERE e.tenant_id = $1 AND e.reference LIKE $2
+			  AND p.account_id = $3 AND p.credit_kobo > 0
+			GROUP BY e.id, e.reference, e.memo, e.posted_at
+			ORDER BY e.posted_at, e.id`, tenantID, settlePrefix, arID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var s penaltySettlement
+			var memo sql.NullString
+			var amount int64
+			if err := rows.Scan(&s.EntryID, &s.Reference, &memo, &s.PostedAt, &amount); err != nil {
+				return err
+			}
+			s.Memo = memo.String
+			s.AmountKobo = money.Kobo(amount)
+			s.Period, s.Month = parseChargeRefParts(s.Reference)
+			out = append(out, s)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// penaltySettlements handles GET /v1/employers/{id}/penalties/settlements
+// — the staff read side of the Wave 13 Track G settle route: list the
+// penalty settlements recorded for one employer (refs
+// penalty-settle:{tenant}|{employer}|{period}|m{n}) from the same WORM
+// journal the POST writes through. Same gates as the POST: staff
+// identity, known employer, fail-closed 503 without the durable ledger.
+func penaltySettlements(w http.ResponseWriter, r *http.Request) {
+	if _, ok := groupLifeActor(w, r); !ok { // the portal's staff-identity gate
+		return
+	}
+	emp, _, ok := lookupEmployer(appx.Path(r, "id"))
+	if !ok {
+		appx.Err(w, 404, "NOT_FOUND", errS("employer not found"))
+		return
+	}
+	if settleDB == nil {
+		appx.Err(w, 503, "SETTLEMENT_UNAVAILABLE", errS("penalty settlements require the durable ledger (DATABASE_URL)"))
+		return
+	}
+	tenant := appx.TenantOf(r)
+	settlements, err := penaltySettlementsList(r.Context(), settleDB, tenant, emp.ID)
+	if err != nil {
+		appx.Err(w, 500, "SETTLEMENT_FAILED", err)
+		return
+	}
+	appx.JSON(w, 200, map[string]any{
+		"employer_id": emp.ID,
+		"settlements": settlements,
 	})
 }

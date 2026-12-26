@@ -65,3 +65,32 @@ func TestPhoneMapping(t *testing.T) {
 		t.Fatal("empty member ID must not be linked")
 	}
 }
+
+// --- Wave 19: member -> phone reverse lookup (e-sign OTP destination) ---
+
+func TestPhoneForMemberReverse(t *testing.T) {
+	s := NewStore()
+	s.LinkPhone("+234 801-234 5678", "prs-1")
+	phone, ok := s.PhoneForMember("prs-1")
+	if !ok || phone != "2348012345678" {
+		t.Fatalf("PhoneForMember = %q %v", phone, ok)
+	}
+	if _, ok := s.PhoneForMember("prs-unknown"); ok {
+		t.Fatal("unknown member must not resolve")
+	}
+}
+
+func TestLinkPhoneReplacesStaleNumber(t *testing.T) {
+	s := NewStore()
+	s.LinkPhone("2348011111111", "prs-1")
+	s.LinkPhone("2348022222222", "prs-1") // member replaced their number
+	phone, ok := s.PhoneForMember("prs-1")
+	if !ok || phone != "2348022222222" {
+		t.Fatalf("current phone = %q %v, want the replacement", phone, ok)
+	}
+	// The stale number is no longer a valid inbound binding either — it
+	// must never resolve back to the member (or receive their OTP).
+	if id, ok := s.MemberForPhone("2348011111111"); ok {
+		t.Fatalf("stale number still bound to %q", id)
+	}
+}

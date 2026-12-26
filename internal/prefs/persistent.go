@@ -16,14 +16,18 @@ import (
 // phone binding) has no persisted preference.
 var ErrNotFound = errors.New("prefs: not found")
 
-// Repo is the durable backing store for member preferences. Get and
-// MemberForPhone return ErrNotFound when nothing is stored; LinkPhone
-// normalises the number with NormalizePhone before persisting.
+// Repo is the durable backing store for member preferences. Get,
+// MemberForPhone and PhoneForMember return ErrNotFound when nothing is
+// stored; LinkPhone normalises the number with NormalizePhone before
+// persisting.
 type Repo interface {
 	Set(ctx context.Context, tenantID, memberID string, loc i18n.Locale) error
 	Get(ctx context.Context, tenantID, memberID string) (i18n.Locale, error)
 	LinkPhone(ctx context.Context, tenantID, phone, memberID string) error
 	MemberForPhone(ctx context.Context, tenantID, phone string) (string, error)
+	// PhoneForMember resolves the member's CURRENT phone (Wave 19 reverse
+	// lookup for the e-sign OTP destination); ErrNotFound when unbound.
+	PhoneForMember(ctx context.Context, tenantID, memberID string) (string, error)
 }
 
 // PersistentStore is a write-through Store: mutations persist to the repo
@@ -98,6 +102,25 @@ func (s *PersistentStore) MemberForPhone(ctx context.Context, tenantID, phone st
 		return "", false
 	}
 	return s.mem.MemberForPhone(phone)
+}
+
+// PhoneForMember resolves a member ID to their current phone, preferring
+// the repo and refreshing the in-memory binding; falls back to the
+// in-memory binding on a repo miss or transient error (the repo row may
+// lag a binding made before persistence was wired).
+func (s *PersistentStore) PhoneForMember(ctx context.Context, tenantID, memberID string) (string, bool) {
+	if s.repo != nil {
+		phone, err := s.repo.PhoneForMember(ctx, tenantID, memberID)
+		if err == nil {
+			s.mem.LinkPhone(phone, memberID)
+			return phone, true
+		}
+		if !errors.Is(err, ErrNotFound) {
+			// transient repo error: fall through to the in-memory binding
+			return s.mem.PhoneForMember(memberID)
+		}
+	}
+	return s.mem.PhoneForMember(memberID)
 }
 
 // LocaleForPhone resolves the locale for an inbound channel sender:

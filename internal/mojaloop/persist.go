@@ -14,6 +14,13 @@ import "context"
 // in-memory entry under the same (tenant, transfer_id) key, while
 // in-memory entries the DB does not know are kept untouched.
 // Idempotent per tenant. A nil repo is a no-op.
+//
+// Wave 19 exception to DB-wins: for legacy rows written before
+// migration 0038 (ilp_condition/ilp_fulfil NULL → ""), a condition or
+// fulfil still held only in memory is KEPT (never wiped by the empty DB
+// value) so hub-mode fulfil verification does not go fail-closed on a
+// condition the process legitimately knows. Rows with a persisted
+// condition always win outright.
 func (e *Engine) Restore(ctx context.Context, tenant string) error {
 	repo := e.repoSnapshot()
 	if repo == nil {
@@ -32,6 +39,23 @@ func (e *Engine) Restore(ctx context.Context, tenant string) error {
 	}
 	for _, row := range rows {
 		row := row
+		// Wave 19 legacy fallback: rows written before migration 0038
+		// carry ilp_condition = NULL (restored as ""). If this process
+		// still holds the condition in memory (the transfer was created
+		// before the migration/deploy and never re-persisted), keep the
+		// in-memory value so hub-mode fulfil verification does not turn
+		// fail-closed against a condition it actually knows. DB-wins is
+		// preserved for every row that HAS a persisted condition.
+		if row.Condition == "" {
+			if live, ok := m[row.TransferID]; ok && live.Condition != "" {
+				row.Condition = live.Condition
+			}
+		}
+		if row.Fulfil == "" {
+			if live, ok := m[row.TransferID]; ok && live.Fulfil != "" {
+				row.Fulfil = live.Fulfil
+			}
+		}
 		m[row.TransferID] = &row
 	}
 	e.restored[tenant] = true

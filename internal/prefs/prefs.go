@@ -38,10 +38,14 @@ type Store struct {
 	mu       sync.RWMutex
 	byMember map[string]i18n.Locale
 	byPhone  map[string]string // normalised E.164 (digits only) -> memberID
+	// byMemberPhone is the reverse (memberID -> phone) index Wave 19 added
+	// for outbound resolution (e-sign OTP destination): the current binding
+	// for a member, never a stale number the member has since replaced.
+	byMemberPhone map[string]string
 }
 
 func NewStore() *Store {
-	return &Store{byMember: map[string]i18n.Locale{}, byPhone: map[string]string{}}
+	return &Store{byMember: map[string]i18n.Locale{}, byPhone: map[string]string{}, byMemberPhone: map[string]string{}}
 }
 
 // Set records the member's preferred locale.
@@ -63,7 +67,11 @@ func (s *Store) Get(memberID string) i18n.Locale {
 
 // LinkPhone binds a member's phone number (any E.164-ish form) to their
 // member ID so inbound channel messages can be attributed. Called by
-// member-svc when a member provides a phone at onboarding/login.
+// member-svc when a member provides a phone at onboarding/login. A
+// re-bind REPLACES the member's previous number (the stale reverse
+// binding is dropped) so outbound resolution never sends to an old
+// number — the number the member no longer holds is never a valid OTP
+// destination.
 func (s *Store) LinkPhone(phone, memberID string) {
 	phone = NormalizePhone(phone)
 	if phone == "" || memberID == "" {
@@ -71,7 +79,11 @@ func (s *Store) LinkPhone(phone, memberID string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if old, ok := s.byMemberPhone[memberID]; ok && old != phone && s.byPhone[old] == memberID {
+		delete(s.byPhone, old) // the member replaced the number: drop the stale binding
+	}
 	s.byPhone[phone] = memberID
+	s.byMemberPhone[memberID] = phone
 }
 
 // MemberForPhone resolves a phone number to a member ID.
@@ -80,6 +92,16 @@ func (s *Store) MemberForPhone(phone string) (string, bool) {
 	defer s.mu.RUnlock()
 	id, ok := s.byPhone[NormalizePhone(phone)]
 	return id, ok
+}
+
+// PhoneForMember resolves a member ID to their CURRENT phone number (the
+// reverse of MemberForPhone; Wave 19 — e-sign OTP destination
+// resolution). ok=false when the member has no linked phone.
+func (s *Store) PhoneForMember(memberID string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	phone, ok := s.byMemberPhone[memberID]
+	return phone, ok
 }
 
 // LocaleForPhone resolves the locale for an inbound channel sender

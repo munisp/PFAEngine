@@ -120,6 +120,7 @@ func (e *Engine) ReceiveTransfer(ctx context.Context, tenant string, in Incoming
 				Direction: DirectionIn, State: StateReceived,
 				RSAPIN: in.PayeeRSA, Amount: in.Amount, Currency: in.Currency,
 				Counterparty: in.PayerMSISDN, Condition: in.Condition,
+				Fulfil:    in.Fulfilment, // Wave 19: persisted (ilp_fulfil)
 				CreatedAt: time.Now().UTC(),
 			}
 		}
@@ -278,9 +279,22 @@ func (e *Engine) FulfilCallback(ctx context.Context, tenant, transferID, fulfil 
 	case StateSettled, StateReversed:
 		return t, ResultDuplicate, nil
 	case StateCommitted:
+		// Hub mode verifies the fulfil against the PERSISTED condition
+		// (Wave 19): t comes from the engine map, which Restore
+		// rehydrated from ilp_condition — so a settle after a restart
+		// checks the same condition recorded at creation. Legacy rows
+		// (pre-0038 NULL) fall back to the in-memory condition (see
+		// Restore).
 		if err := e.fulfiller.Verify(ctx, t.Condition, fulfil); err != nil {
 			return Transfer{}, "", err
 		}
+		// Record the fulfilment BEFORE the terminal transition: the
+		// repo's guarded Upsert never mutates terminal rows, so the
+		// write-through must land while the row is still COMMITTED.
+		t, _, _ = e.upsert(tenant, transferID, func(tr *Transfer) {
+			tr.Fulfil = fulfil
+			tr.UpdatedAt = time.Now().UTC()
+		})
 		settleRef := "mojaloop:out:" + transferID + ":settle"
 		if !e.posted(settleRef) {
 			if _, err := e.ledger.Post(tenant, "mojaloop payout settle "+transferID, settleRef, []ledger.Posting{

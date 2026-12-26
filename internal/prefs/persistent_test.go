@@ -7,6 +7,7 @@ package prefs
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/munisp/pfaengine/internal/i18n"
@@ -63,6 +64,18 @@ func (f *fakePrefsRepo) MemberForPhone(_ context.Context, tenantID, phone string
 		return "", ErrNotFound
 	}
 	return id, nil
+}
+
+func (f *fakePrefsRepo) PhoneForMember(_ context.Context, tenantID, memberID string) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	for key, id := range f.phones {
+		if strings.HasPrefix(key, tenantID+"/") && id == memberID {
+			return strings.TrimPrefix(key, tenantID+"/"), nil
+		}
+	}
+	return "", ErrNotFound
 }
 
 func TestPersistentSetGetWriteThrough(t *testing.T) {
@@ -171,5 +184,29 @@ func TestPersistentNilRepoIsInMemory(t *testing.T) {
 	}
 	if got := s.LocaleForPhone(ctx, "t1", "2348030000000"); got != i18n.Yoruba {
 		t.Fatalf("LocaleForPhone = %q, want yo", got)
+	}
+}
+
+// --- Wave 19: PhoneForMember reverse lookup over the write-through repo ---
+
+func TestPersistentPhoneForMember(t *testing.T) {
+	repo := newFakePrefsRepo()
+	s := NewPersistentStore(NewStore(), repo)
+	ctx := context.Background()
+	if err := s.LinkPhone(ctx, "t1", "+234 803 000 1111", "prs-7"); err != nil {
+		t.Fatal(err)
+	}
+	phone, ok := s.PhoneForMember(ctx, "t1", "prs-7")
+	if !ok || phone != "2348030001111" {
+		t.Fatalf("PhoneForMember = %q %v", phone, ok)
+	}
+	if _, ok := s.PhoneForMember(ctx, "t1", "prs-none"); ok {
+		t.Fatal("unbound member must not resolve")
+	}
+	// Transient repo error falls back to the in-memory binding.
+	repo.err = errors.New("db down")
+	phone, ok = s.PhoneForMember(ctx, "t1", "prs-7")
+	if !ok || phone != "2348030001111" {
+		t.Fatalf("fallback PhoneForMember = %q %v", phone, ok)
 	}
 }

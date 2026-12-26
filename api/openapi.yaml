@@ -1742,6 +1742,15 @@ paths:
                 amount_kobo: { type: integer }
                 bank_ref: { type: string }
       responses: { '201': { description: Settlement recorded (entries posted) }, '400': { description: Bad period / non-positive amount / missing bank_ref / amount mismatch (full settlement only) }, '403': { description: Staff role required }, '404': { description: Unknown employer / no outstanding charge }, '409': { description: ALREADY_SETTLED (double-settle) }, '503': { description: Durable ledger unavailable (fail-closed) } }
+  # --- Wave 19 Track A: penalty-settlement read side ---
+  /v1/employers/{id}/penalties/settlements:
+    get:
+      summary: "Staff (X-Actor): list the penalty settlements recorded for an employer (refs penalty-settle:{tenant}|{employer}|{period}|m{n}) from the same WORM ledger journal POST /v1/employers/{id}/penalties/settle writes through — {employer_id, settlements: [{reference, entry_id, period, month, memo, amount_kobo, posted_at}]}; integer kobo; tenant-isolated"
+      tags: [Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{employer_id, settlements} (empty array when none)" }, '403': { description: Staff role required }, '404': { description: Unknown employer }, '503': { description: Durable ledger unavailable (fail-closed) } }
+  # --- end Wave 19 Track A ---
   /v1/employers/{id}/pcc/applications/{appId}/pack.pdf:
     get:
       summary: "Staff (X-Actor): rendered PDF download of the PCC evidence pack (application summary, remittance findings, PRA s.4(5) group-life section, findings, review trail, SHA-256 pack hash) — content-type application/pdf"

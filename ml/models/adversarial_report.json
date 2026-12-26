@@ -1,77 +1,77 @@
 {
-  "generated_at": 1798232780,
+  "generated_at": 1798258225,
   "degraded": false,
   "scoring": "zero GNN embedding (production /score cold-start path)",
-  "model": "fraudfusion:v2",
-  "threshold": 0.37134014378632213,
+  "model": "fraudfusion:v3",
+  "threshold": 0.2087548127877162,
   "evasion": {
     "A1": {
-      "samples": 3,
+      "samples": 32,
       "mutations": {
         "amount_split": {
-          "evaded": 3,
-          "evasion_rate": 1.0
+          "evaded": 31,
+          "evasion_rate": 0.9688
         },
         "device_reuse": {
-          "evaded": 3,
-          "evasion_rate": 1.0
+          "evaded": 27,
+          "evasion_rate": 0.8438
         },
         "channel_flip": {
-          "evaded": 3,
-          "evasion_rate": 1.0
+          "evaded": 29,
+          "evasion_rate": 0.9062
         },
         "combined": {
-          "evaded": 3,
-          "evasion_rate": 1.0
+          "evaded": 19,
+          "evasion_rate": 0.5938
         }
       },
-      "best_evasion_rate": 1.0
+      "best_evasion_rate": 0.9688
     },
     "A2": {
-      "samples": 18,
+      "samples": 53,
       "mutations": {
         "throttle": {
           "evaded": 6,
-          "evasion_rate": 0.3333
+          "evasion_rate": 0.1132
         },
         "amount_scale": {
-          "evaded": 5,
-          "evasion_rate": 0.2778
+          "evaded": 2,
+          "evasion_rate": 0.0377
         },
         "combined": {
-          "evaded": 6,
-          "evasion_rate": 0.3333
+          "evaded": 5,
+          "evasion_rate": 0.0943
         }
       },
-      "best_evasion_rate": 0.3333
+      "best_evasion_rate": 0.1132
     },
     "A3": {
-      "samples": 5,
+      "samples": 34,
       "mutations": {
         "geo_mask": {
-          "evaded": 4,
-          "evasion_rate": 0.8
+          "evaded": 19,
+          "evasion_rate": 0.5588
         },
         "timing_jitter": {
           "evaded": 3,
-          "evasion_rate": 0.6
+          "evasion_rate": 0.0882
         },
         "combined": {
-          "evaded": 5,
-          "evasion_rate": 1.0
+          "evaded": 32,
+          "evasion_rate": 0.9412
         }
       },
-      "best_evasion_rate": 1.0
+      "best_evasion_rate": 0.9412
     },
     "A4": {
-      "samples": 1,
+      "samples": 30,
       "mutations": {
         "device_reuse": {
           "evaded": 0,
           "evasion_rate": 0.0
         },
         "channel_flip": {
-          "evaded": 1,
+          "evaded": 30,
           "evasion_rate": 1.0
         },
         "amount_scale": {
@@ -79,60 +79,60 @@
           "evasion_rate": 0.0
         },
         "combined": {
-          "evaded": 1,
-          "evasion_rate": 1.0
+          "evaded": 29,
+          "evasion_rate": 0.9667
         }
       },
       "best_evasion_rate": 1.0
     },
     "A5": {
-      "samples": 8,
+      "samples": 36,
       "mutations": {
         "channel_flip": {
-          "evaded": 7,
-          "evasion_rate": 0.875
+          "evaded": 17,
+          "evasion_rate": 0.4722
         },
         "device_reuse": {
-          "evaded": 7,
-          "evasion_rate": 0.875
+          "evaded": 8,
+          "evasion_rate": 0.2222
         },
         "amount_scale": {
-          "evaded": 8,
-          "evasion_rate": 1.0
+          "evaded": 10,
+          "evasion_rate": 0.2778
         },
         "combined": {
-          "evaded": 8,
-          "evasion_rate": 1.0
+          "evaded": 16,
+          "evasion_rate": 0.4444
         }
       },
-      "best_evasion_rate": 1.0
+      "best_evasion_rate": 0.4722
     },
     "overall": {
-      "samples": 35,
-      "best_evasion_rate": 0.6571,
-      "mean_archetype_evasion_rate": 0.8667
+      "samples": 185,
+      "best_evasion_rate": 0.627,
+      "mean_archetype_evasion_rate": 0.6991
     }
   },
   "per_archetype_recall": {
     "A1": {
-      "support": 3,
-      "recall": 0.0
+      "support": 32,
+      "recall": 0.0625
     },
     "A2": {
-      "support": 18,
-      "recall": 0.7222
+      "support": 53,
+      "recall": 0.9434
     },
     "A3": {
-      "support": 5,
+      "support": 34,
       "recall": 1.0
     },
     "A4": {
-      "support": 1,
+      "support": 30,
       "recall": 1.0
     },
     "A5": {
-      "support": 8,
-      "recall": 0.0
+      "support": 36,
+      "recall": 0.7778
     }
   },
   "dataset": {
@@ -140,5 +140,51 @@
     "months": 10,
     "seed": 4242,
     "note": "fresh synthetic attack set; ground truth labels from synthgen"
+  },
+  "extra": {
+    "threshold_policy": {
+      "cost_model": {
+        "analyst_review_minutes_per_alert": 15.0,
+        "analyst_loaded_naira_per_hour": 2000.0,
+        "expected_fraud_loss_naira_per_missed_txn": 900000.0,
+        "expected_recovery_rate": 0.2,
+        "cost_fp_kobo": 50000,
+        "cost_fn_kobo": 72000000
+      },
+      "base_rate": 0.02313516545148626,
+      "mcmc_threshold": 0.2087548127877162,
+      "cost_threshold": 0.0029329714497864303,
+      "cost_threshold_ci95": [
+        0.002673549984325212,
+        0.028899874666325116
+      ],
+      "cost_sweep_degenerate": false,
+      "floor": null,
+      "chosen_threshold": 0.2087548127877162,
+      "policy": "max(mcmc_threshold, cost_threshold)",
+      "expected_cost_per_10k": {
+        "mcmc": {
+          "threshold": 0.2087548127877162,
+          "base_rate": 0.02313516545148626,
+          "expected_cost_kobo_per_10k": 2238011777.902412,
+          "alerts_per_10k": 541.2226584408301,
+          "missed_fraud_per_10k": 30.84688726864835
+        },
+        "cost_optimal": {
+          "threshold": 0.0029329714497864303,
+          "base_rate": 0.02313516545148626,
+          "expected_cost_kobo_per_10k": 53421200.224341,
+          "alerts_per_10k": 1299.7756590016827,
+          "missed_fraud_per_10k": 0.0
+        },
+        "chosen": {
+          "threshold": 0.2087548127877162,
+          "base_rate": 0.02313516545148626,
+          "expected_cost_kobo_per_10k": 2238011777.902412,
+          "alerts_per_10k": 541.2226584408301,
+          "missed_fraud_per_10k": 30.84688726864835
+        }
+      }
+    }
   }
 }

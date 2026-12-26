@@ -82,6 +82,21 @@ func (d *deps) esignOTPSender() esign.OTPSender {
 	return nil
 }
 
+// esignPhoneResolver is the Wave 19 esign.PhoneResolver adapter over the
+// member prefs/contact record (internal/prefs PersistentStore): the
+// session subject's CURRENT linked phone is the OTP destination. A miss
+// is fail-closed in the engine (ErrOTPDestinationUnknown → 422) — a code
+// is never dispatched to a stale or wrong number.
+type esignPhoneResolver struct{ d *deps }
+
+// PhoneFor resolves the subject's current phone from member prefs.
+func (r esignPhoneResolver) PhoneFor(ctx context.Context, tenantID, subjectID string) (string, bool) {
+	if r.d.prefs == nil {
+		return "", false
+	}
+	return r.d.prefs.PhoneForMember(ctx, tenantID, subjectID)
+}
+
 // esignAuthorize maps the session subject onto the platform auth model:
 // member subjects are self-service (OwnsRSA) or staff; benefit_claim and
 // onboarding subjects are staff-only.
@@ -128,6 +143,7 @@ func (d *deps) esignCreateSession(w http.ResponseWriter, r *http.Request) {
 		SubjectType string `json:"subject_type"`
 		SubjectID   string `json:"subject_id"`
 		DocumentID  string `json:"document_id"`
+		Phone       string `json:"phone"` // optional explicit OTP destination (wins over prefs)
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
@@ -145,7 +161,7 @@ func (d *deps) esignCreateSession(w http.ResponseWriter, r *http.Request) {
 	s, err := d.esign.NewSession(r.Context(), esign.NewSessionInput{
 		TenantID: httpsrv.TenantOf(r), SubjectType: st,
 		SubjectID: in.SubjectID, DocumentID: in.DocumentID,
-		Actor: actorOf(r),
+		Actor: actorOf(r), Phone: strings.TrimSpace(in.Phone),
 	})
 	if err != nil {
 		switch {
@@ -155,6 +171,8 @@ func (d *deps) esignCreateSession(w http.ResponseWriter, r *http.Request) {
 			httpsrv.WriteError(w, http.StatusConflict, "DOC_TAMPERED", err)
 		case errors.Is(err, esign.ErrNoDocumentSource):
 			httpsrv.WriteError(w, http.StatusServiceUnavailable, "DOCSOURCE_UNCONFIGURED", err)
+		case errors.Is(err, esign.ErrOTPDestinationUnknown):
+			httpsrv.WriteError(w, http.StatusUnprocessableEntity, "OTP_DESTINATION_UNKNOWN", err)
 		case strings.Contains(err.Error(), "otp dispatch"):
 			httpsrv.WriteError(w, http.StatusBadGateway, "OTP_DISPATCH_FAILED", err)
 		default:

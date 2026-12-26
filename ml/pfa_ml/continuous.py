@@ -9,11 +9,22 @@ Cycle (runs on --interval seconds, or once with --once):
      accepted batch, label conflicts) — a rejected batch is NOT trained
      on (fail-closed), the cycle is logged and skipped
   3. train challenger model (GNN + FraudFusion + MCMC calibration)
+     — the operating threshold is chosen by the Wave 19 cost-model
+     policy (pfa_ml.threshold_policy): max(mcmc_threshold,
+     cost_threshold), with ML_THRESHOLD_FLOOR as an ops override that
+     can only raise the floor; both thresholds and the chosen policy
+     are recorded in the model's meta.json
   4. evaluate against the current champion ON THE SAME validation window
      (not its stale recorded metrics) and promote the challenger iff
-     fusion_val_auc improves by >= min_gain
-  5. adversarial evasion report (pfa_ml.adversarial) — best-effort,
-     wrapped so a harness failure can never crash training
+     (a) fusion_val_auc improves by >= min_gain AND (b) no fraud
+     archetype's Wilson lower-bound recall regresses by more than
+     ARCHETYPE_MAX_REGRESSION vs the champion on the same window
+     (small-n flip guard — a challenger that wins AUC while collapsing
+     an archetype the champion caught is NOT promoted)
+  5. adversarial evasion report (pfa_ml.adversarial) on the RESULTING
+     champion — best-effort, wrapped so a harness failure can never
+     crash training; the threshold-policy record is wired into the
+     report's extra metrics
   6. drift check on the newest feature window; retrain alert if PSI > 0.25
 
 Every cycle is logged to ml/models/continuous_log.jsonl — an auditable
@@ -22,6 +33,8 @@ MLOps trail (who/what/when/why for every model in production).
 Env defaults (12-factor; CLI flags override):
   PG_DSN              production Postgres DSN for extraction
   ML_TRAIN_INTERVAL   seconds between cycles (default 86400)
+  ML_THRESHOLD_FLOOR  optional ops-mandated minimum decision threshold
+                      (overrides the computed policy only when higher)
 """
 from __future__ import annotations
 
@@ -37,7 +50,9 @@ from pfa_ml import synthgen
 from pfa_ml.adversarial import poisoning_guard, run_evasion_report
 from pfa_ml.models.fraud_fusion import FraudFusion
 from pfa_ml.registry import Registry
-from pfa_ml.train import auc, load_samples, run_training
+from pfa_ml.threshold_policy import threshold_floor_from_env
+from pfa_ml.train import (archetype_stats, auc, load_samples,
+                          run_training)
 
 # Below this many extracted transactions the production extract cannot
 # support a training run — fall back to synthetic (honestly tagged).
@@ -45,6 +60,12 @@ MIN_EXTRACT_ROWS = 500
 # How many accepted samples are kept as the poisoning guard's reference
 # distribution for the next cycle.
 GUARD_REFERENCE_MAX = 2000
+# Promotion gate: maximum allowed drop of an archetype's Wilson-95%
+# lower-bound recall vs the champion on the SAME validation window.
+# Guards against small-n flips: with support ~30 per archetype a swing
+# of ~2 detections moves the point estimate but not the lower bound by
+# more than this margin.
+ARCHETYPE_MAX_REGRESSION = 0.10
 
 
 def _acquire_data(dsn: str | None, tenant: str, work: Path) -> dict:
@@ -98,10 +119,11 @@ def _save_guard_reference(work: Path, samples) -> None:
         pass
 
 
-def _champion_window_auc(champion: dict, val: dict) -> float:
+def _champion_window_scores(champion: dict, val: dict):
     """Score the CURRENT champion on the challenger's validation window —
     comparing recorded metrics across different datasets would be apples
-    to oranges (v1 was recorded on the old easy synthetic distribution)."""
+    to oranges (v1 was recorded on the old easy synthetic distribution).
+    Returns (auc, probs, champion_threshold)."""
     model = FraudFusion()
     model.load_state_dict(torch.load(
         Path(champion["path"]) / "fraudfusion.pt", map_location="cpu",
@@ -111,7 +133,44 @@ def _champion_window_auc(champion: dict, val: dict) -> float:
         probs = model(torch.as_tensor(val["tab"]),
                       torch.as_tensor(val["seq"]),
                       torch.as_tensor(val["emb"])).numpy()
-    return auc(probs, val["y"])
+    meta_p = Path(champion["path"]) / "meta.json"
+    meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
+    thr = float(meta.get("threshold",
+                         champion["metrics"].get("chosen_threshold",
+                                                 champion["metrics"].get(
+                                                     "mcmc_threshold",
+                                                     0.5))))
+    return auc(probs, val["y"]), probs, thr
+
+
+def archetype_gate(challenger_stats: dict, champion_stats: dict,
+                   max_regression: float = ARCHETYPE_MAX_REGRESSION
+                   ) -> dict:
+    """Small-n flip guard: for every archetype with support on BOTH sides
+    of the same validation window, compare Wilson-95% lower bounds.
+    A regression of more than `max_regression` blocks promotion even when
+    the AUC gate passes. Archetypes present on only one side (or with
+    zero support) are skipped — no honest comparison is possible."""
+    compared: dict = {}
+    regressions: list[str] = []
+    for arch, cs in sorted(challenger_stats.items()):
+        ps = champion_stats.get(arch)
+        if not ps or not cs.get("support") or not ps.get("support"):
+            continue
+        c_lb = float(cs["wilson95"][0])
+        p_lb = float(ps["wilson95"][0])
+        delta = round(c_lb - p_lb, 4)
+        compared[arch] = {"challenger_lb": round(c_lb, 4),
+                          "champion_lb": round(p_lb, 4),
+                          "delta": delta,
+                          "challenger_support": cs["support"],
+                          "champion_support": ps["support"]}
+        if delta < -max_regression:
+            regressions.append(arch)
+    return {"ok": not regressions, "regressions": regressions,
+            "max_regression": max_regression, "compared": compared,
+            "note": "Wilson lower-bound guard vs small-n flips; only "
+                    "archetypes with support on both sides are compared"}
 
 
 def _enrich_meta(reg: Registry, name: str, version: int,
@@ -154,7 +213,11 @@ def cycle(dsn: str | None, tenant: str, work: Path,
         return record
     _save_guard_reference(work, samples)
 
-    result = run_training(data_dir, epochs=epochs, verbose=False)
+    floor, floor_err = threshold_floor_from_env()
+    if floor_err:
+        print(f"[continuous] {floor_err}", flush=True)
+    result = run_training(data_dir, epochs=epochs, verbose=False,
+                          threshold_floor=floor)
 
     # ---- champion gate on the SAME validation window ------------------
     champion = reg.get("fraudfusion", "champion")
@@ -167,30 +230,58 @@ def cycle(dsn: str | None, tenant: str, work: Path,
     else:
         new_auc = result["metrics"]["fusion_val_auc"]
         try:
-            champ_auc = _champion_window_auc(champion, result["val"])
+            champ_auc, champ_probs, champ_thr = _champion_window_scores(
+                champion, result["val"])
             gate = {"basis": "same-window",
                     "champion_window_auc": round(champ_auc, 4)}
+            # Wave 19 small-n flip guard: the champion's per-archetype
+            # Wilson lower bound on the SAME window at its own operating
+            # threshold, vs the challenger's (computed at train time on
+            # these same arrays).
+            champ_stats = archetype_stats(champ_probs, result["val"]["y"],
+                                          result["val"]["archetypes"],
+                                          champ_thr)
+            agate = archetype_gate(
+                result["metrics"]["per_archetype_recall"], champ_stats)
+            gate["archetype_gate"] = agate
         except Exception as e:  # champion artifact unreadable -> recorded
             champ_auc = champion["metrics"].get("fusion_val_auc", 0)
+            agate = {"ok": True, "regressions": [],
+                     "note": "skipped: champion artifact unreadable"}
             gate = {"basis": "recorded-metrics-fallback",
                     "error": str(e),
                     "champion_recorded_auc": champ_auc}
-        if new_auc >= champ_auc + min_gain:
+        auc_ok = new_auc >= champ_auc + min_gain
+        gate["auc_ok"] = auc_ok
+        gate["challenger_window_auc"] = new_auc
+        if auc_ok and agate.get("ok", False):
             reg.promote("fraudfusion", champion["version"], "archived")
             reg.promote("fraudfusion", result["version"], "champion")
             promoted = True
         else:
             reg.promote("fraudfusion", result["version"], "challenger")
+            if auc_ok and not agate.get("ok", False):
+                gate["blocked_reason"] = (
+                    "archetype-regression: challenger Wilson lower bound "
+                    f"dropped > {ARCHETYPE_MAX_REGRESSION} vs champion on "
+                    f"{agate['regressions']} — not promoted despite AUC "
+                    "gain (small-n flip guard)")
 
     # ---- adversarial report (best-effort, never crashes training) -----
+    # Refresh the report for the RESULTING champion: the challenger when
+    # promoted, otherwise the incumbent (whose artifacts are never
+    # touched — report-only refresh).
     adversarial: dict = {}
     rep: dict = {}
+    eval_version = result["version"] if promoted else (
+        champion["version"] if champion else result["version"])
     try:
-        # evaluate the NEWLY TRAINED candidate (pre-promotion), so the
-        # evasion rates recorded in its meta are its own
-        rep = run_evasion_report(registry=reg, version=result["version"])
+        rep = run_evasion_report(
+            registry=reg, version=eval_version,
+            extra_metrics={"threshold_policy": result["threshold_policy"]})
         adversarial = {
             "report": str(Path(reg.root) / "adversarial_report.json"),
+            "evaluated_version": eval_version,
             "overall_evasion": rep.get("evasion", {}).get("overall"),
         }
     except Exception as e:
@@ -198,12 +289,16 @@ def cycle(dsn: str | None, tenant: str, work: Path,
 
     # fold adversarial evasion metrics + honest data provenance into the
     # new version's meta/registry record (per-archetype recall is
-    # computed properly at train time — see train.run_training)
+    # computed properly at train time — see train.run_training). Evasion
+    # metrics are only folded in when the NEW version is the one that was
+    # evaluated (i.e. it was promoted); incumbent artifacts are never
+    # rewritten.
     extra_metrics: dict = {}
     extra_meta: dict = {"data_source": acq["source"]}
     if acq.get("reason"):
         extra_meta["data_source_reason"] = acq["reason"]
-    if adversarial.get("overall_evasion"):
+    if adversarial.get("overall_evasion") and \
+            eval_version == result["version"]:
         ov = adversarial["overall_evasion"]
         extra_metrics["adversarial_evasion_rate"] = \
             ov.get("best_evasion_rate")
@@ -217,6 +312,7 @@ def cycle(dsn: str | None, tenant: str, work: Path,
 
     record = {"ts": int(time.time()), "data": acq["source"],
               "version": result["version"], "metrics": result["metrics"],
+              "threshold_policy": result["threshold_policy"],
               "gate": gate, "promoted_to_champion": promoted,
               "adversarial": adversarial}
     log_p = reg.root / "continuous_log.jsonl"

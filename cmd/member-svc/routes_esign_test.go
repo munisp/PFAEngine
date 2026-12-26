@@ -352,3 +352,76 @@ func TestESignAuditSigningContextRecordShape(t *testing.T) {
 		t.Fatalf("record json = %s", b)
 	}
 }
+
+// --- Wave 19 Track A: OTP phone resolution via prefs (fail-closed) --------
+
+// TestESignOTPDestinationFailClosed: with the prefs resolver wired (the
+// production wiring), a member with no resolvable phone and no explicit
+// phone gets a fail-closed 422 OTP_DESTINATION_UNKNOWN — no code is ever
+// dispatched to a stale or wrong number.
+func TestESignOTPDestinationFailClosed(t *testing.T) {
+	d, snd := esignRouteDeps(t)
+	d.esign.SetPhoneResolver(esignPhoneResolver{d: d})
+	h := d.handler()
+	tenant := esignTenant("esign-dest")
+
+	rr := doESign(t, h, http.MethodPost, "/api/v1/esign/sessions", tenant, "rsa-1", "",
+		`{"subject_type":"member","subject_id":"rsa-1","document_id":"doc-1"}`, nil)
+	if rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("no-phone status = %d (%s), want 422", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "OTP_DESTINATION_UNKNOWN") {
+		t.Fatalf("body = %s, want OTP_DESTINATION_UNKNOWN", rr.Body.String())
+	}
+	if len(snd.Delivered) != 0 {
+		t.Fatalf("code dispatched despite fail-closed: %+v", snd.Delivered)
+	}
+}
+
+// TestESignOTPDestinationPrefsAndExplicit: the prefs-linked phone is the
+// fallback destination; an explicit request phone always wins.
+func TestESignOTPDestinationPrefsAndExplicit(t *testing.T) {
+	d, snd := esignRouteDeps(t)
+	d.esign.SetPhoneResolver(esignPhoneResolver{d: d})
+	h := d.handler()
+	tenant := esignTenant("esign-dest")
+	ctx := context.Background()
+
+	// Link the member's phone in prefs (onboarding does this in prod).
+	if err := d.prefs.LinkPhone(ctx, tenant, "+234 801 234 5678", "rsa-1"); err != nil {
+		t.Fatal(err)
+	}
+	rr := doESign(t, h, http.MethodPost, "/api/v1/esign/sessions", tenant, "rsa-1", "",
+		`{"subject_type":"member","subject_id":"rsa-1","document_id":"doc-1"}`, nil)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("prefs fallback status = %d (%s)", rr.Code, rr.Body.String())
+	}
+	var created esignSessionBody
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Session.OTPDestSource != "prefs" {
+		t.Fatalf("source = %q, want prefs", created.Session.OTPDestSource)
+	}
+	// The phone is never serialized (PII).
+	if strings.Contains(rr.Body.String(), "2348012345678") {
+		t.Fatal("phone leaked into the session response")
+	}
+
+	// Explicit phone wins over the prefs binding.
+	rr = doESign(t, h, http.MethodPost, "/api/v1/esign/sessions", tenant, "rsa-1", "",
+		`{"subject_type":"member","subject_id":"rsa-1","document_id":"doc-1","phone":"+2348099990000"}`, nil)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("explicit status = %d (%s)", rr.Code, rr.Body.String())
+	}
+	created = esignSessionBody{}
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Session.OTPDestSource != "explicit" {
+		t.Fatalf("source = %q, want explicit", created.Session.OTPDestSource)
+	}
+	if len(snd.Delivered) != 2 {
+		t.Fatalf("deliveries = %d, want 2", len(snd.Delivered))
+	}
+}

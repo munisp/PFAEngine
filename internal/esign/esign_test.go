@@ -526,3 +526,130 @@ func TestFreezeDegradesToInMemoryChainOnInfraFailure(t *testing.T) {
 		t.Fatal("freeze write-through failure was not reported via persist.OnError")
 	}
 }
+
+// --- Wave 19: OTP destination phone resolution (explicit > prefs, fail-closed) ---
+
+// otpIssuedSource extracts the resolution source from the esign.otp_issued
+// audit record and reports whether a raw phone leaked into it.
+func otpIssuedSource(t *testing.T, aud *audit.Store) (source string, phoneLeaked bool) {
+	t.Helper()
+	for _, ev := range aud.Events() {
+		if ev.Action != "esign.otp_issued" {
+			continue
+		}
+		var after map[string]any
+		if err := json.Unmarshal(ev.After, &after); err != nil {
+			t.Fatalf("otp_issued after payload: %v", err)
+		}
+		src, _ := after["otp_dest_source"].(string)
+		_, leaked := after["phone"]
+		_, leaked2 := after["destination"]
+		return src, leaked || leaked2
+	}
+	t.Fatal("no esign.otp_issued audit record")
+	return "", false
+}
+
+// stubResolver is the test PhoneResolver (member prefs/contact record).
+type stubResolver struct {
+	phones map[string]string // tenant|subject -> phone
+}
+
+func (r stubResolver) PhoneFor(_ context.Context, tenantID, subjectID string) (string, bool) {
+	phone, ok := r.phones[tenantID+"|"+subjectID]
+	return phone, ok
+}
+
+func TestNewSessionExplicitPhoneWins(t *testing.T) {
+	e, snd, aud, _ := newTestEngine()
+	e.SetPhoneResolver(stubResolver{phones: map[string]string{"t1|rsa-1": "2348000000001"}})
+	s, err := e.NewSession(context.Background(), NewSessionInput{
+		TenantID: "t1", SubjectType: SubjectMember, SubjectID: "rsa-1",
+		DocumentID: "doc-1", Actor: "rsa-1", Phone: "+234 809 999 0000",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Destination != "+234 809 999 0000" || s.OTPDestSource != "explicit" {
+		t.Fatalf("destination = %q source = %q, want explicit phone", s.Destination, s.OTPDestSource)
+	}
+	// The OTP was issued and the resolution source is audited (never the
+	// phone itself).
+	src, leaked := otpIssuedSource(t, aud)
+	if src != "explicit" {
+		t.Fatalf("audited source = %q, want explicit", src)
+	}
+	if leaked {
+		t.Fatal("phone leaked into the audit record")
+	}
+	_ = snd.code(t, s.ID)
+}
+
+func TestNewSessionPrefsFallback(t *testing.T) {
+	e, snd, aud, _ := newTestEngine()
+	e.SetPhoneResolver(stubResolver{phones: map[string]string{"t1|rsa-1": "2348012345678"}})
+	s, err := e.NewSession(context.Background(), NewSessionInput{
+		TenantID: "t1", SubjectType: SubjectMember, SubjectID: "rsa-1",
+		DocumentID: "doc-1", Actor: "rsa-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Destination != "2348012345678" || s.OTPDestSource != "prefs" {
+		t.Fatalf("destination = %q source = %q, want prefs-resolved phone", s.Destination, s.OTPDestSource)
+	}
+	src, leaked := otpIssuedSource(t, aud)
+	if src != "prefs" {
+		t.Fatalf("audited source = %q, want prefs", src)
+	}
+	if leaked {
+		t.Fatal("phone leaked into the audit record")
+	}
+	_ = snd.code(t, s.ID)
+}
+
+func TestNewSessionOTPDestinationUnknownFailClosed(t *testing.T) {
+	e, snd, aud, _ := newTestEngine()
+	e.SetPhoneResolver(stubResolver{phones: map[string]string{}}) // nothing resolvable
+	_, err := e.NewSession(context.Background(), NewSessionInput{
+		TenantID: "t1", SubjectType: SubjectMember, SubjectID: "rsa-1",
+		DocumentID: "doc-1", Actor: "rsa-1",
+	})
+	if !errors.Is(err, ErrOTPDestinationUnknown) {
+		t.Fatalf("err = %v, want ErrOTPDestinationUnknown", err)
+	}
+	// No code was dispatched to anyone.
+	snd.mu.Lock()
+	deliveries := len(snd.codes)
+	snd.mu.Unlock()
+	if deliveries != 0 {
+		t.Fatalf("code dispatched despite fail-closed: %d deliveries", deliveries)
+	}
+	// The fail-closed outcome is audited.
+	found := false
+	for _, ev := range aud.Events() {
+		if ev.Action == "esign.otp_destination_unknown" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no esign.otp_destination_unknown audit record")
+	}
+}
+
+func TestNewSessionLegacySubjectDestination(t *testing.T) {
+	// No resolver wired and no explicit phone: the legacy dev seam is
+	// unchanged — the session issues and the source records the legacy
+	// subject-id destination.
+	e, _, _, _ := newTestEngine()
+	s, err := e.NewSession(context.Background(), NewSessionInput{
+		TenantID: "t1", SubjectType: SubjectMember, SubjectID: "rsa-1",
+		DocumentID: "doc-1", Actor: "rsa-1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Destination != "" || s.OTPDestSource != "legacy-subject" {
+		t.Fatalf("destination = %q source = %q, want legacy-subject", s.Destination, s.OTPDestSource)
+	}
+}

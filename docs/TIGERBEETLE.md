@@ -27,6 +27,14 @@ including `ledger-replay-parity` — pass with evidence.
 - **Shadow/backup**: the dual-write switch (Track B) keeps the Postgres
   journal byte-for-byte in step; the parity job replays both and compares
   (`tbgate.LedgerParity`).
+- **Money-path coverage (closed in Wave 19)**: the Wave-16 dual-mode
+  bypass — recon (`recon.AttachLedger`) and ISPO (`ispo.SetLedger`)
+  postings landing shadow-only because they held the concrete
+  `*ledger.Ledger` — is closed: both engines now take the switchable
+  `ledgerswitch.Backend` and cmd/member-svc wires them with
+  `d.moneyLedger()`, so their postings route to the TigerBeetle primary
+  (mirrored into the shadow) in `dual`/`tigerbeetle` mode and stay
+  Postgres-only (zero behavior change) in `postgres` mode.
 - **Amounts** stay integer minor units end to end (kobo/cents, DA-03) —
   TigerBeetle has no floats.
 

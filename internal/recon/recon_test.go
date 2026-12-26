@@ -6,6 +6,7 @@ import (
 
 	"github.com/munisp/pfaengine/internal/contribution"
 	"github.com/munisp/pfaengine/internal/ledger"
+	"github.com/munisp/pfaengine/internal/ledgerswitch"
 	"github.com/munisp/pfaengine/internal/money"
 )
 
@@ -107,7 +108,7 @@ func ledgerWithAccounts(t *testing.T) *ledger.Ledger {
 func TestResolvePostsLedgerMovements(t *testing.T) {
 	l := ledgerWithAccounts(t)
 	e := NewEngine()
-	e.AttachLedger(l, func(pin string) string { return "member-rsa:" + pin })
+	e.AttachLedger(ledgerswitch.PostgresBackend{Engine: l}, func(pin string) string { return "member-rsa:" + pin })
 
 	s := cleanSchedule()
 	receipts := []Receipt{
@@ -164,7 +165,7 @@ func TestResolvePostsLedgerMovements(t *testing.T) {
 func TestResolvePostingFailureLeavesExceptionOpen(t *testing.T) {
 	l := ledger.New() // no accounts at all
 	e := NewEngine()
-	e.AttachLedger(l, func(pin string) string { return "member-rsa:" + pin })
+	e.AttachLedger(ledgerswitch.PostgresBackend{Engine: l}, func(pin string) string { return "member-rsa:" + pin })
 	s := cleanSchedule()
 	receipts := []Receipt{
 		{ID: "r1", TenantID: "t1", EmployerID: "emp1", RSAPIN: "PEN100", Amount: money.NGN(140000), ValueDate: "2026-11-05", Source: "CUSTODIAN"},
