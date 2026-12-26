@@ -812,9 +812,9 @@ services:
   apisix:
     image: apache/apisix:3.11.0-debian # pinned stable — never :latest
     environment:
-      # Admin API key (config.yaml ${{APISIX_ADMIN_KEY}}). Fail fast like
-      # the other token-gated services: no silent default credential.
-      APISIX_ADMIN_KEY: ${APISIX_ADMIN_KEY:?set APISIX_ADMIN_KEY in .env}
+      # No APISIX_ADMIN_KEY: standalone data_plane mode has no Admin API
+      # (verified live on APISIX 3.16 — enable_admin is forced off; see
+      # deploy/apisix/config.yaml note and docs/APISIX.md §8).
       # Consumer keys resolved by $ENV:// in apisix.yaml (docs/APISIX.md).
       # Optional until the partner integrations land.
       PENCOM_RAILS_CONSUMER_KEY: ${PENCOM_RAILS_CONSUMER_KEY:-}
@@ -825,9 +825,9 @@ services:
       # edit the file on the host and APISIX picks it up (must end in #END).
       - ./apisix/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
     # NO published ports on purpose: Caddy is the only ingress. Reach the
-    # data plane (9080), Admin API (9180) and metrics (9091) via the compose
-    # network only (e.g. docker compose exec caddy wget ...).
-    expose: ["9080", "9180", "9091"]
+    # data plane (9080) and metrics (9091) via the compose network only
+    # (e.g. docker compose exec caddy wget ...).
+    expose: ["9080", "9091"]
     depends_on:
       api-gateway:
         condition: service_healthy

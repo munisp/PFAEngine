@@ -1781,29 +1781,46 @@ func (d *deps) authzMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		dec := d.authz.Authorize(r.Context(), claims, perm, ent, class, nil)
-		if d.authzMode == permify.ModeShadow {
-			inproc := permify.InProcessAuthorizer{}.Authorize(r.Context(), claims, perm, ent, class, nil)
-			if dec.Allowed != inproc.Allowed || dec.Err != nil {
-				log.Printf("member-svc: authz shadow %s %s (%s#%s %s): permify=%t source=%s inprocess=%t err=%v",
-					r.Method, r.URL.Path, ent.Type, ent.ID, perm, dec.Allowed, dec.Source, inproc.Allowed, dec.Err)
-			}
-			next.ServeHTTP(w, r)
-			return
-		}
-		// enforce
-		if !dec.Allowed {
-			if dec.Err != nil && class.FailClosed() {
-				httpsrv.WriteError(w, http.StatusServiceUnavailable, "AUTHZ_UNAVAILABLE",
-					errors.New("authorization policy plane unreachable; this endpoint class is fail-closed"))
-				return
-			}
-			httpsrv.WriteError(w, http.StatusForbidden, "FORBIDDEN",
-				fmt.Errorf("permify: %s on %s:%s denied", perm, ent.Type, ent.ID))
+		if !d.permifyGate(w, r, claims, perm, ent, class) {
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// permifyGate evaluates ONE Permify decision for the staff identity in
+// claims against ent, applying the shadow/passthrough/enforce contract of
+// the middleware. It is shared by the route classifier (authzMiddleware)
+// and by handlers whose resource ID only exists inside the request body
+// (claimsfastPayoutGate for POST /api/v1/claimsfast/complete, which
+// resolves the per-pack entity before paying out). Shadow mode computes
+// the decision and logs divergences only — it never blocks; enforce mode
+// applies Permify's verdict with the class failure policy (fail-closed
+// classes deny with 503 AUTHZ_UNAVAILABLE on policy-plane errors, 403
+// FORBIDDEN on plain denials). Returns false only when the request must
+// stop (enforce-mode denial).
+func (d *deps) permifyGate(w http.ResponseWriter, r *http.Request, claims *authn.Claims, perm string, ent permify.EntityRef, class permify.Class) bool {
+	dec := d.authz.Authorize(r.Context(), claims, perm, ent, class, nil)
+	if d.authzMode == permify.ModeShadow {
+		inproc := permify.InProcessAuthorizer{}.Authorize(r.Context(), claims, perm, ent, class, nil)
+		if dec.Allowed != inproc.Allowed || dec.Err != nil {
+			log.Printf("member-svc: authz shadow %s %s (%s#%s %s): permify=%t source=%s inprocess=%t err=%v",
+				r.Method, r.URL.Path, ent.Type, ent.ID, perm, dec.Allowed, dec.Source, inproc.Allowed, dec.Err)
+		}
+		return true
+	}
+	// enforce
+	if !dec.Allowed {
+		if dec.Err != nil && class.FailClosed() {
+			httpsrv.WriteError(w, http.StatusServiceUnavailable, "AUTHZ_UNAVAILABLE",
+				errors.New("authorization policy plane unreachable; this endpoint class is fail-closed"))
+			return false
+		}
+		httpsrv.WriteError(w, http.StatusForbidden, "FORBIDDEN",
+			fmt.Errorf("permify: %s on %s:%s denied", perm, ent.Type, ent.ID))
+		return false
+	}
+	return true
 }
 
 // grantCreator best-effort records the Permify maker-checker creator
@@ -1849,10 +1866,16 @@ func permifyRoute(method, path string) (perm string, ent permify.EntityRef, clas
 		return "post", permify.EntityRef{Type: "payroll_batch", ID: id}, permify.ClassMoveMoney, true
 	case method == http.MethodGet && strings.HasPrefix(path, "/api/v1/payroll/"):
 		return "read", permify.EntityRef{Type: "payroll_batch", ID: "payroll"}, permify.ClassRead, true
-	// Benefit claims: completing a claimsfast pack pays out (move-money);
-	// pack create/list are review/read.
-	case method == http.MethodPost && path == "/api/v1/claimsfast/complete":
-		return "payout", permify.EntityRef{Type: "benefit_claim", ID: "claimsfast"}, permify.ClassMoveMoney, true
+	// Benefit claims: pack create/list stay FAMILY-level review/read —
+	// no per-pack ID exists at open time (the pack is created by that
+	// call) and list is family-wide by definition. POST
+	// /api/v1/claimsfast/complete is deliberately NOT classified here:
+	// the pack ID is not in the path (the body carries rsa_id + item), so
+	// the per-pack move-money maker-checker runs inside the claimsComplete
+	// handler (claimsfastPayoutGate), which resolves the pack via the same
+	// tenant+RSA lookup Complete uses and checks
+	// benefit_claim:{cf-NNNNNN}#payout — the ID the Wave-21 Syncer wrote
+	// the creator tuple against at pack open (docs/PERMIFY.md).
 	case method == http.MethodPost && path == "/api/v1/claimsfast/packs":
 		return "review", permify.EntityRef{Type: "benefit_claim", ID: "claimsfast"}, permify.ClassRead, true
 	case method == http.MethodGet && path == "/api/v1/claimsfast/packs":

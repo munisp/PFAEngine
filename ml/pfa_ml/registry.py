@@ -1,8 +1,13 @@
-"""Model registry: MLflow-backed when MLFLOW_TRACKING_URI is set (a tracking
-server can be started with `mlflow server --port 5050` or via docker-compose),
-otherwise a file-based registry under ml/models/registry.json.
+"""Model registry: file-based registry under ml/models/registry.json is the
+source of truth; when MLFLOW_TRACKING_URI is set and mlflow is importable
+(start a server with `mlflow server --port 5050` or via docker-compose),
+every register/promote is ALSO mirrored to the MLflow tracking server as a
+run (params + numeric metrics + JSON artifacts + stage tags) under the
+MLFLOW_EXPERIMENT_NAME experiment (default "pfa-ml"). Tracking is strictly
+best-effort: any MLflow error is logged and the file registry carries on —
+a tracking outage can never break registration or promotion.
 
-Semantics are identical either way:
+Semantics either way:
   register(name, artifact_path, metrics, meta) -> version
   promote(name, version, stage)                -> champion/challenger
   champion(name)                               -> latest promoted artifact
@@ -29,9 +34,12 @@ class Registry:
         self.root.mkdir(parents=True, exist_ok=True)
         self.idx_p = self.root / "registry.json"
         self.mlflow = None
+        self._mlf = None  # imported mlflow module, or None when disabled
         if os.getenv("MLFLOW_TRACKING_URI"):
             try:
-                import mlflow  # noqa: F401
+                import mlflow
+                mlflow.set_tracking_uri(os.environ["MLFLOW_TRACKING_URI"])
+                self._mlf = mlflow
                 self.mlflow = os.environ["MLFLOW_TRACKING_URI"]
             except ImportError:
                 pass
@@ -57,9 +65,70 @@ class Registry:
                "metrics": metrics, "meta": meta or {},
                "registered_at": int(time.time()),
                "tracking": self.mlflow or "file"}
+        run_id = self._track_register(name, version, dest, metrics,
+                                      meta or {})
+        if run_id:
+            rec["mlflow_run_id"] = run_id
         entry["versions"].append(rec)
         self._save(idx)
         return version
+
+    @staticmethod
+    def _flat_metrics(d: dict, prefix: str = "") -> dict:
+        """Numeric leaves only, dotted one level deep — MLflow metrics
+        must be scalars (nested dicts/strings go to JSON artifacts)."""
+        out: dict = {}
+        for k, v in d.items():
+            key = f"{prefix}{k}"
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, (int, float)):
+                out[key] = float(v)
+            elif isinstance(v, dict):
+                out.update(Registry._flat_metrics(v, key + "."))
+        return out
+
+    def _track_register(self, name: str, version: int, dest: Path,
+                        metrics: dict, meta: dict) -> str | None:
+        """Mirror the registration to MLflow as a run. Best-effort: any
+        failure is logged and returns None — never breaks the cycle."""
+        if self._mlf is None:
+            return None
+        try:
+            mlf = self._mlf
+            mlf.set_experiment(os.getenv("MLFLOW_EXPERIMENT_NAME", "pfa-ml"))
+            with mlf.start_run(run_name=f"{name}-v{version}") as run:
+                params = {"model_name": name, "version": str(version),
+                          "artifact_path": str(dest)}
+                params.update({f"meta.{k}": str(v) for k, v in meta.items()
+                               if isinstance(v, (str, int, float))})
+                mlf.log_params(params)
+                flat = self._flat_metrics(metrics)
+                if flat:
+                    mlf.log_metrics(flat)
+                # full payloads (incl. nested/string entries) as artifacts
+                mlf.log_dict({"model_name": name, "version": version,
+                              "metrics": metrics, "meta": meta},
+                             "registry_record.json")
+                for f in sorted(Path(dest).glob("*.json")):
+                    mlf.log_artifact(str(f))
+                return run.info.run_id
+        except Exception as e:
+            print(f"[registry] mlflow tracking skipped: {e}", flush=True)
+            return None
+
+    def _track_promote(self, name: str, version: int, stage: str) -> None:
+        """Tag the version's MLflow run with its stage. Best-effort."""
+        if self._mlf is None:
+            return
+        try:
+            rec = self._load()["models"][name]["versions"][version - 1]
+            run_id = rec.get("mlflow_run_id")
+            if run_id:
+                from mlflow.tracking import MlflowClient
+                MlflowClient().set_tag(run_id, "stage", stage)
+        except Exception as e:
+            print(f"[registry] mlflow stage tag skipped: {e}", flush=True)
 
     def promote(self, name: str, version: int, stage: str) -> None:
         assert stage in ("champion", "challenger", "archived")
@@ -68,6 +137,7 @@ class Registry:
         assert 1 <= version <= len(entry["versions"])
         entry["stages"][stage] = version
         self._save(idx)
+        self._track_promote(name, version, stage)
 
     def get(self, name: str, stage: str = "champion") -> dict | None:
         entry = self._load()["models"].get(name)

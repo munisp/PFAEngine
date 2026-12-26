@@ -51,6 +51,9 @@ routes:
       limit-req:
         # Vendors retry; keep a small bucket. Stricter than the Caddy edge
         # zone (100/min/IP) — this is the per-route service protection.
+        # `key` is required by APISIX 3.x (no default); remote_addr keeps
+        # the bucket per client IP, matching the edge zone semantics.
+        key: remote_addr
         rate: 0.5
         burst: 5
         rejected_code: 429
@@ -68,8 +71,11 @@ routes:
       response-rewrite:
         # Consistent error envelope for upstream 5xx (APISIX-native 401/429
         # bodies come from the rejecting plugin and keep their own JSON).
+        # NOTE: response-rewrite interpolates $vars in headers only, never
+        # in body (verified live on 3.16 — "$status" would ship literally),
+        # so the body is fully static; the HTTP status line carries the code.
         vars: [["status", ">=", "500"]]
-        body: '{"error":"upstream_unavailable","route":"webhook-instant-rails","status":$status}'
+        body: '{"error":"upstream_unavailable","route":"webhook-instant-rails"}'
         headers:
           Content-Type: application/json
   # ---- Mojaloop hub-facing FSPIOP callbacks (Wave 18, docs/MOJALOOP.md) --
@@ -97,6 +103,7 @@ routes:
     plugins:
       limit-req:
         # Hub retries are bursty like telco callbacks; keep a small bucket.
+        key: remote_addr
         rate: 5
         burst: 10
         rejected_code: 429
@@ -111,7 +118,7 @@ routes:
         host: member-svc
       response-rewrite:
         vars: [["status", ">=", "500"]]
-        body: '{"error":"upstream_unavailable","route":"mojaloop-hub-fspiop","status":$status}'
+        body: '{"error":"upstream_unavailable","route":"mojaloop-hub-fspiop"}'
         headers:
           Content-Type: application/json
   - id: ussd-callback
@@ -122,6 +129,7 @@ routes:
     plugins:
       limit-req:
         # Telco retries + member session traffic are burstier than webhooks.
+        key: remote_addr
         rate: 5
         burst: 10
         rejected_code: 429
@@ -136,7 +144,7 @@ routes:
         host: member-svc
       response-rewrite:
         vars: [["status", ">=", "500"]]
-        body: '{"error":"upstream_unavailable","route":"ussd-callback","status":$status}'
+        body: '{"error":"upstream_unavailable","route":"ussd-callback"}'
         headers:
           Content-Type: application/json
 
@@ -154,6 +162,7 @@ routes:
     plugins:
       key-auth: {}
       limit-req:
+        key: remote_addr
         rate: 1
         burst: 5
         rejected_code: 429
@@ -176,6 +185,7 @@ routes:
         # Stricter than the Caddy edge zone (100 req/min/IP = ~1.67 r/s):
         # leaky bucket at 1.5 r/s sustained, small burst. Tighten only after
         # watching real traffic in the APISIX prometheus metrics.
+        key: remote_addr
         rate: 1.5
         burst: 3
         rejected_code: 429
@@ -192,7 +202,7 @@ routes:
         host: api-gateway
       response-rewrite:
         vars: [["status", ">=", "500"]]
-        body: '{"error":"upstream_unavailable","route":"api-via-gateway","status":$status}'
+        body: '{"error":"upstream_unavailable","route":"api-via-gateway"}'
         headers:
           Content-Type: application/json
 

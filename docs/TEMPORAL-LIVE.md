@@ -1,0 +1,202 @@
+# TEMPORAL-LIVE — first live end-to-end verification of the Temporal integration
+
+Date: 2026-12-26 (sandbox). Track: verification (no code changes were required — see
+"Live-found bugs": none).
+
+## Verdict
+
+The Temporal integration — `internal/workflow` (starter/worker/activities),
+`cmd/worker`, `cmd/wf-smoke` — was exercised for the **first time against a live
+Temporal server** and passed end-to-end on the first run, with every activity
+completing on **Attempt 1** (zero retries, zero workflow-task failures).
+
+Two workflows were proven live:
+
+| Workflow | Workflow ID | Result |
+|---|---|---|
+| `TransferWorkflow` | `live-transfer-1` | **COMPLETED**, result `"NOTIFIED"` |
+| `LivenessCampaignWorkflow` (batch mode) | `liveness-campaign-live-1` | **COMPLETED**, result `null` |
+
+## Versions
+
+- Temporal CLI **1.11.0** (dev server: Temporal Server **1.33.0**, UI 2.61.0),
+  static binary from github.com/temporalio/cli releases
+  (`temporal_cli_1.11.0_linux_amd64.tar.gz`, github.com reachable directly — no
+  mirror needed).
+- Server started with: `temporal server start-dev --ip 127.0.0.1 --port 7233
+  --ui-port 8233`. Persistence: embedded sqlite, **in-memory** (per the start-dev
+  banner; `temporal operator cluster describe` reports `sqlite`/`sqlite`).
+- Go **1.23.4** (`GOTOOLCHAIN=local`), `go.temporal.io/sdk v1.29.1` per go.mod.
+- PostgreSQL **15** on `:55432` (socket `/tmp/pgsock`), fresh cluster, migrations
+  `db/migrations/0001`–`0041` applied with `ON_ERROR_STOP=1` — all clean
+  (`0010_postgis` skipped as instructed; first run so no `0011_cdc`
+  publication-already-exists collision).
+
+## Topology under test
+
+| Process | Port | Env of note |
+|---|---|---|
+| `temporal server start-dev` | 7233 (gRPC), 8233 (UI) | in-memory sqlite |
+| `cmd/worker` (`/tmp/pfa-worker`) | — | `TEMPORAL_HOST_PORT=127.0.0.1:7233`, `TRANSFER_SERVICE_URL=http://localhost:8093`, `NOTIFICATION_SERVICE_URL=http://localhost:8089`, `DATABASE_URL=postgres://postgres@localhost:55432/postgres?sslmode=disable`, `AUTH_DEV_MODE=true` |
+| `cmd/transfer` | 8093 | `DATABASE_URL=…`, `AUTH_DEV_MODE=true`, `TEMPORAL_HOST_PORT` unset (direct path only — wf-smoke starts the workflow itself) |
+| `cmd/notification` | 8089 | `DATABASE_URL=…`, `AUTH_DEV_MODE=true` |
+| `cmd/member-svc` | 8096 | `DATABASE_URL=…`, `AUTH_DEV_MODE=true` (for the liveness path) |
+| `cmd/wf-smoke` | — | `TEMPORAL_HOST_PORT=127.0.0.1:7233`, `TRANSFER_SERVICE_URL=http://localhost:8093` |
+
+Worker boot log: `[worker] db: connected` → `[activity] service-token issuer
+configured (subject=svc-temporal-worker)` → `Started Worker Namespace default
+TaskQueue pfaengine-core`. The dev HMAC service token
+(`dev-signing-secret-0123456789` shared default under `AUTH_DEV_MODE=true`)
+was accepted by member-svc's `requireStaff` gate on the executor callback —
+the service-token path is live-verified, not just the happy HTTP path.
+
+## TransferWorkflow evidence (workflow ID `live-transfer-1`)
+
+wf-smoke transcript (`tee /tmp/wf-smoke-transcript.txt`):
+
+```
+created transfer: trf-1
+started: live-transfer-1
+state after start: AWAITING_SETTLEMENT
+LIVE RESULT: NOTIFIED
+```
+
+Event history (`temporal workflow show --workflow-id live-transfer-1`, 40 events)
+— exact activity chain:
+
+```
+ 1  WorkflowExecutionStarted            (TransferWorkflow)
+ 5  ActivityTaskScheduled               ValidateTransfer      → Completed
+11  ActivityTaskScheduled               AwaitRTSWindow        → Completed
+17  ActivityTaskScheduled               SubmitToRTS           → Completed
+23  TimerStarted                        (30-day RTS SLA timer)
+24  WorkflowExecutionSignaled           rts-settlement
+28  ActivityTaskScheduled               SettleTransferValue   → Completed
+34  ActivityTaskScheduled               NotifyMember          → Completed
+40  WorkflowExecutionCompleted          Result "NOTIFIED"
+```
+
+`temporal workflow list`:
+
+```
+   Status      WorkflowId           Type
+ Completed  live-transfer-1   TransferWorkflow
+```
+
+Worker activity log — every activity on **Attempt 1** (no retries needed):
+
+```
+DEBUG ExecuteActivity … WorkflowID live-transfer-1 Attempt 1 ActivityType ValidateTransfer
+DEBUG ExecuteActivity … WorkflowID live-transfer-1 Attempt 1 ActivityType AwaitRTSWindow
+DEBUG ExecuteActivity … WorkflowID live-transfer-1 Attempt 1 ActivityType SubmitToRTS
+DEBUG ExecuteActivity … WorkflowID live-transfer-1 Attempt 1 ActivityType SettleTransferValue
+DEBUG ExecuteActivity … WorkflowID live-transfer-1 Attempt 1 ActivityType NotifyMember
+```
+
+Service-side effect (the HTTP activities mutated real state):
+`GET /v1/transfers/trf-1` →
+
+```json
+{"id":"trf-1","tenant_id":"t1","direction":"OUT","state":"NOTIFIED",
+ "quarter":"2027-Q1","etd":"2027-03-31T00:00:00Z",
+ "initiated_at":"2026-12-26T12:30:34.758Z","settled_at":"2026-12-26T12:30:37.789Z"}
+```
+
+i.e. `SubmitToRTS` moved the transfer into the 2027-Q1 cycle and
+`SettleTransferValue` settled it; the workflow state query (`state after start:
+AWAITING_SETTLEMENT`) matched the durable selector point.
+
+## LivenessCampaignWorkflow evidence (workflow ID `liveness-campaign-live-1`)
+
+Batch mode (`LivenessInput{TenantID:"t1", RSAID:""}`), started via
+`temporal workflow start --type LivenessCampaignWorkflow --task-queue
+pfaengine-core --input '{"TenantID":"t1","RSAID":""}'`:
+
+- History: `ActivityTaskScheduled RunRetireeCampaign → Completed →
+  WorkflowExecutionCompleted` (Attempt 1).
+- Worker log: `[activity] campaign.run tenant=t1 done` — meaning the activity
+  received a 2xx from member-svc `POST /api/v1/jobs/retiree-campaign` with the
+  `X-Workflow-Executor: direct` marker (executor-callback path, no recursion)
+  and a valid HMAC service token (passed `requireStaff`).
+- Campaign ran against the fresh DB: 0 due-soon / 0 suspended (expected — no
+  retirees seeded).
+
+## Live-found bugs
+
+**None.** No code changes were made. The entire flow (worker registration via
+`RegisterAll`, string-name activity registry, retry classification, idempotent
+read-back logic, service-token issuer, wf-smoke orchestration) worked against
+the live server on the first attempt.
+
+Minor operational notes (not bugs):
+- `cmd/notification` logs `i18n bundles unavailable` when started outside the
+  repo root; replies fall back to message keys. Cosmetic in this sandbox.
+- `start-dev` persistence is **in-memory** (embedded sqlite); nothing survives
+  a server restart.
+
+## Reproduce
+
+```sh
+# toolchain
+tar xzf /mnt/agents/toolchains/go1.23.4.linux-amd64.tar.gz -C /tmp
+export PATH=/tmp/go/bin:$PATH GOTOOLCHAIN=local GOFLAGS=-mod=mod \
+  GOPROXY=https://goproxy.cn,https://goproxy.io,direct GOSUMDB=off \
+  GOCACHE=/tmp/gocache2 GOPATH=/tmp/gopath CGO_ENABLED=1
+
+# temporal dev server
+curl -sL -o /tmp/temporal-cli/cli.tar.gz \
+  https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_amd64.tar.gz
+mkdir -p /tmp/temporal-cli && tar xzf /tmp/temporal-cli/cli.tar.gz -C /tmp/temporal-cli
+nohup /tmp/temporal-cli/temporal server start-dev --ip 127.0.0.1 --port 7233 --ui-port 8233 &
+
+# postgres 15 + migrations 0001..0041 (skip 0010_postgis)
+tar xzf /mnt/agents/toolchains/pg15-full.tar.gz -C /tmp
+export LD_LIBRARY_PATH=/tmp/pgsys/usr/lib/x86_64-linux-gnu
+PGBIN=/tmp/pgsys/usr/lib/postgresql/15/bin
+$PGBIN/initdb -A trust -U postgres -D /tmp/pgdata15
+nohup $PGBIN/postgres -p 55432 -k /tmp/pgsock -D /tmp/pgdata15 &
+for f in db/migrations/0*.sql; do [ "${f##*/}" = 0010_postgis.sql ] && continue
+  $PGBIN/psql -h /tmp/pgsock -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 -q -f "$f"; done
+
+# build + run
+go build -o /tmp/pfa-worker ./cmd/worker
+go build -o /tmp/transfer-svc ./cmd/transfer
+go build -o /tmp/notify-svc ./cmd/notification
+go build -o /tmp/member-svc ./cmd/member-svc
+go build -o /tmp/wf-smoke ./cmd/wf-smoke
+export AUTH_DEV_MODE=true DATABASE_URL=postgres://postgres@localhost:55432/postgres?sslmode=disable
+PORT=8093 nohup /tmp/transfer-svc &          # TEMPORAL_HOST_PORT unset (direct path)
+PORT=8089 nohup /tmp/notify-svc &
+PORT=8096 nohup /tmp/member-svc &
+TEMPORAL_HOST_PORT=127.0.0.1:7233 TRANSFER_SERVICE_URL=http://localhost:8093 \
+  NOTIFICATION_SERVICE_URL=http://localhost:8089 nohup /tmp/pfa-worker &
+
+# smoke + verify
+TEMPORAL_HOST_PORT=127.0.0.1:7233 TRANSFER_SERVICE_URL=http://localhost:8093 /tmp/wf-smoke
+/tmp/temporal-cli/temporal workflow show --address 127.0.0.1:7233 --workflow-id live-transfer-1
+/tmp/temporal-cli/temporal workflow start --address 127.0.0.1:7233 \
+  --task-queue pfaengine-core --type LivenessCampaignWorkflow \
+  --workflow-id liveness-campaign-live-1 --input '{"TenantID":"t1","RSAID":""}'
+```
+
+## Honest remaining gaps
+
+- **Dev server only**: single-node `start-dev` with in-memory sqlite — no
+  3-node cluster, no real persistence (Cassandra/Postgres visibility), no
+  failover, no mTLS, no non-default namespace, and dynamicconfig tuning is not
+  live-verified.
+- `ClaimWorkflow`, `DeathClaimWorkflow`, `FCYReturnWorkflow` and the
+  per-retiree (12-month timer) liveness mode were **not** driven live (batch
+  liveness and transfer paths were). The per-retiree mode needs timer
+  manipulation or a long wait.
+- SLA-breach path (`RaiseSLAAlarm` on the 30-day timer) not exercised live —
+  would need the settlement signal withheld + server time skip.
+- Retry/idempotency read-back logic (4xx duplicate reconciliation) was not
+  triggered because every activity succeeded on Attempt 1; it remains covered
+  only by unit tests.
+- Services' durable DB usage was incidental (readyz probes, repos); the
+  transfer state machine itself is in-memory in `cmd/transfer`, so this run
+  proves the Temporal/HTTP wiring, not transfer persistence.
+- `cmd/scheduler`-driven enqueue of the liveness campaign (cron → member-svc →
+  `StartLivenessCampaign`) was bypassed — the workflow was started directly via
+  the CLI.

@@ -37,9 +37,9 @@ casemgmt auto-assignment.
 |---|---|---|---|
 | `GET /api/v1/payroll/*` (PSSP export etc.) | `payroll_batch#read` | pfa_admin, ops, compliance, readonly | read (fail-open) |
 | `POST /api/v1/payroll/*` (ERPNext sync, schedule push, PSSP import) | `payroll_batch#post` | (pfa_admin or ops) not creator | move-money (**fail-closed**) |
-| `GET /api/v1/claimsfast/packs` | `benefit_claim#read` | all staff roles | read |
-| `POST /api/v1/claimsfast/packs` | `benefit_claim#review` | pfa_admin, ops, compliance | read-class |
-| `POST /api/v1/claimsfast/complete` (payout) | `benefit_claim#payout` | (pfa_admin or ops) not creator | move-money (**fail-closed**) |
+| `GET /api/v1/claimsfast/packs` | `benefit_claim#read` (family entity `benefit_claim:claimsfast`) | all staff roles | read |
+| `POST /api/v1/claimsfast/packs` | `benefit_claim#review` (family entity `benefit_claim:claimsfast`) | pfa_admin, ops, compliance | read-class |
+| `POST /api/v1/claimsfast/complete` (payout) | `benefit_claim#payout` on the **per-pack** entity `benefit_claim:cf-NNNNNN` — checked in the `claimsComplete` handler (`claimsfastPayoutGate`), NOT the middleware, because the pack ID lives in the request body (`rsa_id` + `item`), not the path. The pack is resolved via the same tenant+RSA lookup `Complete` uses. | (pfa_admin or ops) not creator | move-money (**fail-closed** — an unresolvable pack denies with 403) |
 | `POST /api/v1/onboarding/{id}/approve` | `kyc_case#approve` | (pfa_admin or compliance) not creator | approve (**fail-closed**) |
 | `POST /api/v1/ekyc/sessions/{id}/decide` | `kyc_case#approve` | (pfa_admin or compliance) not creator | approve (**fail-closed**) |
 | `POST /api/v1/ekyc/sessions/{id}/override` | `kyc_case#override` | pfa_admin | approve (**fail-closed**) |
@@ -202,11 +202,22 @@ What Wave 21 added:
   in member-svc (onboarding case open, eKYC session start, claimsfast
   pack open, payroll schedule ERPNext-sync/PSSP-import) record
   `ent#creator@user:{actor}` via `Syncer.GrantCreator` — fail-soft and
-  audited like the role sync. Known coarseness: the claimsfast
-  middleware checks the family entity `benefit_claim:claimsfast` while
-  the creator tuple is recorded per pack ID (`cf-NNNNNN`) — the
-  per-pack tuple is provenance for a future narrowed classifier; in-code
-  dual control is unaffected and remains primary.
+  audited like the role sync. Claimsfast granularity: the payout route
+  (`POST /api/v1/claimsfast/complete`) is enforced PER PACK — the
+  pack ID is in the request body (`rsa_id`), not the path, so the
+  middleware classifier deliberately skips that route and the
+  `claimsComplete` handler resolves the pack (same tenant+RSA lookup
+  `Complete` uses) and checks `benefit_claim:{cf-NNNNNN}#payout`
+  (`claimsfastPayoutGate` → shared `permifyGate`), the entity the
+  creator tuple was written against. The creator set-exclusion therefore
+  fires for real: a pack's creator is denied completing it in enforce
+  mode. Pack open/list stay family-level (`benefit_claim:claimsfast`)
+  in the middleware — no per-pack ID exists at open time (the pack is
+  created by that call) and list is family-wide by definition. Mode
+  contract is identical to the middleware: shadow logs and never blocks;
+  enforce FAILS CLOSED (403) when the pack cannot be resolved;
+  `PERMIFY_URL` unset is a passthrough. In-code dual control is
+  unaffected and remains primary.
 - **Coverage extension** — `cmd/employer-portal` and `cmd/benefit` each
   gained the authz choke point over their staff approval families
   (tables above), same env selection and passthrough-when-unconfigured

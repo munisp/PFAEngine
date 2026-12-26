@@ -15,23 +15,16 @@ data:
   config.yaml: |
     apisix:
       node_listen: 9080
-      enable_admin: true
+      # Verified live (Wave 22, docs/APISIX.md §8): role=data_plane
+      # hard-forces enable_admin=false — the 9180 Admin API listener is
+      # never created and any deployment.admin block is inert. For a
+      # debugging Admin API use the API-driven traditional role (see
+      # deploy/apisix/config.yaml note) and keep it unpublished.
+      enable_admin: false
     deployment:
       role: data_plane
       role_data_plane:
         config_provider: yaml
-      admin:
-        admin_listen:
-          ip: 0.0.0.0
-          port: 9180
-        # ip-restriction on the admin surface: pod/LAN only + X-API-KEY.
-        allow_admin: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
-        admin_key:
-          # APISIX_ADMIN_KEY comes from the pfaengine-secrets Secret
-          # (external-secrets.yaml) — never committed.
-          - name: admin
-            key: ${{APISIX_ADMIN_KEY}}
-            role: admin
     plugin_attr:
       prometheus:
         export_uri: /apisix/prometheus/metrics
@@ -53,13 +46,17 @@ data:
         nodes: { "member-svc:8096": 1 }
         retries: 1
         timeout: { connect: 5, send: 10, read: 30 }
+    # Route table — mirrors deploy/apisix/apisix.yaml (LIVE-VERIFIED on
+    # APISIX 3.16, docs/APISIX.md §8). `key` on limit-req is required by
+    # APISIX 3.x; response-rewrite bodies are static ($vars interpolate in
+    # headers only, never in body — verified live).
     routes:
       - id: webhook-instant-rails
         uris: [/api/v1/webhooks/instant-rails]
         methods: [POST]
         upstream_id: member-svc
         plugins:
-          limit-req: { rate: 0.5, burst: 5, rejected_code: 429 }
+          limit-req: { key: remote_addr, rate: 0.5, burst: 5, rejected_code: 429 }
           request-id: { header_name: X-Request-Id, include_in_response: true }
           real-ip:
             source: http_x_forwarded_for
@@ -67,14 +64,33 @@ data:
           proxy-rewrite: { host: member-svc }
           response-rewrite:
             vars: [["status", ">=", "500"]]
-            body: '{"error":"upstream_unavailable","route":"webhook-instant-rails","status":$status}'
+            body: '{"error":"upstream_unavailable","route":"webhook-instant-rails"}'
+            headers: { Content-Type: application/json }
+      - id: mojaloop-hub-fspiop
+        # Hub-facing FSPIOP callbacks (Waves 18+20, docs/MOJALOOP.md):
+        # direct to member-svc like vendor webhooks — JWS verified app-side,
+        # fail-closed in hub mode. Member-facing transaction-requests and the
+        # staff status read stay on the gateway (authenticated).
+        uris: [/api/v1/mojaloop/parties/*, /api/v1/mojaloop/quotes, /api/v1/mojaloop/transfers, /api/v1/mojaloop/transfers/*, /api/v1/mojaloop/bulkTransfers, /api/v1/mojaloop/bulkTransfers/*, /api/v1/mojaloop/transactionRequests, /api/v1/mojaloop/transactionRequests/*]
+        methods: [GET, POST, PUT]
+        upstream_id: member-svc
+        plugins:
+          limit-req: { key: remote_addr, rate: 5, burst: 10, rejected_code: 429 }
+          request-id: { header_name: X-Request-Id, include_in_response: true }
+          real-ip:
+            source: http_x_forwarded_for
+            trusted_addresses: ["127.0.0.1", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fd00::/8"]
+          proxy-rewrite: { host: member-svc }
+          response-rewrite:
+            vars: [["status", ">=", "500"]]
+            body: '{"error":"upstream_unavailable","route":"mojaloop-hub-fspiop"}'
             headers: { Content-Type: application/json }
       - id: ussd-callback
         uris: [/api/v1/ussd/callback]
         methods: [POST]
         upstream_id: member-svc
         plugins:
-          limit-req: { rate: 5, burst: 10, rejected_code: 429 }
+          limit-req: { key: remote_addr, rate: 5, burst: 10, rejected_code: 429 }
           request-id: { header_name: X-Request-Id, include_in_response: true }
           real-ip:
             source: http_x_forwarded_for
@@ -82,15 +98,17 @@ data:
           proxy-rewrite: { host: member-svc }
           response-rewrite:
             vars: [["status", ">=", "500"]]
-            body: '{"error":"upstream_unavailable","route":"ussd-callback","status":$status}'
+            body: '{"error":"upstream_unavailable","route":"ussd-callback"}'
             headers: { Content-Type: application/json }
       - id: partner-payroll-webhooks
+        # Seam example for server-to-server partners (key-auth) — enable per
+        # partner integration; member-svc currently 404s unknown paths.
         uris: [/api/v1/webhooks/payroll/*]
         methods: [POST]
         upstream_id: member-svc
         plugins:
           key-auth: {}
-          limit-req: { rate: 1, burst: 5, rejected_code: 429 }
+          limit-req: { key: remote_addr, rate: 1, burst: 5, rejected_code: 429 }
           request-id: { header_name: X-Request-Id, include_in_response: true }
           real-ip:
             source: http_x_forwarded_for
@@ -100,7 +118,7 @@ data:
         uris: [/api/*]
         upstream_id: api-gateway
         plugins:
-          limit-req: { rate: 1.5, burst: 3, rejected_code: 429 }
+          limit-req: { key: remote_addr, rate: 1.5, burst: 3, rejected_code: 429 }
           request-id: { header_name: X-Request-Id, include_in_response: true }
           real-ip:
             source: http_x_forwarded_for
@@ -108,7 +126,7 @@ data:
           proxy-rewrite: { host: api-gateway }
           response-rewrite:
             vars: [["status", ">=", "500"]]
-            body: '{"error":"upstream_unavailable","route":"api-via-gateway","status":$status}'
+            body: '{"error":"upstream_unavailable","route":"api-via-gateway"}'
             headers: { Content-Type: application/json }
     consumers:
       - username: pencom-rails
@@ -147,9 +165,8 @@ spec:
           env:
             # From the pfaengine-secrets Secret (external-secrets.yaml);
             # add keys there when ESO is live. Values never committed.
-            - name: APISIX_ADMIN_KEY
-              valueFrom:
-                secretKeyRef: { name: pfaengine-secrets, key: APISIX_ADMIN_KEY, optional: true }
+            # (No APISIX_ADMIN_KEY: data_plane mode has no Admin API —
+            # verified live on 3.16; see config note above.)
             - name: PENCOM_RAILS_CONSUMER_KEY
               valueFrom:
                 secretKeyRef: { name: pfaengine-secrets, key: PENCOM_RAILS_CONSUMER_KEY, optional: true }
@@ -158,7 +175,6 @@ spec:
                 secretKeyRef: { name: pfaengine-secrets, key: PAYROLL_PARTNER_CONSUMER_KEY, optional: true }
           ports:
             - { name: http, containerPort: 9080 }      # data plane
-            - { name: admin, containerPort: 9180 }     # Admin API (internal)
             - { name: metrics, containerPort: 9091 }   # prometheus export
           securityContext:
             # DEVIATION from base.yaml's runAsNonRoot: the OpenResty master
@@ -198,7 +214,6 @@ spec:
   selector: { app: apisix }
   ports:
     - { name: http, port: 9080, targetPort: 9080 }
-    - { name: admin, port: 9180, targetPort: 9180 }
     - { name: metrics, port: 9091, targetPort: 9091 }
 ---
 # HPA: linear scale-out (NFR-03). Standalone mode means every replica reads

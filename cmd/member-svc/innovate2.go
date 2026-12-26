@@ -4,12 +4,14 @@ package main
 // readiness handlers.
 
 import (
+	"fmt"
 	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/audit"
+	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/fraud"
 	"github.com/munisp/pfaengine/internal/httpsrv"
 	"github.com/munisp/pfaengine/internal/money"
@@ -117,10 +119,9 @@ func (d *deps) claimsOpen(w http.ResponseWriter, r *http.Request) {
 	// Wave 21: the pack is the approval resource whose completion pays
 	// out (POST /api/v1/claimsfast/complete) — record its creator for
 	// the Permify set-exclusion maker-checker (best-effort, audited).
-	// NOTE: the middleware checks the family entity benefit_claim:
-	// claimsfast for claimsfast routes (no per-pack path ID); the
-	// per-pack creator tuple documents provenance for when the
-	// classifier is narrowed.
+	// The tuple is PER-PACK (benefit_claim:{cf-NNNNNN}#creator) and is
+	// enforced per-pack by claimsfastPayoutGate in claimsComplete; the
+	// middleware only gates pack open/list against the family entity.
 	d.grantCreator(r, permify.EntityRef{Type: "benefit_claim", ID: pack.ID}, actorOf(r))
 	// Tranche 20: claims open a unified BENEFITS-queue case so SLA tracking
 	// and assignment apply to every pack.
@@ -141,12 +142,58 @@ func (d *deps) claimsComplete(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
 		return
 	}
+	// Wave 21 granularity fix: the Permify maker-checker runs HERE (not in
+	// the middleware classifier) against the resolved per-pack entity —
+	// the pack ID is in the body, not the path.
+	if !d.claimsfastPayoutGate(w, r, in.RSAID) {
+		return
+	}
 	p, err := d.claimsfast.Complete(httpsrv.TenantOf(r), in.RSAID, strings.ToUpper(in.Item))
 	if err != nil {
 		httpsrv.WriteError(w, http.StatusUnprocessableEntity, "CLAIMS_REJECTED", err)
 		return
 	}
 	httpsrv.WriteJSON(w, 200, p)
+}
+
+// claimsfastPayoutGate is the per-pack Permify maker-checker for the
+// claimsfast payout (POST /api/v1/claimsfast/complete). The pack ID is
+// not in the route path — the body carries rsa_id + item — so the pack
+// is resolved here via the SAME lookup Complete uses (tenant + RSA), and
+// the check runs against benefit_claim:{pack.ID}#payout, the entity the
+// Wave-21 Syncer wrote the creator tuple against at pack open. That
+// closes the Wave-21 coarseness where the middleware checked the family
+// entity benefit_claim:claimsfast and the creator set-exclusion could
+// never fire.
+//
+// The mode contract is identical to the middleware (permifyGate):
+// PERMIFY_URL unset (inprocess) → passthrough, zero behavior change;
+// shadow → decision computed and divergence logged, never blocks;
+// enforce → verdict live, and an UNRESOLVABLE pack FAILS CLOSED with 403
+// FORBIDDEN — the move-money class never proceeds when the policy
+// resource cannot be named (Complete would 422 anyway; the gate denies
+// first so no payout path bypasses the maker-checker).
+func (d *deps) claimsfastPayoutGate(w http.ResponseWriter, r *http.Request, rsaID string) bool {
+	if d.authz == nil || d.authzMode == "" || d.authzMode == permify.ModeInProcess {
+		return true // Phase 0: Permify unconfigured — passthrough.
+	}
+	claims := authn.ClaimsOf(r)
+	if claims == nil { // public path; RequireAuth already applied
+		return true
+	}
+	pack, ok := d.claimsfast.Get(httpsrv.TenantOf(r), rsaID)
+	if !ok {
+		if d.authzMode == permify.ModeShadow {
+			log.Printf("member-svc: authz shadow %s %s: claimsfast pack for RSA %s unresolvable; passing through",
+				r.Method, r.URL.Path, rsaID)
+			return true
+		}
+		httpsrv.WriteError(w, http.StatusForbidden, "FORBIDDEN",
+			fmt.Errorf("permify: payout on benefit_claim denied (no resolvable pack for RSA %s)", rsaID))
+		return false
+	}
+	return d.permifyGate(w, r, claims, "payout",
+		permify.EntityRef{Type: "benefit_claim", ID: pack.ID}, permify.ClassMoveMoney)
 }
 
 func (d *deps) claimsGet(w http.ResponseWriter, r *http.Request) {

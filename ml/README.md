@@ -21,8 +21,11 @@ that retrains from platform data.
 - `pfa_ml/threshold_policy.py` — documented cost model (analyst review
   cost vs expected fraud loss) -> cost-optimal threshold with bootstrap
   CI, combined with the MCMC calibration as max(mcmc, cost)
-- `pfa_ml/registry.py` — MLflow tracking if MLFLOW_TRACKING_URI set, else
-  file-based registry (models/registry.json) with champion/challenger slots
+- `pfa_ml/registry.py` — file-based registry (models/registry.json) with
+  champion/challenger slots; mirrors every register/promote to MLflow
+  (runs, metrics, params, artifacts, stage tags) when MLFLOW_TRACKING_URI
+  is set — verified live against a real mlflow 3.19.0 server
+  (../docs/MLFLOW.md); fail-soft when mlflow/server is absent
 - `pfa_ml/serve.py` — CPU inference HTTP service (champion model, A/B split,
   graceful fallback signal so Go falls back to the rules engine)
 - `pfa_ml/drift.py` — PSI + KS drift detection with alert thresholds
