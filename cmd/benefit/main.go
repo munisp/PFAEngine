@@ -19,6 +19,7 @@ import (
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/authn"
 	"github.com/munisp/pfaengine/internal/benefit"
+	"github.com/munisp/pfaengine/internal/dapr"
 	"github.com/munisp/pfaengine/internal/death"
 	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/httpsrv"
@@ -117,6 +118,13 @@ func main() {
 	if brokers := os.Getenv("KAFKA_BROKERS"); brokers != "" {
 		bus = stream.NewPublisher(brokers).BusAdapter()
 		log.Printf("benefit: event backbone: Kafka publisher (%s)", brokers)
+	}
+	// Wave 24 (Dapr, optional sidecar): add the Dapr pub/sub sink
+	// alongside the active backbone. Fail-soft like the Kafka BusAdapter:
+	// publish failures log-and-continue, claim decisions never block.
+	if dcfg := dapr.ConfigFromEnv(); dcfg.Enabled() {
+		bus = events.Fanout{bus, dapr.NewBusAdapter(dapr.NewClient(dcfg), "")}
+		log.Printf("benefit: dapr pub/sub sink added (pubsub=%s via 127.0.0.1:%d)", dapr.DefaultPubsub, dcfg.HTTPPort)
 	}
 	svc.SetBus(bus)
 	dth.SetBus(bus)

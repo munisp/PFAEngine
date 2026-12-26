@@ -159,12 +159,23 @@ tuning list:
 - `innodb_io_capacity` matched to the disks (2,000+ on NVMe);
 - `sync_binlog = 1` if binlog/CDC is enabled.
 
-### DAPR — not present
-**Evidence:** services are plain Go binaries with direct Postgres /
-Kafka / Redis wiring; no sidecar runtime in deploy/.
-**Verdict:** not present; optional sidecar. The platform's explicit
-bindings are already simple and observable; Dapr would add a hop on
-the money path for features already implemented natively.
+### DAPR — adopted as optional sidecar (Wave 24)
+**Evidence:** `internal/dapr` (zero-dep sidecar client: Invoke with
+direct-HTTP fallback, structured-CloudEvent Publish, env-gated Noop);
+`internal/workflow` notification dispatch routes through service
+invocation with fallback; `events.Fanout` adds the Dapr sink beside the
+Kafka bridge in member-svc/benefit; cmd/notification serves
+`GET /dapr/subscribe` + topic handlers. Deploy: deploy/dapr/
+(components + resiliency `pfadefault`), compose sidecars for
+member-svc/notification/worker, k8s `dapr.io/*` annotations.
+**Verdict:** adopted (user directive, Wave 24 — supersedes the earlier
+"optional/rejected" note). Strictly optional and fail-soft:
+`DAPR_HTTP_PORT` unset → Noop client and the direct bindings remain
+primary; a down sidecar degrades to direct with a loud log and never
+blocks money paths. What it buys: platform mTLS between services
+(k8s), declarative resiliency policies, and broker abstraction
+(Redis dev ↔ Kafka prod anchor behind `pfaengine-pubsub`). Live-
+verified end-to-end with real daprd v1.19.3 — see docs/DAPR.md.
 
 ---
 

@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
+
 import '../api/client.dart';
+import '../theme.dart';
+import '../ux/haptics.dart';
 
 /// Support screen: raise complaints/service requests, track case status
 /// with SLA state, and rate resolutions (CSAT) — member self-service for
@@ -42,6 +45,7 @@ class _SupportScreenState extends State<SupportScreen> {
       final r = await widget.api.raiseCase(
           widget.memberId, type, subject.text.trim(), description.text.trim());
       final c = r['case'] as Map<String, dynamic>;
+      Haptics.success();
       setState(() {
         message = r['merged'] == true
             ? 'Added to your existing case ${c['id']}'
@@ -69,9 +73,12 @@ class _SupportScreenState extends State<SupportScreen> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('Support & complaints')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
+      body: RefreshIndicator(
+        onRefresh: _refresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: AppSpacing.page,
+          children: [
           const Text('Raise a complaint or request',
               style: TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 8),
@@ -119,7 +126,11 @@ class _SupportScreenState extends State<SupportScreen> {
                 trailing: terminal && m['csat'] == null
                     ? PopupMenuButton<int>(
                         icon: const Icon(Icons.star_border),
-                        onSelected: (s) => _rate('${m['id']}', s),
+                        tooltip: 'Rate this resolution',
+                        onSelected: (s) {
+                          Haptics.select();
+                          _rate('${m['id']}', s);
+                        },
                         itemBuilder: (_) => [1, 2, 3, 4, 5]
                             .map((s) => PopupMenuItem(value: s, child: Text('$s ★')))
                             .toList(),
@@ -128,7 +139,8 @@ class _SupportScreenState extends State<SupportScreen> {
               ),
             );
           }),
-        ],
+          ],
+        ),
       ),
     );
   }

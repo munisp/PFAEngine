@@ -4,6 +4,7 @@ import type { Api, InstantContributionResult, InstantRail } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { Celebrate, haptic } from '../ui'
 
 interface Props { api: Api; session: Session; locale: Locale }
 
@@ -32,13 +33,16 @@ export default function TopUp({ api, session, locale }: Props) {
         amount_kobo: amountKobo,
         rail,
       })
+      haptic([10, 40, 10]) // contribution received — celebrate quietly
       setResult(r.data)
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch {
+      setErr(t(locale, 'state.error.body'))
+    } finally { setBusy(false) }
   }
 
   return (
     <main className="view">
-      <h2>{t(locale, 'topup.title')}</h2>
+      <h2 className="page-title">{t(locale, 'topup.title')}</h2>
 
       {!result && (
         <section className="card">
@@ -49,7 +53,7 @@ export default function TopUp({ api, session, locale }: Props) {
                 key={a}
                 type="button"
                 className={a === amount ? 'chip active' : 'chip'}
-                onClick={() => setAmount(a)}
+                onClick={() => { haptic(); setAmount(a) }}
               >
                 ₦{(a / 1000).toLocaleString('en-NG')}k
               </button>
@@ -73,7 +77,7 @@ export default function TopUp({ api, session, locale }: Props) {
                 role="radio"
                 aria-checked={rail === r}
                 className={rail === r ? 'rail active' : 'rail'}
-                onClick={() => setRail(r)}
+                onClick={() => { haptic(); setRail(r) }}
               >
                 <strong>{t(locale, `topup.rail.${r}`)}</strong>
                 <span className="muted">{t(locale, `topup.rail.${r}.hint`)}</span>
@@ -92,6 +96,10 @@ export default function TopUp({ api, session, locale }: Props) {
 
       {result && (
         <section className="card" aria-live="polite">
+          <Celebrate>
+            <span className="celebrate-badge">✓ {t(locale, 'topup.success')}</span>
+          </Celebrate>
+          <p className="muted">{t(locale, 'topup.success_body')}</p>
           <span className="badge">{result.status}</span>
           <h3>{t(locale, `topup.rail.${result.rail}`)}</h3>
           <p className="amount-line"><strong>{formatNaira(amountKobo)}</strong></p>

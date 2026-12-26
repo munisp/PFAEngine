@@ -1,6 +1,10 @@
 import 'package:flutter/material.dart';
 
 import '../api/client.dart';
+import '../theme.dart';
+import '../ux/haptics.dart';
+import '../ux/skeleton.dart';
+import '../ux/states.dart';
 
 /// Updates screen: PenCom notices, industry news and education — the
 /// category-filtered published feed from GET /api/v1/news, pinned first.
@@ -32,8 +36,13 @@ class _UpdatesScreenState extends State<UpdatesScreen> {
     _load();
   }
 
+  bool _offline = false;
+
   Future<void> _load() async {
-    setState(() => _error = '');
+    setState(() {
+      _error = '';
+      _offline = false;
+    });
     try {
       final articles = await widget.api.newsFeed(
           category: _category.isEmpty ? null : _category);
@@ -41,7 +50,7 @@ class _UpdatesScreenState extends State<UpdatesScreen> {
     } on OfflineException {
       if (mounted) {
         setState(() {
-          _error = 'You are offline — the news feed needs a connection.';
+          _offline = true;
           _articles = const [];
         });
       }
@@ -60,10 +69,13 @@ class _UpdatesScreenState extends State<UpdatesScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('News & updates')),
       body: RefreshIndicator(
-        onRefresh: _load,
+        onRefresh: () async {
+          await _load();
+          Haptics.success();
+        },
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.all(16),
+          padding: AppSpacing.page,
           children: [
             Wrap(
               spacing: 8,
@@ -73,6 +85,7 @@ class _UpdatesScreenState extends State<UpdatesScreen> {
                     label: Text(e.value),
                     selected: _category == e.key,
                     onSelected: (_) {
+                      Haptics.select();
                       setState(() {
                         _category = e.key;
                         _articles = null;
@@ -82,18 +95,24 @@ class _UpdatesScreenState extends State<UpdatesScreen> {
                   ),
               ],
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: AppSpacing.x3),
             if (_error.isNotEmpty)
-              Text(_error, style: const TextStyle(color: Colors.red)),
+              Text(_error, style: TextStyle(color: Theme.of(context).colorScheme.error)),
             if (_articles == null)
-              const Padding(
-                padding: EdgeInsets.all(40),
-                child: Center(child: CircularProgressIndicator()),
+              const SkeletonList(count: 3)
+            else if (_offline)
+              SizedBox(
+                height: 400,
+                child: StateView.offline(onRetry: _load),
               )
             else if (_articles!.isEmpty && _error.isEmpty)
-              const Padding(
-                padding: EdgeInsets.only(top: 40),
-                child: Center(child: Text('Nothing published yet.')),
+              const SizedBox(
+                height: 400,
+                child: StateView.empty(
+                  title: 'Nothing published yet',
+                  body: 'When PenCom or your PFA post an update, e go land '
+                      'here first.',
+                ),
               )
             else
               ..._articles!.map((a) {

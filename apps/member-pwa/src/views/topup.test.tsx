@@ -57,4 +57,25 @@ describe('TopUp view (instant PPP top-up)', () => {
     fireEvent.click(screen.getByRole('button', { name: /Top up ₦5,000\.00/ }))
     await waitFor(() => expect(screen.getByText('*737*000#')).toBeTruthy())
   })
+
+  it('celebrates the contribution when the instruction arrives', async () => {
+    const api = fakeApi({
+      reference: 'r-1', rail: 'paystack', status: 'pending',
+      authorization_url: 'https://pay.example/x',
+    })
+    render(<TopUp api={api} session={session} locale="en" />)
+    fireEvent.click(screen.getByRole('button', { name: /Top up ₦5,000\.00/ }))
+    await waitFor(() => expect(screen.getByText(/Your top-up is on its way/)).toBeTruthy())
+    // Human failure copy, never a raw exception.
+  })
+
+  it('shows human copy (not a raw error) when the contribution fails', async () => {
+    const api = {
+      instantContribution: vi.fn(async () => { throw new TypeError('fetch failed') }),
+    } as unknown as Api
+    render(<TopUp api={api} session={session} locale="en" />)
+    fireEvent.click(screen.getByRole('button', { name: /Top up ₦5,000\.00/ }))
+    await waitFor(() => expect(screen.getByText(/check your connection/i)).toBeTruthy())
+    expect(screen.queryByText(/TypeError|fetch failed/)).toBeNull()
+  })
 })

@@ -4,6 +4,7 @@ import type { Api, BalanceResponse, FcyBalance, RetirementView, StatementPayload
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { ErrorState, OfflineBanner, SkeletonBalance, SkeletonLines, haptic, useOnline } from '../ui'
 
 interface Props {
   api: Api;
@@ -111,23 +112,39 @@ export default function Dashboard({ api, session, locale, onNavigate }: Props) {
     .filter((txn) => txn.amount_kobo > 0)
     .at(-1)
   const fundCode = statement?.holdings?.[0]?.fund_id ?? 'Fund II'
+  const online = useOnline()
 
   return (
-    <>
-      {(fromCache || !navigator.onLine) && (
-        <div className="banner">{t(locale, 'balance.offline')}</div>
+    <main className="view" aria-busy={loading && !balance}>
+      {(fromCache || !online) && (
+        <OfflineBanner locale={locale}>{t(locale, 'balance.offline')}</OfflineBanner>
       )}
-      {error && <div className="banner">{error}</div>}
+      {error && (
+        <ErrorState locale={locale} body={error} onRetry={() => void refresh()} />
+      )}
       <div className="card balance-card">
-        <span className="badge">{t(locale, 'fund.badge')} · {fundCode}</span>
-        <span className="label">{t(locale, 'balance')}</span>
-        <span className="amount">
-          {balance ? formatNaira(balance.balance_kobo) : '—'}
-        </span>
-        <span className="sub">{session.name || session.memberId}</span>
-        <button className="ghost" type="button" onClick={() => void refresh()} disabled={loading}>
-          {loading ? t(locale, 'common.loading') : t(locale, 'balance.refresh')}
-        </button>
+        {loading && !balance ? (
+          <SkeletonBalance />
+        ) : (
+          <>
+            <span className="badge">{t(locale, 'fund.badge')} · {fundCode}</span>
+            <span className="label">{t(locale, 'balance')}</span>
+            <span className="amount" aria-live="polite">
+              {balance ? formatNaira(balance.balance_kobo) : '—'}
+            </span>
+            <span className="sub">
+              {t(locale, 'dashboard.welcome')}{session.name ? `, ${session.name}` : ` · ${session.memberId}`}
+            </span>
+            <button
+              className="ghost"
+              type="button"
+              onClick={() => { haptic(); void refresh() }}
+              disabled={loading}
+            >
+              {loading ? t(locale, 'common.loading') : t(locale, 'balance.refresh')}
+            </button>
+          </>
+        )}
       </div>
       {oneview && (
         <div className="card">
@@ -191,15 +208,17 @@ export default function Dashboard({ api, session, locale, onNavigate }: Props) {
       )}
       <div className="card">
         <h2>{t(locale, 'last_contribution')}</h2>
-        {lastContribution ? (
+        {loading && !statement ? (
+          <SkeletonLines lines={2} />
+        ) : lastContribution ? (
           <>
-            <p>{formatNaira(lastContribution.amount_kobo)}</p>
+            <p className="amount-line">{formatNaira(lastContribution.amount_kobo)}</p>
             <p className="muted">{lastContribution.date} · {lastContribution.description}</p>
           </>
         ) : (
           <p className="muted">{t(locale, 'last_contribution.none')}</p>
         )}
       </div>
-    </>
+    </main>
   )
 }

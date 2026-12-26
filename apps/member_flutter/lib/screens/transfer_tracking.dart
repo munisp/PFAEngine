@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../api/client.dart';
+import '../theme.dart';
+import '../ux/haptics.dart';
 
 /// TransferTrackingScreen: milestone timeline for an RSA transfer with the
 /// current quarter and an ETD countdown. When the caller passes a transfer
@@ -44,6 +46,7 @@ class _TransferTrackingScreenState extends State<TransferTrackingScreen> {
     try {
       final t = await widget.api.transferTracking(_id.text.trim());
       if (!mounted) return;
+      Haptics.success();
       setState(() => _tracking = t);
     } catch (_) {
       if (!mounted) return;
@@ -67,9 +70,13 @@ class _TransferTrackingScreenState extends State<TransferTrackingScreen> {
     final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(title: const Text('Track my transfer')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
+      body: RefreshIndicator(
+        // Pull-to-refresh re-polls the timeline when one is on screen.
+        onRefresh: _tracking != null ? _load : () async {},
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: AppSpacing.page,
+          children: [
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -120,7 +127,8 @@ class _TransferTrackingScreenState extends State<TransferTrackingScreen> {
                 isLast: i == _tracking!.milestones.length - 1,
               ),
           ],
-        ],
+          ],
+        ),
       ),
     );
   }

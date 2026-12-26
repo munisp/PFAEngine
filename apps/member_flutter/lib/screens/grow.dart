@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
+
 import '../api/client.dart';
+import '../theme.dart';
+import '../ux/haptics.dart';
 
 /// Grow screen: retirement projection + auto-escalation + round-ups.
 class GrowScreen extends StatefulWidget {
@@ -25,17 +28,28 @@ class _GrowScreenState extends State<GrowScreen> {
   @override
   void initState() {
     super.initState();
-    widget.api.escalationRules(widget.memberId).then((r) {
+    _refresh();
+  }
+
+  Future<void> _refresh() async {
+    try {
+      final r = await widget.api.escalationRules(widget.memberId);
       final rules = (r['rules'] as List?) ?? [];
-      if (rules.isNotEmpty) setState(() => rule = rules.first as Map<String, dynamic>);
-    }).catchError((_) {});
-    widget.api.roundupWallet(widget.memberId).then((r) {
-      setState(() => wallet = r['wallet'] as Map<String, dynamic>?);
-    }).catchError((_) {});
+      if (mounted && rules.isNotEmpty) {
+        setState(() => rule = rules.first as Map<String, dynamic>);
+      }
+    } catch (_) {/* escalation card keeps its invite copy offline */}
+    try {
+      final r = await widget.api.roundupWallet(widget.memberId);
+      if (mounted) setState(() => wallet = r['wallet'] as Map<String, dynamic>?);
+    } catch (_) {/* round-ups card keeps its invite copy offline */}
   }
 
   Future<void> _project() async {
-    setState(() { busy = true; error = ''; });
+    setState(() {
+      busy = true;
+      error = '';
+    });
     try {
       final r = await widget.api.advisoryProject({
         'balance_kobo': (double.parse(balance.text) * 100).round(),
@@ -45,66 +59,140 @@ class _GrowScreenState extends State<GrowScreen> {
         'salary_kobo': (double.parse(salary.text) * 100).round(),
         'replacement_bps': 5000,
       });
+      Haptics.success();
       setState(() => projection = r);
-    } catch (e) { setState(() => error = '$e'); }
-    setState(() => busy = false);
+    } catch (e) {
+      setState(() => error = e is OfflineException
+          ? 'You are offline — projection needs a connection.'
+          : '$e');
+    }
+    if (mounted) setState(() => busy = false);
   }
 
-  String _naira(int kobo) => '₦${(kobo / 100).toStringAsFixed(2)}';
+  Future<void> _turnOnEscalation() async {
+    setState(() {
+      busy = true;
+      error = '';
+    });
+    try {
+      final r =
+          await widget.api.escalationEnrol(widget.memberId, 1800, 100, 2500);
+      Haptics.success();
+      setState(() => rule = r);
+    } catch (e) {
+      setState(() => error = '$e');
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  Future<void> _turnOnRoundups() async {
+    setState(() {
+      busy = true;
+      error = '';
+    });
+    try {
+      final r = await widget.api.roundupOpen(widget.memberId, 10000, 500000);
+      Haptics.success();
+      setState(() => wallet = r);
+    } catch (e) {
+      setState(() => error = '$e');
+    }
+    if (mounted) setState(() => busy = false);
+  }
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(title: const Text('Grow my pension')),
-      body: ListView(padding: const EdgeInsets.all(16), children: [
-        Card(child: Padding(padding: const EdgeInsets.all(16), child: Column(children: [
-          const Text('Retirement projection', style: TextStyle(fontWeight: FontWeight.bold)),
-          TextField(controller: balance, keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Current RSA balance (₦)')),
-          TextField(controller: monthly, keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Monthly contribution (₦)')),
-          TextField(controller: years, keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Years to retirement')),
-          TextField(controller: salary, keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'Monthly salary (₦)')),
-          const SizedBox(height: 12),
-          FilledButton(onPressed: busy ? null : _project, child: const Text('Project')),
-          if (projection != null) ...[
-            const SizedBox(height: 12),
-            Text('Projected: ${_naira(projection!['projected_balance_kobo'] as int)}',
-                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-            Text('Expected pension: ${_naira(projection!['expected_pension_kobo'] as int)}/mo'),
-            Text((projection!['on_track'] as bool)
-                ? 'You are on track.'
-                : 'Gap: ${_naira(projection!['gap_kobo'] as int)}/mo — add ${_naira(projection!['extra_monthly_kobo'] as int)}/mo'),
+      body: RefreshIndicator(
+        onRefresh: _refresh,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: AppSpacing.page,
+          children: [
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(AppSpacing.x4),
+                child: Column(children: [
+                  Text('Retirement projection',
+                      style: theme.textTheme.titleSmall),
+                  TextField(
+                      controller: balance,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                          labelText: 'Current RSA balance (₦)')),
+                  TextField(
+                      controller: monthly,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                          labelText: 'Monthly contribution (₦)')),
+                  TextField(
+                      controller: years,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                          labelText: 'Years to retirement')),
+                  TextField(
+                      controller: salary,
+                      keyboardType: TextInputType.number,
+                      decoration: const InputDecoration(
+                          labelText: 'Monthly salary (₦)')),
+                  const SizedBox(height: AppSpacing.x3),
+                  FilledButton(
+                      onPressed: busy ? null : _project,
+                      child: Text(busy ? 'Working…' : 'Project')),
+                  if (projection != null) ...[
+                    const SizedBox(height: AppSpacing.x3),
+                    Text(
+                        'Projected: ${formatNaira(projection!['projected_balance_kobo'] as int)}',
+                        style: theme.textTheme.titleMedium
+                            ?.copyWith(fontWeight: FontWeight.bold)),
+                    Text(
+                        'Expected pension: ${formatNaira(projection!['expected_pension_kobo'] as int)}/mo'),
+                    Text((projection!['on_track'] as bool)
+                        ? 'You are on track.'
+                        : 'Gap: ${formatNaira(projection!['gap_kobo'] as int)}/mo — add ${formatNaira(projection!['extra_monthly_kobo'] as int)}/mo'),
+                  ],
+                ]),
+              ),
+            ),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.trending_up),
+                title: const Text('Auto-escalation'),
+                subtitle: Text(rule != null
+                    ? 'Rate ${(rule!['current_bps'] as int) / 100}% (cap ${(rule!['max_bps'] as int) / 100}%)'
+                    : 'Increase your contribution 1% every year'),
+                trailing: rule == null
+                    ? TextButton(
+                        onPressed: busy ? null : _turnOnEscalation,
+                        child: const Text('Turn on'))
+                    : Icon(Icons.check_circle,
+                        color: AppColors.ok(context),
+                        semanticLabel: 'Auto-escalation on'),
+              ),
+            ),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.savings_outlined),
+                title: const Text('Round-ups'),
+                subtitle: Text(wallet != null
+                    ? 'This month: ${formatNaira(wallet!['swept_this_month_kobo'] as int)}'
+                    : 'Round every spend up; the change goes to your RSA'),
+                trailing: wallet == null
+                    ? TextButton(
+                        onPressed: busy ? null : _turnOnRoundups,
+                        child: const Text('Turn on'))
+                    : Icon(Icons.check_circle,
+                        color: AppColors.ok(context),
+                        semanticLabel: 'Round-ups on'),
+              ),
+            ),
+            if (error.isNotEmpty)
+              Text(error, style: TextStyle(color: theme.colorScheme.error)),
           ],
-        ]))),
-        Card(child: ListTile(
-          title: const Text('Auto-escalation'),
-          subtitle: Text(rule != null
-              ? 'Rate ${(rule!['current_bps'] as int) / 100}% (cap ${(rule!['max_bps'] as int) / 100}%)'
-              : 'Increase your contribution 1% every year'),
-          trailing: rule == null
-              ? TextButton(onPressed: busy ? null : () async {
-                  final r = await widget.api.escalationEnrol(widget.memberId, 1800, 100, 2500);
-                  setState(() => rule = r);
-                }, child: const Text('Turn on'))
-              : const Icon(Icons.check_circle, color: Colors.green),
-        )),
-        Card(child: ListTile(
-          title: const Text('Round-ups'),
-          subtitle: Text(wallet != null
-              ? 'This month: ${_naira(wallet!['swept_this_month_kobo'] as int)}'
-              : 'Round every spend up; the change goes to your RSA'),
-          trailing: wallet == null
-              ? TextButton(onPressed: busy ? null : () async {
-                  final r = await widget.api.roundupOpen(widget.memberId, 10000, 500000);
-                  setState(() => wallet = r);
-                }, child: const Text('Turn on'))
-              : const Icon(Icons.check_circle, color: Colors.green),
-        )),
-        if (error.isNotEmpty) Text(error, style: const TextStyle(color: Colors.red)),
-      ]),
+        ),
+      ),
     );
   }
 }

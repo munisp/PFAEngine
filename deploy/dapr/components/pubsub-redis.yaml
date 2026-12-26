@@ -1,0 +1,39 @@
+# DEV pub/sub component — Redis Streams (Wave 24, docs/DAPR.md).
+#
+# Used by the local/compose stack (dapr sidecars mount this directory).
+# The component NAME is the platform constant pfaengine-pubsub
+# (internal/dapr DefaultPubsub) — brokers are swapped by mounting a
+# different component directory, never by changing code.
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: pfaengine-pubsub
+  namespace: pfaengine
+spec:
+  type: pubsub.redis
+  version: v1
+  metadata:
+    # Dev broker: the `redis` service in deploy/docker-compose.yml.
+    - name: redisHost
+      value: redis:6379
+    - name: redisPassword
+      value: ""
+    # Consumer group per subscribing app — delivery is at-least-once,
+    # matching the Kafka consumer contract in internal/stream.
+    - name: consumerID
+      value: "{appID}"
+    - name: processingTimeout
+      value: 30s
+    - name: redeliverInterval
+      value: 15s
+    - name: queueDepth
+      value: "500"
+    - name: concurrency
+      value: "10"
+scopes:
+  # Only the services that publish/consume events get the component;
+  # every other app-id sees "component not found" (fail-closed scope).
+  - member-svc
+  - benefit
+  - notification
+  - worker

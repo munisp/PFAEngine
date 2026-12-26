@@ -192,7 +192,7 @@ void main() {
       (tester) async {
     final api = apiWith(wave9Gateway());
     await tester
-        .pumpWidget(MaterialApp(home: TopUpScreen(api: api, memberId: 'm-1')));
+        .pumpWidget(MaterialApp(home: TopUpScreen(api: api, memberId: 'm-1', cache: MemoryCacheStore())));
     await tester.pumpAndSettle();
 
     expect(find.text('Card (Paystack)'), findsOneWidget);
@@ -216,7 +216,7 @@ void main() {
   testWidgets('top-up: EFCC note appears at ₦5m and above', (tester) async {
     final api = apiWith(wave9Gateway());
     await tester
-        .pumpWidget(MaterialApp(home: TopUpScreen(api: api, memberId: 'm-1')));
+        .pumpWidget(MaterialApp(home: TopUpScreen(api: api, memberId: 'm-1', cache: MemoryCacheStore())));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField), '5000000');
     await tester.pump();

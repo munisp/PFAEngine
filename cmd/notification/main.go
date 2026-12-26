@@ -45,6 +45,13 @@ type deps struct {
 	// sendText delivers a chatbot reply; injectable for tests. When nil the
 	// reply is computed but not sent (WhatsApp send not configured).
 	sendText func(ctx context.Context, to, body string) (string, error)
+	// sendInteractive delivers a rich Cloud API interactive message (reply
+	// buttons / list); when nil, replies degrade to the numbered text
+	// fallback (see waReply).
+	sendInteractive func(ctx context.Context, to string, msg notify.WAInteractive) (string, error)
+	// ux is the WhatsApp conversation layer (welcome menu, journeys,
+	// shortcuts, escalation). Nil keeps the legacy canned-reply behavior.
+	ux *waUX
 	// ready is the /readyz probe (DB liveness when DATABASE_URL is wired);
 	// nil means always ready (in-memory mode).
 	ready func(context.Context) error
@@ -82,9 +89,20 @@ func main() {
 		log.Printf("[notification] i18n bundles unavailable (%v); replies fall back to message keys", err)
 	} else {
 		d.responder = chatbot.Responder{Bundles: bundles}
+		d.ux = newWAUX(bundles)
+		// Human-escalation seam: the phone→member mapping resolves the
+		// sender; the case is opened in member-svc's casemgmt engine when
+		// MEMBER_SVC_URL is set, else the UX layer serves the documented
+		// support-channels fallback (see docs/UX-WHATSAPP.md).
+		d.ux.memberFor = memberPrefs.MemberForPhone
+		if base := os.Getenv("MEMBER_SVC_URL"); base != "" {
+			d.ux.escalate = httpEscalator(base, nil)
+			log.Printf("[notification] whatsapp human escalation -> %s (casemgmt COMPLAINT)", base)
+		}
 	}
 	if wa.AccessToken != "" {
 		d.sendText = wa.SendText
+		d.sendInteractive = waInteractiveSender(wa)
 		svc.SendWhatsApp = func(ctx context.Context, to, template string, params []string) error {
 			_, err := wa.SendTemplate(ctx, to, template, "en", params)
 			return err
@@ -223,9 +241,16 @@ func (d *deps) handler() http.Handler {
 	mux.HandleFunc("GET /webhooks/whatsapp", d.whatsappChallenge)
 	mux.HandleFunc("POST /webhooks/whatsapp", d.whatsappInbound)
 
+	// Wave 24 (Dapr, optional): subscription discovery + per-topic
+	// delivery handlers (dapr.go). Sidecar deliveries carry no
+	// X-Tenant-ID, so /dapr/* joins the webhook/health carve-out below
+	// and the tenant comes from the envelope.
+	d.wireDapr(mux)
+
 	api := appx.TenantMiddleware(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/webhooks/") ||
+			strings.HasPrefix(r.URL.Path, "/dapr/") ||
 			r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			mux.ServeHTTP(w, r)
 			return
@@ -291,6 +316,10 @@ func (d *deps) whatsappInbound(w http.ResponseWriter, r *http.Request) {
 		appx.Err(w, http.StatusBadRequest, "BAD_PAYLOAD", err)
 		return
 	}
+	// Interactive replies (button/list taps) arrive as type=interactive;
+	// resolve them to the same canonical text the member could have typed
+	// so taps, number shortcuts and keywords share one pipeline.
+	waResolveInteractiveTaps(body, msgs)
 	replies := 0
 	for _, m := range msgs {
 		if m.Type != "text" {
@@ -300,12 +329,10 @@ func (d *deps) whatsappInbound(w http.ResponseWriter, r *http.Request) {
 		if d.resolveLocale != nil {
 			loc = d.resolveLocale(m.From)
 		}
-		reply := d.responder.HandleWhatsApp(loc, m)
-		if d.sendText != nil {
-			if _, err := d.sendText(r.Context(), m.From, reply); err != nil {
-				appx.Err(w, http.StatusBadGateway, "WHATSAPP_SEND_FAILED", err)
-				return
-			}
+		reply := d.chatReply(r.Context(), loc, m)
+		if err := d.deliver(r.Context(), m.From, reply); err != nil {
+			appx.Err(w, http.StatusBadGateway, "WHATSAPP_SEND_FAILED", err)
+			return
 		}
 		replies++
 	}

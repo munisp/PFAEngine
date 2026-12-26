@@ -50,4 +50,35 @@ describe('Transfers view (tracking timeline)', () => {
     render(<Transfers api={fakeApi()} session={session} locale="en" />)
     await waitFor(() => expect(screen.getByText('IN_PROGRESS')).toBeTruthy())
   })
+
+  it('paints the last snapshot instantly, then revalidates (SWR)', async () => {
+    localStorage.setItem('pfa.transfer.tracking.m-1.tr-9', JSON.stringify({
+      transfer_id: 'tr-9', status: 'STALE_STATUS', quarter: '2025Q4',
+      etd: new Date(Date.now() + 10 * 86_400_000).toISOString(), milestones: [],
+    }))
+    const api = fakeApi()
+    render(<Transfers api={api} session={session} locale="en" />)
+    fireEvent.change(screen.getByLabelText('Transfer reference'), { target: { value: 'tr-9' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Track it' }))
+    // Snapshot paints immediately…
+    expect(screen.getByText('STALE_STATUS')).toBeTruthy()
+    // …then the fresh payload replaces it.
+    await waitFor(() => expect(screen.getByText('IN_PROGRESS')).toBeTruthy())
+    expect(screen.queryByText('STALE_STATUS')).toBeNull()
+  })
+
+  it('keeps the snapshot visible when the network fails', async () => {
+    localStorage.setItem('pfa.transfer.tracking.m-1.tr-9', JSON.stringify({
+      transfer_id: 'tr-9', status: 'STALE_STATUS', quarter: '2025Q4',
+      etd: new Date(Date.now() + 10 * 86_400_000).toISOString(), milestones: [],
+    }))
+    const api = {
+      transferTracking: vi.fn(async () => { throw new Error('offline') }),
+    } as unknown as Api
+    render(<Transfers api={api} session={session} locale="en" />)
+    fireEvent.change(screen.getByLabelText('Transfer reference'), { target: { value: 'tr-9' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Track it' }))
+    await waitFor(() => expect(screen.getByText(/could not find/)).toBeTruthy())
+    expect(screen.getByText('STALE_STATUS')).toBeTruthy()
+  })
 })

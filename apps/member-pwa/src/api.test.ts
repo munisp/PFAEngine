@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Api, formatNaira, formatUsd } from './api'
+import { Api, formatNaira, formatUsd, readSnapshot, writeSnapshot } from './api'
 
 const api = new Api('http://gateway.test', 'demo-pfa')
 
@@ -119,5 +119,20 @@ describe('money formatting', () => {
 
   it('formatUsd renders integer cents as dollars (never converted)', () => {
     expect(formatUsd(120050)).toBe('$1,200.50')
+  })
+})
+
+describe('read snapshots (stale-while-revalidate)', () => {
+  beforeEach(() => localStorage.clear())
+
+  it('round-trips a payload through localStorage', () => {
+    writeSnapshot('pfa.test', { balance_kobo: 100 })
+    expect(readSnapshot<{ balance_kobo: number }>('pfa.test')).toEqual({ balance_kobo: 100 })
+  })
+
+  it('returns null for missing or corrupt snapshots', () => {
+    expect(readSnapshot('pfa.missing')).toBeNull()
+    localStorage.setItem('pfa.corrupt', '{not json')
+    expect(readSnapshot('pfa.corrupt')).toBeNull()
   })
 })

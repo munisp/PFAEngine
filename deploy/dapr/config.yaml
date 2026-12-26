@@ -1,0 +1,37 @@
+# Dapr sidecar runtime configuration (Wave 24, docs/DAPR.md).
+#
+# Mounted into the daprd sidecars via --config (docker-compose) or
+# referenced by dapr.io/config: "pfaengine-config" on k8s.
+apiVersion: dapr.io/v1alpha1
+kind: Configuration
+metadata:
+  name: pfaengine-config
+  namespace: pfaengine
+spec:
+  # mTLS: disabled for local/compose dev (sidecars share the app's
+  # network namespace — see the network_mode pattern in
+  # deploy/docker-compose.yml). In Kubernetes Dapr's Sentry control
+  # plane issues workload certificates and mTLS between sidecars is ON
+  # by default — that is one of the things Dapr buys us (docs/DAPR.md);
+  # do NOT disable it there. If a cluster ever needs it off, annotate
+  # the deployment with dapr.io/enable-mtls: "false" explicitly.
+  mtls:
+    enabled: false
+    workloadCertTTL: 24h
+    allowedClockSkew: 15m
+  # Metrics on :9090 — scraped by the platform Prometheus (deploy/grafana
+  # dashboards can chart sidecar latency / pubsub throughput).
+  metric:
+    enabled: true
+  metrics:
+    enabled: true
+    port: 9090
+  # Tracing off by default: the platform already ships its own request
+  # logging/audit trail; flip samplingRate to "1" + an OTel exporter
+  # endpoint when a tracing backend lands.
+  tracing:
+    samplingRate: "0"
+    otel:
+      endpointAddress: ""
+      isSecure: false
+      protocol: grpc

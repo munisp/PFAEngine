@@ -3,6 +3,10 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../api/cache.dart';
 import '../api/client.dart';
+import '../theme.dart';
+import '../ux/haptics.dart';
+import '../ux/skeleton.dart';
+import '../ux/states.dart';
 
 /// Statements screen: on-demand statement per quarter with holdings,
 /// transactions, and the HMAC verify code rendered as a QR (FR-501 —
@@ -101,6 +105,7 @@ class _StatementScreenState extends State<StatementScreen> {
     try {
       final ok = await widget.api
           .verifyStatement(s.rsaPin, s.period, s.closingKobo, s.verifyCode);
+      if (ok) Haptics.success();
       if (mounted) {
         setState(() => _verifyResult =
             ok ? 'Statement verified ✓' : 'Verification failed');
@@ -134,41 +139,37 @@ class _StatementScreenState extends State<StatementScreen> {
             },
           ),
           const SizedBox(height: 12),
-          if (_fromCache)
-            Card(
-              color: theme.colorScheme.tertiaryContainer,
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: Text(
-                  'Offline — saved statement'
-                  '${_cachedAt != null ? ' from ${_cachedAt!.toLocal().toString().substring(0, 16)}' : ''}.',
-                  style:
-                      TextStyle(color: theme.colorScheme.onTertiaryContainer),
-                ),
-              ),
-            ),
+          if (_fromCache) OfflineBanner(cachedAt: _cachedAt),
           if (_error.isNotEmpty)
-            Text(_error, style: const TextStyle(color: Colors.red)),
+            StateView.error(
+                body: 'We no fit load this statement. Check your '
+                    'connection, then try again.',
+                onRetry: _load),
           if (_loading)
-            const Padding(
-              padding: EdgeInsets.all(40),
-              child: Center(child: CircularProgressIndicator()),
-            )
+            const SkeletonList(count: 3)
           else if (s != null) ...[
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(s.memberName.isNotEmpty ? s.memberName : widget.memberId,
-                        style: theme.textTheme.titleMedium),
-                    Text('RSA ${s.rsaPin} · ${s.period}',
-                        style: theme.textTheme.bodySmall),
-                    const Divider(height: 24),
-                    _kv('Opening balance', formatNaira(s.openingKobo)),
-                    _kv('Closing balance', formatNaira(s.closingKobo)),
-                  ],
+            // Hero target for the dashboard balance card flight
+            // (tag 'rsa-balance-card').
+            Hero(
+              tag: 'rsa-balance-card',
+              child: Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(AppSpacing.x4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                          s.memberName.isNotEmpty
+                              ? s.memberName
+                              : widget.memberId,
+                          style: theme.textTheme.titleMedium),
+                      Text('RSA ${s.rsaPin} · ${s.period}',
+                          style: theme.textTheme.bodySmall),
+                      const Divider(height: 24),
+                      _kv('Opening balance', formatNaira(s.openingKobo)),
+                      _kv('Closing balance', formatNaira(s.closingKobo)),
+                    ],
+                  ),
                 ),
               ),
             ),

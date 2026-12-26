@@ -64,10 +64,10 @@ export default function Login({ locale, onSession }: Props) {
   }
 
   return (
-    <div className="card">
-      <h1>{mode === 'login' ? t(locale, 'login.title') : t(locale, 'onboard.title')}</h1>
+    <div className="card view-enter">
+      <h2 className="page-title">{mode === 'login' ? t(locale, 'login.title') : t(locale, 'onboard.title')}</h2>
       <p className="muted">{t(locale, 'app.tagline')}</p>
-      {error && <div className="banner">{error}</div>}
+      {error && <div className="banner" role="alert" aria-live="assertive">{error}</div>}
       {mode === 'login' ? (
         <form onSubmit={signIn}>
           <label>

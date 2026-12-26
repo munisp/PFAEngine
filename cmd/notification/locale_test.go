@@ -127,3 +127,69 @@ func TestWebhookLocaleIsPerSender(t *testing.T) {
 		t.Fatalf("second reply = %q, want English", got)
 	}
 }
+
+// TestShippedBundleKeyParity: every wa.* key the conversation layer
+// renders must exist in BOTH shipped bundles (en + pcm-NG), and every
+// chat.* journey key the menus point at must exist in both. A missing key
+// would silently degrade to the built-in English default for Pidgin
+// members — this test makes that a build failure instead.
+func TestShippedBundleKeyParity(t *testing.T) {
+	bundles := shippedBundles(t)
+	for _, loc := range []i18n.Locale{i18n.English, i18n.Pidgin} {
+		b, ok := bundles[loc]
+		if !ok {
+			t.Fatalf("locale %s not shipped", loc)
+		}
+		for key := range defaultWACopy {
+			if msg := b.Messages[key]; msg == "" {
+				t.Errorf("locale %s missing UX key %q", loc, key)
+			}
+		}
+		for _, j := range waJourneys {
+			if j.Key == "" {
+				continue // j:support renders wa.support_body, not a canned key
+			}
+			if msg := b.Messages[j.Key]; msg == "" {
+				t.Errorf("locale %s missing journey key %q", loc, j.Key)
+			}
+		}
+	}
+	// Pidgin must actually be Pidgin, not a copy of English.
+	en, pcm := bundles[i18n.English], bundles[i18n.Pidgin]
+	for _, key := range []string{"wa.welcome", "wa.menu_body", "wa.agent_offline"} {
+		if en.Messages[key] == pcm.Messages[key] {
+			t.Errorf("key %q identical in en and pcm-NG", key)
+		}
+	}
+}
+
+// TestShippedCopyFitsCloudAPILimits: the localized menu/button copy must
+// respect Meta's hard schema limits in every shipped locale, or sends
+// would fail in production for that language.
+func TestShippedCopyFitsCloudAPILimits(t *testing.T) {
+	bundles := shippedBundles(t)
+	ux := newWAUX(bundles)
+	for _, loc := range []i18n.Locale{i18n.English, i18n.Pidgin} {
+		for _, j := range waJourneys {
+			if n := len([]rune(ux.t(loc, j.RowKey))); n > notify.WAMaxRowTitleRunes {
+				t.Errorf("%s %s: row title %d runes > %d", loc, j.RowKey, n, notify.WAMaxRowTitleRunes)
+			}
+			if n := len([]rune(ux.t(loc, j.DescKey))); n > notify.WAMaxRowDescRunes {
+				t.Errorf("%s %s: row desc %d runes > %d", loc, j.DescKey, n, notify.WAMaxRowDescRunes)
+			}
+		}
+		for id, key := range waNextTitles {
+			if n := len([]rune(ux.t(loc, key))); n > notify.WAMaxButtonTitleRun {
+				t.Errorf("%s %s (%s): button title %d runes > %d", loc, key, id, n, notify.WAMaxButtonTitleRun)
+			}
+		}
+		if n := len([]rune(ux.t(loc, "wa.menu_cta"))); n > notify.WAMaxCTARunes {
+			t.Errorf("%s wa.menu_cta %d runes > %d", loc, n, notify.WAMaxCTARunes)
+		}
+		for _, key := range []string{"wa.footer_menu", "wa.next_balance", "wa.next_contrib", "wa.next_alive"} {
+			if n := len([]rune(ux.t(loc, key))); n > notify.WAMaxFooterRunes {
+				t.Errorf("%s %s: footer %d runes > %d", loc, key, n, notify.WAMaxFooterRunes)
+			}
+		}
+	}
+}

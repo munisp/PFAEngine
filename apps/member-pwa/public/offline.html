@@ -10,9 +10,15 @@
              font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; }
       main { max-width: 22rem; padding: 2rem; text-align: center; }
       h1 { font-size: 1.25rem; font-weight: 650; }
-      p { color: #8a8177; line-height: 1.6; }
+      p { color: #736a5f; line-height: 1.6; }
       button { margin-top: 1rem; padding: 0.75rem 1.5rem; border: 0; border-radius: 0.75rem;
-               background: #a65a3a; color: #fff; font-size: 1rem; }
+               background: #9a4f31; color: #fff; font-size: 1rem; min-height: 44px; cursor: pointer; }
+      button:focus-visible { outline: 3px solid #9a4f31; outline-offset: 2px; }
+      @media (prefers-color-scheme: dark) {
+        body { background: #211d18; color: #f1ece4; }
+        p { color: #b3a89a; }
+        button { background: #d99a75; color: #2e2a24; }
+      }
     </style>
   </head>
   <body>

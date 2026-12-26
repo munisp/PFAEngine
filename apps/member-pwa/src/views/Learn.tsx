@@ -29,24 +29,28 @@ export default function Learn({ api, session, locale }: Props) {
       setResult(r.data.passed)
       const s = await api.literacyScore(session.memberId)
       setScore(s.data)
-    } catch (e) { setErr(String(e)) }
+    } catch { setErr(t(locale, 'state.error.body')) }
   }
 
   return (
     <main className="view">
-      <h2>{t(locale, 'learn.title')}</h2>
+      <h2 className="page-title">{t(locale, 'learn.title')}</h2>
       {score && <p className="muted">{t(locale, 'learn.score')}: {score.passed}/{score.total}</p>}
       {!open ? (
         <section className="card">
-          <ul className="lesson-list">
-            {lessons.map((l) => (
-              <li key={l.id}>
-                <button type="button" className="ghost" onClick={() => { setOpen(l); setPicked(null); setResult(null) }}>
-                  {l.title}
-                </button>
-              </li>
-            ))}
-          </ul>
+          {lessons.length === 0 ? (
+            <p className="muted">{t(locale, 'learn.empty')}</p>
+          ) : (
+            <ul className="lesson-list">
+              {lessons.map((l) => (
+                <li key={l.id}>
+                  <button type="button" className="ghost" onClick={() => { setOpen(l); setPicked(null); setResult(null) }}>
+                    {l.title}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       ) : (
         <section className="card">
@@ -63,7 +67,7 @@ export default function Learn({ api, session, locale }: Props) {
           </fieldset>
           <div className="row">
             <button type="button" className="ghost" onClick={() => setOpen(null)}>{t(locale, 'learn.back')}</button>
-            <button type="button" disabled={picked === null} onClick={() => void answer()}>{t(locale, 'learn.check')}</button>
+            <button type="button" className="primary" disabled={picked === null} onClick={() => void answer()}>{t(locale, 'learn.check')}</button>
           </div>
           {result !== null && (
             <p className={result ? 'ok' : 'warn'}>{t(locale, result ? 'learn.correct' : 'learn.wrong')}</p>

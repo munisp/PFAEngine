@@ -14,6 +14,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/munisp/pfaengine/internal/notify"
 )
 
 // newRegistryDeps returns test deps with the production template registry
@@ -200,5 +202,56 @@ func TestNormalizeAlarmVars(t *testing.T) {
 	normalizeAlarmVars("member-notification", vars)
 	if _, ok := vars["ref"]; ok {
 		t.Errorf("non-alarm template mutated: %v", vars)
+	}
+}
+
+// TestWhatsAppInteractiveBuildersProduceValidPayloads: the Cloud API
+// interactive builders used by the conversation layer must emit
+// schema-valid payloads for every journey the main menu offers — this is
+// the offline correctness gate for live sends (no Meta API in CI).
+func TestWhatsAppInteractiveBuildersProduceValidPayloads(t *testing.T) {
+	d, _, sentIv := newUXDeps(t, nil)
+	h := d.handler()
+
+	// Drive every main-menu journey plus the support flow and validate
+	// each outbound payload against the Cloud API limits.
+	inputs := []string{"1", "2", "3", "4", "5", "6", "7"}
+	postWebhook(t, h, inboundPayload("menu")) // arm the numbered options
+	for _, in := range inputs {
+		if rr := postWebhook(t, h, inboundPayload(in)); rr.Code != http.StatusOK {
+			t.Fatalf("input %q: status=%d", in, rr.Code)
+		}
+	}
+	if len(*sentIv) != len(inputs)+1 { // menu + one reply per journey
+		t.Fatalf("interactive sends = %d, want %d", len(*sentIv), len(inputs)+1)
+	}
+	for i, s := range *sentIv {
+		if err := s.msg.Validate(); err != nil {
+			t.Errorf("payload %d (%s) fails schema validation: %v", i, s.msg.Kind, err)
+		}
+		if len(s.msg.Buttons) > notify.WAMaxButtons {
+			t.Errorf("payload %d has %d buttons, max %d", i, len(s.msg.Buttons), notify.WAMaxButtons)
+		}
+		rows := 0
+		for _, sec := range s.msg.Sections {
+			rows += len(sec.Rows)
+		}
+		if rows > notify.WAMaxListRows {
+			t.Errorf("payload %d has %d rows, max %d", i, rows, notify.WAMaxListRows)
+		}
+		// Every option id must resolve back to a canonical trigger so a
+		// tap can never dead-end the conversation.
+		for _, b := range s.msg.Buttons {
+			if _, ok := waChoiceText[b.ID]; !ok {
+				t.Errorf("payload %d: button id %q has no canonical mapping", i, b.ID)
+			}
+		}
+		for _, sec := range s.msg.Sections {
+			for _, r := range sec.Rows {
+				if _, ok := waChoiceText[r.ID]; !ok {
+					t.Errorf("payload %d: row id %q has no canonical mapping", i, r.ID)
+				}
+			}
+		}
 	}
 }

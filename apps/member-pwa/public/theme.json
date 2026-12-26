@@ -3,12 +3,15 @@
     "bg": "#f7f4ee",
     "surface": "#ffffff",
     "ink": "#2e2a24",
-    "muted": "#8a8177",
-    "accent": "#a65a3a",
+    "muted": "#736a5f",
+    "accent": "#9a4f31",
     "accent-soft": "#f3e9e0",
+    "accent-ink": "#ffffff",
     "border": "#e7e0d5",
-    "ok": "#5e7b5a",
-    "warn": "#a85b32"
+    "ok": "#4f6e4a",
+    "ok-soft": "#e9f0e6",
+    "warn": "#9d4f28",
+    "warn-soft": "#f6ece3"
   },
   "tenants": {
     "demo-pfa": {}

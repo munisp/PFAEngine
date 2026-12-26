@@ -223,3 +223,38 @@ func TestExistingEndpointsStillWork(t *testing.T) {
 		t.Fatalf("healthz: status=%d", rr.Code)
 	}
 }
+
+// TestNumberShortcutEqualsTapEndToEnd: at the webhook level, typing "1"
+// (feature phone) and tapping the "My RSA balance" list row (smartphone)
+// produce the same journey reply.
+func TestNumberShortcutEqualsTapEndToEnd(t *testing.T) {
+	mkDeps := func() (*deps, *[]sentInteractive) {
+		d, _, sentIv := newUXDeps(t, nil)
+		return d, sentIv
+	}
+
+	// Path A: typed number shortcut.
+	dA, sentA := mkDeps()
+	hA := dA.handler()
+	postWebhook(t, hA, inboundPayload("hi"))
+	postWebhook(t, hA, inboundPayload("1"))
+
+	// Path B: tapped list row (warmed first so both paths are past the
+	// first-run welcome, which prepends a greeting to the first turn only).
+	dB, sentB := mkDeps()
+	hB := dB.handler()
+	postWebhook(t, hB, inboundPayload("hi"))
+	tap := `{"object":"whatsapp_business_account","entry":[{"id":"e1","changes":[{"field":"messages","value":{` +
+		`"messages":[{"from":"2348030000000","id":"wamid.t1","timestamp":"1735689600","type":"interactive",` +
+		`"interactive":{"type":"list_reply","list_reply":{"id":"j:balance","title":"My RSA balance"}}}]}}]}]}`
+	postWebhook(t, hB, tap)
+
+	if len(*sentA) == 0 || len(*sentB) == 0 {
+		t.Fatalf("interactive sends: A=%d B=%d", len(*sentA), len(*sentB))
+	}
+	bodyA := (*sentA)[len(*sentA)-1].msg.Body
+	bodyB := (*sentB)[len(*sentB)-1].msg.Body
+	if bodyA != bodyB {
+		t.Fatalf("number shortcut and tap diverged:\n typed: %q\n tapped: %q", bodyA, bodyB)
+	}
+}

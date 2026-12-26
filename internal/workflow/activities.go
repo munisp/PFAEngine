@@ -36,6 +36,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -47,6 +48,7 @@ import (
 
 	"go.temporal.io/sdk/temporal"
 
+	"github.com/munisp/pfaengine/internal/dapr"
 	"github.com/munisp/pfaengine/internal/svctoken"
 )
 
@@ -64,6 +66,15 @@ type Activities struct {
 	// Tokens mints per-call service tokens; nil → no Authorization header
 	// (dev mode where services run with AUTH_DEV_MODE header bridge).
 	Tokens *svctoken.Issuer
+
+	// Dapr routes the notification-svc dispatch through the optional
+	// Dapr sidecar (Wave 24, docs/DAPR.md); nil keeps direct HTTP as the
+	// only path. Transport errors fall back to the direct path with a
+	// loud log; a non-2xx answer through the sidecar is authoritative.
+	Dapr dapr.Sidecar
+	// NotifyAppID is the notification service's Dapr app-id
+	// (DAPR_NOTIFICATION_APP_ID, default "notification").
+	NotifyAppID string
 }
 
 // ActivitiesFromEnv builds activities from the environment. Base URLs
@@ -83,6 +94,14 @@ func ActivitiesFromEnv() Activities {
 	} else {
 		a.Tokens = iss
 		log.Printf("[activity] service-token issuer configured (subject=%s)", iss.Subject())
+	}
+	// Wave 24 (Dapr): optional sidecar for the notification dispatch. The
+	// direct HTTP path above remains primary — DAPR_HTTP_PORT unset keeps
+	// Dapr nil; a configured-but-down sidecar falls back per call.
+	if cfg := dapr.ConfigFromEnv(); cfg.Enabled() {
+		a.Dapr = dapr.NewClient(cfg)
+		a.NotifyAppID = envOr("DAPR_NOTIFICATION_APP_ID", "notification")
+		log.Printf("[activity] dapr sidecar configured (port=%d) — notification dispatch routes via app-id %q with direct fallback", cfg.HTTPPort, a.NotifyAppID)
 	}
 	return a
 }
@@ -463,7 +482,39 @@ func (a Activities) callExecutor(ctx context.Context, baseURL, path, tenant stri
 
 // ---------- notification-svc (:8089) ----------
 
+// notify dispatches one templated notification (FR-503/INT-07). When the
+// optional Dapr sidecar is configured the call routes through service
+// invocation (app-id NotifyAppID) with the same tenant/auth headers; a
+// sidecar transport failure falls back to direct HTTP with a loud log —
+// the notification must still attempt delivery, never block the
+// workflow's money path. A non-2xx answer through the sidecar is the
+// app's authoritative answer (no duplicate direct retry).
 func (a Activities) notify(ctx context.Context, tenant, templateID, to string, vars map[string]string) error {
+	if a.Dapr != nil {
+		body, merr := json.Marshal(map[string]any{"template_id": templateID, "to": to, "vars": vars})
+		if merr != nil {
+			return temporal.NewNonRetryableApplicationError("marshal request: "+merr.Error(), "ENCODE", nil)
+		}
+		hdr := http.Header{"X-Tenant-ID": {tenant}}
+		if a.Tokens != nil {
+			hdr.Set("Authorization", "Bearer "+a.Tokens.Token(tenant))
+		}
+		appID := a.NotifyAppID
+		if appID == "" {
+			appID = "notification"
+		}
+		_, err := a.Dapr.Invoke(ctx, appID, http.MethodPost, "v1/notifications/send", hdr, body)
+		var he *dapr.HTTPError
+		switch {
+		case err == nil:
+			return nil
+		case errors.As(err, &he):
+			// The app answered through the sidecar: classify like direct.
+			return httpError(http.MethodPost, "dapr://"+appID+"/v1/notifications/send", he.Status, []byte(he.Body))
+		default:
+			log.Printf("[activity] dapr invoke notification failed (%v) — falling back to direct HTTP", err)
+		}
+	}
 	return a.call(ctx, http.MethodPost, a.NotifyBaseURL, "/v1/notifications/send", tenant,
 		map[string]any{"template_id": templateID, "to": to, "vars": vars}, nil)
 }

@@ -1,0 +1,41 @@
+# PRODUCTION ANCHOR pub/sub component — Kafka (Wave 24, docs/DAPR.md).
+#
+# Same logical component name as the dev Redis component
+# (pfaengine-pubsub): brokers swap without touching application code.
+# Deploy this variant in clusters where the Dapr pub/sub plane must land
+# on the existing Kafka backbone (deploy/tuning/kafka.properties) so the
+# sidecar-delivered topics stay byte-compatible with internal/stream
+# consumers of the same canonical topic names (events.Topic*).
+#
+# This file is an ANCHOR: it is not mounted by docker-compose (dev uses
+# pubsub-redis.yaml). Fill brokerAddrs/auth from the cluster secret
+# material before enabling; the placeholder below is intentionally
+# inert (fail-closed: an unwired sidecar cannot publish).
+apiVersion: dapr.io/v1alpha1
+kind: Component
+metadata:
+  name: pfaengine-pubsub
+  namespace: pfaengine
+spec:
+  type: pubsub.kafka
+  version: v1
+  metadata:
+    - name: brokers
+      value: kafka:9092
+    # Topic names are the canonical events.Topic* values (dots are
+    # valid Kafka topic characters) — internal/dapr publishes the
+    # envelope under .data of a structured CloudEvent; the consumer
+    # contract is identical to the Kafka BusAdapter payloads.
+    - name: consumerGroup
+      value: dapr-{appID}
+    - name: authType
+      value: none
+    - name: initialOffset
+      value: oldest
+    - name: disableTls
+      value: "true"
+scopes:
+  - member-svc
+  - benefit
+  - notification
+  - worker

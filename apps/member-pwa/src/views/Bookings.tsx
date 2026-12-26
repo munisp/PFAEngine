@@ -69,7 +69,7 @@ export default function Bookings({ api, session, locale }: Props) {
       try {
         const r = await api.branchAvailability(branch.id, date)
         setSlots(r.data.slots ?? [])
-      } catch (e) { setErr(String(e)) }
+      } catch { setErr(t(locale, 'state.error.body')) }
     })()
   }, [api, branch, date])
 
@@ -87,7 +87,7 @@ export default function Bookings({ api, session, locale }: Props) {
       setConfirmation(r.data)
       setBranch(null); setDate(''); setSlots(null); setSlot(null); setPurpose('')
       await refreshMine()
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   const visible = branches.filter(
@@ -96,10 +96,10 @@ export default function Bookings({ api, session, locale }: Props) {
 
   return (
     <main className="view">
-      <h2>{t(locale, 'bookings.title')}</h2>
+      <h2 className="page-title">{t(locale, 'bookings.title')}</h2>
 
       {confirmation && (
-        <div className="banner ok">
+        <div className="banner ok" role="status">
           <b>{t(locale, 'bookings.confirmed')}</b>
           <p>
             {confirmation.id} · {confirmation.date} · {t(locale, 'bookings.slot')} {confirmation.slot} · {confirmation.purpose}
@@ -174,9 +174,9 @@ export default function Bookings({ api, session, locale }: Props) {
             onClick={() => void book()}
             disabled={busy || slot === null || !purpose.trim()}
           >
-            {t(locale, 'bookings.book')}
+            {busy ? t(locale, 'common.loading') : t(locale, 'bookings.book')}
           </button>
-          {err && <p className="err">{err}</p>}
+          {err && <p className="err" role="alert">{err}</p>}
         </section>
       )}
 

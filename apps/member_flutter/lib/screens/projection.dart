@@ -71,9 +71,12 @@ class _ProjectionScreenState extends State<ProjectionScreen> {
     final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(title: const Text('Wetin my pension go be?')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
+      body: RefreshIndicator(
+        onRefresh: _run,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.all(16),
+          children: [
           Card(
             child: Padding(
               padding: const EdgeInsets.all(16),
@@ -164,7 +167,8 @@ class _ProjectionScreenState extends State<ProjectionScreen> {
               ),
             ),
           ],
-        ],
+          ],
+        ),
       ),
     );
   }

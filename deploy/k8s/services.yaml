@@ -407,6 +407,16 @@ spec:
   template:
     metadata:
       labels: { app: notification }
+      annotations:
+        # Wave 24 — OPTIONAL Dapr sidecar (docs/DAPR.md). The injector
+        # adds daprd to each pod; the app discovers it via DAPR_HTTP_PORT
+        # (injected automatically) and serves GET /dapr/subscribe +
+        # /dapr/events/* for the pfaengine-pubsub component. Direct
+        # HTTP/event paths remain the fallback if the sidecar is absent.
+        dapr.io/enabled: "true"
+        dapr.io/app-id: "notification"
+        dapr.io/app-port: "8089"
+        dapr.io/config: "pfaengine-config"
     spec:
       containers:
         - name: notification
@@ -699,6 +709,15 @@ spec:
   template:
     metadata:
       labels: { app: member-svc }
+      annotations:
+        # Wave 24 — OPTIONAL Dapr sidecar (docs/DAPR.md). The injector
+        # adds daprd to each pod; member-svc fans events out to the
+        # pfaengine-pubsub component alongside the Kafka/in-process bus
+        # (fail-soft — publish failures never block money paths).
+        dapr.io/enabled: "true"
+        dapr.io/app-id: "member-svc"
+        dapr.io/app-port: "8096"
+        dapr.io/config: "pfaengine-config"
     spec:
       containers:
         - name: member-svc

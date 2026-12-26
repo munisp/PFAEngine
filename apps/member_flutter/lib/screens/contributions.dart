@@ -1,8 +1,13 @@
 import 'package:flutter/material.dart';
 
 import '../api/client.dart';
+import '../theme.dart';
+import '../ux/haptics.dart';
+import '../ux/skeleton.dart';
+import '../ux/states.dart';
 
 /// Contributions screen: full contribution history (credits in green).
+/// Pull-to-refresh, skeleton loading, and human empty/offline states.
 class ContributionsScreen extends StatefulWidget {
   final ApiClient api;
   final String memberId;
@@ -16,6 +21,7 @@ class ContributionsScreen extends StatefulWidget {
 class _ContributionsScreenState extends State<ContributionsScreen> {
   List<Contribution>? _items;
   String _error = '';
+  bool _offline = false;
 
   @override
   void initState() {
@@ -24,14 +30,17 @@ class _ContributionsScreenState extends State<ContributionsScreen> {
   }
 
   Future<void> _load() async {
-    setState(() => _error = '');
+    setState(() {
+      _error = '';
+      _offline = false;
+    });
     try {
       final items = await widget.api.contributions(widget.memberId);
       if (mounted) setState(() => _items = items);
     } on OfflineException {
       if (mounted) {
         setState(() {
-          _error = 'You are offline — contribution history needs a connection.';
+          _offline = true;
           _items = const [];
         });
       }
@@ -50,49 +59,87 @@ class _ContributionsScreenState extends State<ContributionsScreen> {
     return Scaffold(
       appBar: AppBar(title: const Text('Contributions')),
       body: RefreshIndicator(
-        onRefresh: _load,
+        onRefresh: () async {
+          await _load();
+          Haptics.success();
+        },
         child: _items == null
-            ? const Center(child: CircularProgressIndicator())
-            : ListView(
+            ? ListView(
                 physics: const AlwaysScrollableScrollPhysics(),
-                padding: const EdgeInsets.all(16),
-                children: [
-                  if (_error.isNotEmpty)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 12),
-                      child:
-                          Text(_error, style: const TextStyle(color: Colors.red)),
-                    ),
-                  if (_items!.isEmpty && _error.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.only(top: 40),
-                      child: Center(
-                          child: Text('No contributions posted yet.')),
-                    ),
-                  ..._items!.map((c) => Card(
-                        child: ListTile(
-                          leading: Icon(
-                            c.amountKobo >= 0
-                                ? Icons.arrow_downward
-                                : Icons.arrow_upward,
-                            color: c.amountKobo >= 0 ? Colors.green : Colors.red,
+                padding: AppSpacing.page,
+                children: const [SkeletonList(count: 4)],
+              )
+            : _offline
+                ? ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    children: [
+                      SizedBox(
+                        height: MediaQuery.of(context).size.height * 0.6,
+                        child: StateView.offline(onRetry: _load),
+                      ),
+                    ],
+                  )
+                : _error.isNotEmpty
+                    ? ListView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        children: [
+                          SizedBox(
+                            height: MediaQuery.of(context).size.height * 0.6,
+                            child: StateView.error(
+                                body: 'We no fit load your contributions. '
+                                    'No worry — your records dey safe.',
+                                onRetry: _load),
                           ),
-                          title: Text(c.description),
-                          subtitle: Text(c.date),
-                          trailing: Text(
-                            formatNaira(c.amountKobo),
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              color: c.amountKobo >= 0
-                                  ? Colors.green.shade700
-                                  : Colors.red.shade700,
-                            ),
+                        ],
+                      )
+                    : _items!.isEmpty
+                        ? ListView(
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            children: const [
+                              SizedBox(
+                                height: 400,
+                                child: StateView.empty(
+                                  title: 'No contributions yet',
+                                  body: 'When your employer or you put money '
+                                      'for your RSA, e go show here.',
+                                ),
+                              ),
+                            ],
+                          )
+                        : ListView(
+                            physics: const AlwaysScrollableScrollPhysics(),
+                            padding: AppSpacing.page,
+                            children: [
+                              ..._items!.map((c) => Card(
+                                    child: ListTile(
+                                      leading: Icon(
+                                        c.amountKobo >= 0
+                                            ? Icons.arrow_downward
+                                            : Icons.arrow_upward,
+                                        color: c.amountKobo >= 0
+                                            ? AppColors.ok(context)
+                                            : Theme.of(context)
+                                                .colorScheme
+                                                .error,
+                                      ),
+                                      title: Text(c.description),
+                                      subtitle: Text(c.date),
+                                      trailing: Text(
+                                        formatNaira(c.amountKobo),
+                                        style: TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          color: c.amountKobo >= 0
+                                              ? AppColors.ok(context)
+                                              : Theme.of(context)
+                                                  .colorScheme
+                                                  .error,
+                                        ),
+                                      ),
+                                    ),
+                                  )),
+                            ],
                           ),
-                        ),
-                      )),
-                ],
-              ),
-      ),
+        ),
     );
   }
 }

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../api/client.dart';
+import '../theme.dart';
+import '../ux/haptics.dart';
 
 /// Claims screen: fast-track retirement claim checklist (straight-through
 /// processing at 100/100) plus benefit application submission
@@ -63,6 +65,7 @@ class _ClaimsScreenState extends State<ClaimsScreen> {
     try {
       final r = await widget.api.claimSubmit(
           widget.rsaId, benefitType, {'note': _note.text.trim()});
+      Haptics.success();
       setState(() => notice =
           'Application submitted${r['id'] != null ? ' — reference ${r['id']}' : ''}. '
           'Track progress in Support & complaints.');
@@ -117,10 +120,10 @@ class _ClaimsScreenState extends State<ClaimsScreen> {
               );
             }),
             if (pack!['stp'] == true)
-              const Card(
-                color: Colors.green,
-                child: Padding(
-                  padding: EdgeInsets.all(12),
+              Card(
+                color: AppColors.ok(context),
+                child: const Padding(
+                  padding: EdgeInsets.all(AppSpacing.x3),
                   child: Text(
                       'Complete — eligible for straight-through processing.',
                       style: TextStyle(color: Colors.white)),

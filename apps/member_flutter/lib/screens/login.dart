@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../api/client.dart';
 import '../session.dart';
+import '../ux/haptics.dart';
 
 /// Login screen — mirrors the member PWA flow: the member signs in with
 /// their RSA PIN (the member ID in this deployment) plus phone number; a
@@ -42,6 +43,7 @@ class _LoginScreenState extends State<LoginScreen> {
     });
     try {
       final bal = await widget.api.balance(pin);
+      Haptics.success();
       widget.onSession(Session(
         memberId: bal.memberId.isNotEmpty ? bal.memberId : pin,
         name: '',
@@ -101,6 +103,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     controller: _pin,
                     decoration: const InputDecoration(labelText: 'RSA PIN'),
                     textInputAction: TextInputAction.next,
+                    autofillHints: const [AutofillHints.username],
                   ),
                   const SizedBox(height: 12),
                   TextField(

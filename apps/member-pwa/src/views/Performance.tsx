@@ -3,6 +3,7 @@ import type { Api, FundPerf } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { SkeletonLines } from '../ui'
 
 interface Props { api: Api; session: Session; locale: Locale }
 
@@ -13,7 +14,7 @@ function fmtPct(bps?: number): { text: string; color: string } {
   const pct = bps / 100
   return {
     text: `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`,
-    color: pct > 0 ? '#3f6b4f' : pct < 0 ? '#a8503c' : 'var(--muted)',
+    color: pct > 0 ? 'var(--ok)' : pct < 0 ? 'var(--warn)' : 'var(--muted)',
   }
 }
 
@@ -42,16 +43,20 @@ export default function Performance({ api, locale }: Props) {
       try {
         const r = await api.fundPerformance()
         setPerf(Object.values(r.data.performance ?? {}))
-      } catch (e) { setErr(String(e)) } finally { setLoading(false) }
+      } catch { setErr(t(locale, 'state.error.body')) } finally { setLoading(false) }
     })()
   }, [api])
 
   return (
     <main className="view">
-      <h2>{t(locale, 'performance.title')}</h2>
+      <h2 className="page-title">{t(locale, 'performance.title')}</h2>
 
-      {loading && <p className="muted">{t(locale, 'common.loading')}</p>}
-      {err && <p className="err">{err}</p>}
+      {loading && (
+        <section className="card" aria-busy="true" aria-label={t(locale, 'common.loading')}>
+          <SkeletonLines lines={4} />
+        </section>
+      )}
+      {err && <p className="err" role="alert">{err}</p>}
       {!loading && perf.length === 0 && !err && <p className="muted">{t(locale, 'performance.empty')}</p>}
 
       {perf.map((p) => (

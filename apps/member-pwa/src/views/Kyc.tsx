@@ -138,7 +138,7 @@ export default function Kyc({ api, session, locale }: Props) {
       })
       await refreshEkyc(s.id)
       setStep(2)
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   async function submitIdentity(): Promise<void> {
@@ -154,7 +154,7 @@ export default function Kyc({ api, session, locale }: Props) {
       })
       await refreshEkyc(ekyc.id)
       setStep(3)
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   async function onSelfie(ev: React.ChangeEvent<HTMLInputElement>): Promise<void> {
@@ -172,7 +172,7 @@ export default function Kyc({ api, session, locale }: Props) {
       await api.ekycSubmitBiometric(ekyc.id, frames.map(stripPrefix))
       await refreshEkyc(ekyc.id)
       setStep(4)
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   const decide = useCallback(async (): Promise<void> => {
@@ -181,7 +181,7 @@ export default function Kyc({ api, session, locale }: Props) {
     try {
       const r = await api.ekycDecide(ekyc.id)
       setEkyc(r.data)
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }, [api, ekyc])
 
   useEffect(() => {
@@ -204,7 +204,7 @@ export default function Kyc({ api, session, locale }: Props) {
       setDocMsg(t(locale, 'kyc.docs.submitted'))
       setUpFile(null)
       await refreshDocs()
-    } catch (e) { setDocErr(String(e)) } finally { setDocBusy(false) }
+    } catch { setDocErr(t(locale, 'state.error.body')) } finally { setDocBusy(false) }
   }
 
   const unavailable = (ekyc?.risk_flags ?? []).some(
@@ -213,7 +213,7 @@ export default function Kyc({ api, session, locale }: Props) {
 
   return (
     <main className="view">
-      <h2>{t(locale, 'kyc.title')}</h2>
+      <h2 className="page-title">{t(locale, 'kyc.title')}</h2>
       <p className="muted">{t(locale, 'kyc.intro')}</p>
 
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>

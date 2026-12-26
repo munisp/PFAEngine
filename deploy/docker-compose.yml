@@ -324,6 +324,12 @@ services:
       # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
       # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
       DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
+      # Wave 24 — OPTIONAL Dapr sidecar (docs/DAPR.md): shares this
+      # service's network namespace; serves GET /dapr/subscribe +
+      # /dapr/events/* to consume notification-relevant topics. Unset to
+      # run without the sidecar (routes stay, simply never called).
+      DAPR_HTTP_PORT: "3500"
+      DAPR_APP_ID: notification
     ports: ["8089:8089"]
     depends_on:
       postgres:
@@ -492,6 +498,14 @@ services:
       # PERMIFY_MODE=enforce in .env opts into enforcement.
       PERMIFY_URL: http://permify:3476
       PERMIFY_MODE: ${PERMIFY_MODE:-shadow}
+      # Wave 24 — OPTIONAL Dapr sidecar (docs/DAPR.md): the
+      # member-svc-daprd container shares this service's network
+      # namespace (network_mode), so the sidecar is loopback. Unset
+      # DAPR_HTTP_PORT (and stop member-svc-daprd) to revert to the
+      # direct paths — internal/dapr is a Noop without it.
+      DAPR_HTTP_PORT: "3500"
+      DAPR_APP_ID: member-svc
+      DAPR_NOTIFICATION_APP_ID: notification
     ports: ["8096:8096"]
     depends_on:
       postgres:
@@ -792,6 +806,12 @@ services:
       # POSTGRES_APP_PASSWORD in .env (see .env.example); the dev default
       # matches the docs/RUNBOOK-DB.md bootstrap ALTER ROLE.
       DATABASE_URL: postgres://pfaengine_app:${POSTGRES_APP_PASSWORD:-pfaengine-app}@postgres:5432/pfaengine?sslmode=disable
+      # Wave 24 — OPTIONAL Dapr sidecar (docs/DAPR.md): the workflow
+      # activities' notification dispatch routes through worker-daprd →
+      # notification-daprd (service invocation, direct HTTP fallback).
+      DAPR_HTTP_PORT: "3500"
+      DAPR_APP_ID: worker
+      DAPR_NOTIFICATION_APP_ID: notification
     depends_on:
       temporal:
         condition: service_started
@@ -981,6 +1001,114 @@ services:
       <<: *app-healthcheck
     depends_on:
       member-svc:
+        condition: service_started
+
+  # ---- Wave 24: OPTIONAL Dapr sidecars (docs/DAPR.md) ----
+  # Documented self-hosted compose pattern (dapr.io docs): one daprd per
+  # app sharing the app's network namespace via
+  # `network_mode: service:<app>` — the sidecar is loopback-reachable
+  # from the app exactly like in a Kubernetes pod, so DAPR_HTTP_PORT
+  # points at 127.0.0.1 inside each app container. Every pair gets its
+  # own namespace, so both sidecars can use the same ports (3500/50001).
+  # The platform works unchanged with these services stopped: DAPR_*_PORT
+  # unset/invalid → internal/dapr NoopClient → direct paths stay primary.
+  #
+  # Placement service (required by self-hosted daprd for actor/placement
+  # tables; cheap even when unused).
+  placement:
+    image: daprio/placement:1.14.4
+    command: ["./placement", "--port", "50005"]
+    expose: ["50005"]
+
+  # Dev pub/sub broker for the pfaengine-pubsub component
+  # (deploy/dapr/components/pubsub-redis.yaml). Internal-only.
+  redis:
+    image: redis:7-alpine
+    expose: ["6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  member-svc-daprd:
+    image: daprio/daprd:1.14.4
+    command:
+      - ./daprd
+      - --app-id=member-svc
+      - --app-port=8096
+      - --dapr-http-port=3500
+      - --dapr-grpc-port=50001
+      - --dapr-internal-grpc-port=50002
+      - --metrics-port=9090
+      - --placement-host-address=placement:50005
+      - --resources-path=/components
+      - --config=/configuration/config.yaml
+      - --log-level=warn
+    volumes:
+      - ./dapr/components:/components:ro
+      - ./dapr:/configuration:ro
+    # Shares member-svc's network namespace: the app reaches its sidecar
+    # at 127.0.0.1:3500 (DAPR_HTTP_PORT=3500 set on member-svc).
+    network_mode: service:member-svc
+    depends_on:
+      member-svc:
+        condition: service_started
+      placement:
+        condition: service_started
+      redis:
+        condition: service_started
+
+  notification-daprd:
+    image: daprio/daprd:1.14.4
+    command:
+      - ./daprd
+      - --app-id=notification
+      - --app-port=8089
+      - --dapr-http-port=3500
+      - --dapr-grpc-port=50001
+      - --dapr-internal-grpc-port=50002
+      - --metrics-port=9090
+      - --placement-host-address=placement:50005
+      - --resources-path=/components
+      - --config=/configuration/config.yaml
+      - --log-level=warn
+    volumes:
+      - ./dapr/components:/components:ro
+      - ./dapr:/configuration:ro
+    network_mode: service:notification
+    depends_on:
+      notification:
+        condition: service_started
+      placement:
+        condition: service_started
+      redis:
+        condition: service_started
+
+  # Worker sidecar: the Temporal activities' notification dispatch
+  # (internal/workflow Activities.notify) is the member-svc→notification
+  # service-invocation call site — it needs a caller-side sidecar.
+  worker-daprd:
+    image: daprio/daprd:1.14.4
+    command:
+      - ./daprd
+      - --app-id=worker
+      - --dapr-http-port=3500
+      - --dapr-grpc-port=50001
+      - --dapr-internal-grpc-port=50002
+      - --metrics-port=9090
+      - --placement-host-address=placement:50005
+      - --resources-path=/components
+      - --config=/configuration/config.yaml
+      - --log-level=warn
+    volumes:
+      - ./dapr/components:/components:ro
+      - ./dapr:/configuration:ro
+    network_mode: service:worker
+    depends_on:
+      worker:
+        condition: service_started
+      placement:
         condition: service_started
 
 volumes:

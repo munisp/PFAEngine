@@ -11,6 +11,10 @@ dependencies:
   http: ^1.2.0
   flutter_secure_storage: ^9.2.2
   qr_flutter: ^4.1.0     # QR-verifiable statements (FR-501)
+  # Biometric app lock (§security UX). Only lib/security/local_auth_gate.dart
+  # imports this; the app depends on the abstract BioGate in
+  # lib/security/bio_gate.dart. CI must run `flutter pub get` to resolve it.
+  local_auth: ^2.3.0
 dev_dependencies:
   flutter_lints: ^6.0.0
   flutter_test:

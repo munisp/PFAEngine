@@ -37,12 +37,12 @@ export default function Home({ api, session, locale }: Props) {
       })
       setAmount(''); setLender('')
       refresh()
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   return (
     <main className="view">
-      <h2>{t(locale, 'home.title')}</h2>
+      <h2 className="page-title">{t(locale, 'home.title')}</h2>
       <section className="card">
         <p>{t(locale, 'home.blurb')}</p>
         <label>{t(locale, 'home.balance')}
@@ -59,11 +59,15 @@ export default function Home({ api, session, locale }: Props) {
           <input type="checkbox" checked={employed} onChange={(e) => setEmployed(e.target.checked)} />
           {t(locale, 'home.employed')}
         </label>
-        <button type="button" disabled={busy} onClick={() => void apply()}>{t(locale, 'home.apply_cta')}</button>
+        <button type="button" className="primary" disabled={busy} onClick={() => void apply()}>
+          {busy ? t(locale, 'common.loading') : t(locale, 'home.apply_cta')}
+        </button>
       </section>
-      {apps.length > 0 && (
-        <section className="card">
-          <h3>{t(locale, 'home.applications')}</h3>
+      <section className="card">
+        <h3>{t(locale, 'home.applications')}</h3>
+        {apps.length === 0 ? (
+          <p className="muted">{t(locale, 'home.empty')}</p>
+        ) : (
           <ul>
             {apps.map((a) => (
               <li key={a.id}>
@@ -72,9 +76,9 @@ export default function Home({ api, session, locale }: Props) {
               </li>
             ))}
           </ul>
-        </section>
-      )}
-      {err && <p className="error">{err}</p>}
+        )}
+      </section>
+      {err && <p className="error" role="alert">{err}</p>}
     </main>
   )
 }

@@ -3,6 +3,7 @@ import type { Api, GlidepathMember, GlidepathSwitch } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { SkeletonLines } from '../ui'
 
 interface Props { api: Api; session: Session; locale: Locale }
 
@@ -16,11 +17,13 @@ export default function Funds({ api, session, locale }: Props) {
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   const [missing, setMissing] = useState(false)
+  const [loading, setLoading] = useState(true)
 
   useEffect(() => {
     api.glidepathGet(session.memberId)
       .then((r) => { setMember(r.data.member); setSwitches(r.data.switches ?? []) })
       .catch(() => setMissing(true))
+      .finally(() => setLoading(false))
   }, [api, session.memberId])
 
   async function register(): Promise<void> {
@@ -30,7 +33,7 @@ export default function Funds({ api, session, locale }: Props) {
         member_id: session.memberId, age_years: Number(age), retired: false, aggressive: false,
       })
       setMember(r.data); setMissing(false)
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   async function elect(fund: string): Promise<void> {
@@ -39,19 +42,26 @@ export default function Funds({ api, session, locale }: Props) {
       await api.glidepathElect({ member_id: session.memberId, fund })
       const r = await api.glidepathGet(session.memberId)
       setMember(r.data.member); setSwitches(r.data.switches ?? [])
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   return (
     <main className="view">
-      <h2>{t(locale, 'funds.title')}</h2>
-      {missing && (
+      <h2 className="page-title">{t(locale, 'funds.title')}</h2>
+      {loading && (
+        <section className="card" aria-busy="true" aria-label={t(locale, 'common.loading')}>
+          <SkeletonLines lines={2} />
+        </section>
+      )}
+      {!loading && missing && (
         <section className="card">
           <p>{t(locale, 'funds.register_blurb')}</p>
           <label>{t(locale, 'funds.age')}
             <input inputMode="numeric" value={age} onChange={(e) => setAge(e.target.value)} />
           </label>
-          <button type="button" disabled={busy} onClick={() => void register()}>{t(locale, 'funds.register_cta')}</button>
+          <button type="button" className="primary" disabled={busy} onClick={() => void register()}>
+            {busy ? t(locale, 'common.loading') : t(locale, 'funds.register_cta')}
+          </button>
         </section>
       )}
       {member && (
@@ -60,7 +70,8 @@ export default function Funds({ api, session, locale }: Props) {
           <div className="fund-picker" role="group" aria-label="Fund election">
             {FUNDS.map((f) => (
               <button key={f} type="button" disabled={busy || f === member.fund}
-                className={f === member.fund ? 'active' : ''}
+                className={f === member.fund ? 'chip active' : 'chip'}
+                aria-pressed={f === member.fund}
                 onClick={() => void elect(f)}>
                 {t(locale, `funds.fund_${f}`)}
               </button>
@@ -79,7 +90,7 @@ export default function Funds({ api, session, locale }: Props) {
           </ul>
         </section>
       )}
-      {err && <p className="error">{err}</p>}
+      {err && <p className="error" role="alert">{err}</p>}
     </main>
   )
 }

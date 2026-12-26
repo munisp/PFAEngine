@@ -1,0 +1,65 @@
+# Dapr resiliency policy "pfadefault" (Wave 24, docs/DAPR.md).
+#
+# One named policy for the platform's sidecar traffic. Deliberately
+# CONSERVATIVE: Dapr retries sit in FRONT of the application's own
+# fail-soft fallback (internal/dapr → direct HTTP), so retries here must
+# be short and bounded — they paper over sidecar-mid-boot blips, never
+# paper over a dead dependency.
+apiVersion: dapr.io/v1alpha1
+kind: Resiliency
+metadata:
+  name: pfadefault
+  namespace: pfaengine
+spec:
+  policies:
+    timeouts:
+      # Money-path bound: never let a sidecar call hang longer than the
+      # platform's own 2s client default (internal/dapr defaultTimeout).
+      pfaShort: 2s
+      # Pub/sub deliveries may do templated vendor sends (Termii/Meta);
+      # give the app handler room, bounded.
+      pfaPublish: 10s
+    retries:
+      # 3 attempts, exponential backoff, max interval 1s. After that the
+      # sidecar surfaces the error and internal/dapr's caller falls back
+      # to the direct path (Invoke) or logs-and-continues (Publish).
+      pfaRetry:
+        policy: exponential
+        maxRetries: 3
+        maxInterval: 1s
+        initialInterval: 50ms
+    circuitBreakers:
+      # Trip after 3 consecutive failures for 10s so a dead sidecar /
+      # broker is not hot-looped; half-open probes recover automatically.
+      pfaCB:
+        maxRequests: 1
+        interval: 10s
+        timeout: 30s
+        trip: consecutiveFailures > 3
+  targets:
+    apps:
+      member-svc:
+        timeout: pfaShort
+        retry: pfaRetry
+        circuitBreaker: pfaCB
+      benefit:
+        timeout: pfaShort
+        retry: pfaRetry
+        circuitBreaker: pfaCB
+      notification:
+        timeout: pfaShort
+        retry: pfaRetry
+        circuitBreaker: pfaCB
+      worker:
+        timeout: pfaShort
+        retry: pfaRetry
+        circuitBreaker: pfaCB
+    components:
+      pfaengine-pubsub:
+        outbound:
+          timeout: pfaPublish
+          retry: pfaRetry
+          circuitBreaker: pfaCB
+        inbound:
+          timeout: pfaPublish
+          retry: pfaRetry

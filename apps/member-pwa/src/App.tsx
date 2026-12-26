@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Api } from './api'
 import type { Locale } from './i18n'
 import { LOCALES, t } from './i18n'
+import InstallPrompt from './install'
 import type { Session } from './session'
 import { clearSession, loadSession, saveSession } from './session'
 import { applyTheme, DEFAULT_THEME, loadTheme } from './theme'
@@ -93,7 +94,7 @@ export default function App() {
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <strong>{t(locale, 'app.title')}</strong>
+          <h1 className="brand-title">{t(locale, 'app.title')}</h1>
           <span>{session ? session.tenantId : 'PFAEngine'}</span>
         </div>
         <div className="locale-switch" role="group" aria-label="Language">
@@ -113,6 +114,10 @@ export default function App() {
         <Login locale={locale} onSession={onSession} />
       ) : (
         <>
+          <InstallPrompt locale={locale} />
+          {/* key remounts the stage per view — the enter animation is the
+              page transition; reduced-motion collapses it to instant. */}
+          <div className="stage view-enter" key={view}>
           {view === 'dashboard' && <Dashboard api={api} session={session} locale={locale} onNavigate={(v) => setView(v as View)} />}
           {view === 'project' && <Project api={api} session={session} locale={locale} />}
           {view === 'topup' && <TopUp api={api} session={session} locale={locale} />}
@@ -133,7 +138,7 @@ export default function App() {
           {view === 'performance' && <Performance api={api} session={session} locale={locale} />}
           {view === 'more' && (
             <main className="view">
-              <h2>{t(locale, 'nav.more')}</h2>
+              <h2 className="page-title">{t(locale, 'nav.more')}</h2>
               <section className="card">
                 <ul className="lesson-list">
                   {moreItems.map((m) => (
@@ -147,24 +152,29 @@ export default function App() {
               </section>
             </main>
           )}
-          <button className="ghost" type="button" onClick={signOut}>
+          </div>
+          <button className="ghost sign-out" type="button" onClick={signOut}>
             {t(locale, 'session.sign_out')}
           </button>
         </>
       )}
       {session && (
         <footer className="navbar">
-          <nav>
-            {navItems.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className={item.id === view || (item.id === 'more' && moreItems.some((m) => m.id === view)) ? 'active' : ''}
-                onClick={() => setView(item.id)}
-              >
-                {t(locale, item.key)}
-              </button>
-            ))}
+          <nav aria-label={t(locale, 'nav.more')}>
+            {navItems.map((item) => {
+              const active = item.id === view || (item.id === 'more' && moreItems.some((m) => m.id === view))
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={active ? 'active' : ''}
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => setView(item.id)}
+                >
+                  {t(locale, item.key)}
+                </button>
+              )
+            })}
           </nav>
         </footer>
       )}

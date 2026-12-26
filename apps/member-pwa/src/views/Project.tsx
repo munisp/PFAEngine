@@ -4,6 +4,7 @@ import type { Api, RetirementProjection } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { Skeleton } from '../ui'
 
 interface Props { api: Api; session: Session; locale: Locale }
 
@@ -40,7 +41,7 @@ export default function Project({ api, session, locale }: Props) {
 
   return (
     <main className="view">
-      <h2>{t(locale, 'project.title')}</h2>
+      <h2 className="page-title">{t(locale, 'project.title')}</h2>
 
       <section className="card">
         <h3>{t(locale, 'project.monthly')}</h3>
@@ -84,8 +85,13 @@ export default function Project({ api, session, locale }: Props) {
         </div>
       </section>
 
-      {err && <p className="banner">{err}</p>}
-      {busy && <p className="muted">{t(locale, 'common.loading')}</p>}
+      {err && <p className="banner" role="alert">{err}</p>}
+      {busy && !result && (
+        <section className="card balance-card" aria-busy="true" aria-label={t(locale, 'common.loading')}>
+          <Skeleton className="skel-line short" />
+          <Skeleton className="skel-amount" />
+        </section>
+      )}
 
       {result && !busy && (
         <section className="card balance-card" aria-live="polite">

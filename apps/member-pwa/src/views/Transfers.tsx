@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react'
+import { readSnapshot, writeSnapshot } from '../api'
 import type { Api, TransferTracking } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { EmptyState, SkeletonLines, haptic } from '../ui'
 
 interface Props { api: Api; session: Session; locale: Locale }
 
 const cacheKey = (memberId: string) => `pfa.transfer.${memberId}`;
+const snapshotKey = (memberId: string, transferId: string) =>
+  `pfa.transfer.tracking.${memberId}.${transferId}`;
 
 // Transfers: milestone timeline for an RSA transfer (GET /transfers/{id}/
 // tracking) with the current quarter and an ETD countdown. The last
@@ -22,14 +26,20 @@ export default function Transfers({ api, session, locale }: Props) {
 
   async function load(id: string): Promise<void> {
     if (!id) return
+    // Stale-while-revalidate: paint the last snapshot instantly, then
+    // revalidate against the service. On failure keep the snapshot.
+    const snap = readSnapshot<TransferTracking>(snapshotKey(session.memberId, id))
+    if (snap) setTracking(snap)
     setBusy(true); setErr('')
     try {
       const r = await api.transferTracking(id)
       setTracking(r.data)
+      writeSnapshot(snapshotKey(session.memberId, id), r.data)
+      haptic(10)
       localStorage.setItem(cacheKey(session.memberId), id)
     } catch {
+      if (!snap) setTracking(null)
       setErr(t(locale, 'transfers.not_found'))
-      setTracking(null)
     } finally { setBusy(false) }
   }
 
@@ -44,8 +54,8 @@ export default function Transfers({ api, session, locale }: Props) {
     : null
 
   return (
-    <main className="view">
-      <h2>{t(locale, 'transfers.title')}</h2>
+    <main className="view" aria-busy={busy && !tracking}>
+      <h2 className="page-title">{t(locale, 'transfers.title')}</h2>
 
       <section className="card">
         <label>
@@ -59,8 +69,25 @@ export default function Transfers({ api, session, locale }: Props) {
         <button type="button" className="primary" disabled={busy || !transferId} onClick={() => void load(transferId)}>
           {busy ? t(locale, 'common.loading') : t(locale, 'transfers.track_cta')}
         </button>
-        {err && <p className="banner">{err}</p>}
+        {err && <p className="banner" role="alert">{err}</p>}
       </section>
+
+      {busy && !tracking && (
+        <section className="card" aria-hidden="true">
+          <SkeletonLines lines={4} />
+        </section>
+      )}
+
+      {!busy && !tracking && !err && (
+        <section className="card">
+          <EmptyState
+            locale={locale}
+            icon="⇄"
+            title={t(locale, 'transfers.title')}
+            body={t(locale, 'transfers.idle')}
+          />
+        </section>
+      )}
 
       {tracking && (
         <section className="card" aria-live="polite">

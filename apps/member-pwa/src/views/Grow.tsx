@@ -38,7 +38,7 @@ export default function Grow({ api, session, locale, onNavigate }: Props) {
         replacement_bps: 5000,  // target 50% income replacement
       })
       setProjection(r.data)
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   async function enrolEscalation(): Promise<void> {
@@ -48,7 +48,7 @@ export default function Grow({ api, session, locale, onNavigate }: Props) {
         member_id: session.memberId, base_rate_bps: 1800, step_bps: 100, max_bps: 2500,
       })
       setRule(r.data)
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   async function optOut(): Promise<void> {
@@ -56,7 +56,7 @@ export default function Grow({ api, session, locale, onNavigate }: Props) {
     try {
       await api.escalationOptOut({ member_id: session.memberId, reason: 'member request' })
       setRule(rule ? { ...rule, opted_out: true } : null)
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   async function openRoundup(): Promise<void> {
@@ -66,12 +66,12 @@ export default function Grow({ api, session, locale, onNavigate }: Props) {
         member_id: session.memberId, step_kobo: 10000, monthly_cap_kobo: 500000,
       })
       setWallet(r.data)
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   return (
     <main className="view">
-      <h2>{t(locale, 'grow.title')}</h2>
+      <h2 className="page-title">{t(locale, 'grow.title')}</h2>
 
       {onNavigate && (
         <section className="card">
@@ -97,8 +97,8 @@ export default function Grow({ api, session, locale, onNavigate }: Props) {
         <label>{t(locale, 'grow.salary')}
           <input inputMode="numeric" value={salary} onChange={(e) => setSalary(e.target.value)} />
         </label>
-        <button type="button" disabled={busy} onClick={() => void project()}>
-          {t(locale, 'grow.project_cta')}
+        <button type="button" className="primary" disabled={busy} onClick={() => void project()}>
+          {busy ? t(locale, 'common.loading') : t(locale, 'grow.project_cta')}
         </button>
         {projection && (
           <div className="result">
@@ -124,7 +124,7 @@ export default function Grow({ api, session, locale, onNavigate }: Props) {
         ) : (
           <>
             <p>{t(locale, 'grow.escalation_blurb')}</p>
-            <button type="button" disabled={busy} onClick={() => void enrolEscalation()}>{t(locale, 'grow.escalation_cta')}</button>
+            <button type="button" className="secondary" disabled={busy} onClick={() => void enrolEscalation()}>{t(locale, 'grow.escalation_cta')}</button>
           </>
         )}
       </section>
@@ -136,12 +136,12 @@ export default function Grow({ api, session, locale, onNavigate }: Props) {
         ) : (
           <>
             <p>{t(locale, 'grow.roundup_blurb')}</p>
-            <button type="button" disabled={busy} onClick={() => void openRoundup()}>{t(locale, 'grow.roundup_cta')}</button>
+            <button type="button" className="secondary" disabled={busy} onClick={() => void openRoundup()}>{t(locale, 'grow.roundup_cta')}</button>
           </>
         )}
       </section>
 
-      {err && <p className="error">{err}</p>}
+      {err && <p className="error" role="alert">{err}</p>}
     </main>
   )
 }

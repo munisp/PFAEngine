@@ -39,7 +39,7 @@ export default function Support({ api, session, locale }: Props) {
       )
       setSubject(''); setDescription('')
       await refresh()
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setBusy(false) }
   }
 
   async function rate(caseId: string, score: number): Promise<void> {
@@ -47,12 +47,12 @@ export default function Support({ api, session, locale }: Props) {
     try {
       await api.rateCase(caseId, score)
       await refresh()
-    } catch (e) { setErr(String(e)) }
+    } catch { setErr(t(locale, 'state.error.body')) }
   }
 
   return (
     <main className="view">
-      <h2>{t(locale, 'support.title')}</h2>
+      <h2 className="page-title">{t(locale, 'support.title')}</h2>
 
       <section className="card">
         <h3>{t(locale, 'support.raise')}</h3>
@@ -72,11 +72,11 @@ export default function Support({ api, session, locale }: Props) {
           {t(locale, 'support.description')}
           <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} />
         </label>
-        <button type="button" onClick={() => void raise()} disabled={busy || !subject.trim()}>
-          {t(locale, 'support.submit')}
+        <button type="button" className="primary" onClick={() => void raise()} disabled={busy || !subject.trim()}>
+          {busy ? t(locale, 'common.loading') : t(locale, 'support.submit')}
         </button>
-        {msg && <p className="ok">{msg}</p>}
-        {err && <p className="err">{err}</p>}
+        {msg && <p className="ok" role="status">{msg}</p>}
+        {err && <p className="err" role="alert">{err}</p>}
       </section>
 
       <section className="card">
@@ -93,7 +93,7 @@ export default function Support({ api, session, locale }: Props) {
                 </div>
                 <span style={{
                   alignSelf: 'center', fontSize: 12, padding: '2px 8px', borderRadius: 10,
-                  background: c.status === 'RESOLVED' || c.status === 'CLOSED' ? '#f0fdf4' : c.sla_breached ? '#fef2f2' : '#eef2ff',
+                  background: c.status === 'RESOLVED' || c.status === 'CLOSED' ? 'var(--ok-soft)' : c.sla_breached ? 'var(--warn-soft)' : 'var(--accent-soft)',
                 }}>
                   {c.status}{c.sla_breached && c.status !== 'RESOLVED' && c.status !== 'CLOSED' ? ' ⚠' : ''}
                 </span>

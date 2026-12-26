@@ -3,6 +3,7 @@ import type { Api, Beneficiary, Nomination } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { SkeletonLines, haptic } from '../ui'
 
 interface Props { api: Api; session: Session; locale: Locale }
 
@@ -25,9 +26,13 @@ export default function Family({ api, session, locale }: Props) {
   const [err, setErr] = useState('')
   const [ok, setOk] = useState('')
   const [busy, setBusy] = useState(false)
+  const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    api.successionGet(session.memberId).then((r) => setNomination(r.data)).catch(() => {})
+    api.successionGet(session.memberId)
+      .then((r) => setNomination(r.data))
+      .catch(() => {})
+      .finally(() => setLoading(false))
   }, [api, session.memberId])
 
   const total = rows.reduce((s, r) => s + (r.share_bps || 0), 0)
@@ -42,12 +47,20 @@ export default function Family({ api, session, locale }: Props) {
       const r = await api.successionNominate({ member_id: session.memberId, beneficiaries: rows })
       setNomination(r.data)
       setOk(t(locale, 'family.saved'))
-    } catch (e) { setErr(String(e)) } finally { setBusy(false) }
+      haptic([10, 40, 10])
+    } catch {
+      setErr(t(locale, 'state.error.body'))
+    } finally { setBusy(false) }
   }
 
   return (
-    <main className="view">
-      <h2>{t(locale, 'family.title')}</h2>
+    <main className="view" aria-busy={loading}>
+      <h2 className="page-title">{t(locale, 'family.title')}</h2>
+      {loading && (
+        <section className="card" aria-hidden="true">
+          <SkeletonLines lines={3} />
+        </section>
+      )}
       {nomination && isStale(nomination) && (
         <p className="banner" role="alert">{t(locale, 'family.stale_nudge')}</p>
       )}
@@ -81,13 +94,13 @@ export default function Family({ api, session, locale }: Props) {
           <button type="button" className="ghost" onClick={() => setRows([...rows, { ...empty, share_bps: 0 }])}>
             {t(locale, 'family.add')}
           </button>
-          <button type="button" disabled={busy || total !== 10000} onClick={() => void save()}>
+          <button type="button" className="primary" disabled={busy || total !== 10000} onClick={() => void save()}>
             {t(locale, 'family.save')}
           </button>
         </div>
       </section>
-      {ok && <p className="ok">{ok}</p>}
-      {err && <p className="error">{err}</p>}
+      {ok && <p className="ok" role="status">{ok}</p>}
+      {err && <p className="error" role="alert">{err}</p>}
     </main>
   )
 }

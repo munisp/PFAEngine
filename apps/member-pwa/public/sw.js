@@ -7,7 +7,7 @@
  *     Cache hits are tagged with X-Pwa-Cache: hit so the app can show the
  *     offline indicator.
  */
-const VERSION = 'member-pwa-v1'
+const VERSION = 'member-pwa-v2'
 const STATIC_CACHE = VERSION + '-static'
 const API_CACHE = VERSION + '-api'
 const PRECACHE = [

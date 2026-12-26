@@ -35,6 +35,7 @@ import (
 	"github.com/munisp/pfaengine/internal/contribution"
 	"github.com/munisp/pfaengine/internal/crm"
 	// --- Wave 13 Track C: NDPA + VAPT ---
+	"github.com/munisp/pfaengine/internal/dapr"
 	"github.com/munisp/pfaengine/internal/dataprotection"
 	// --- end Wave 13 Track C ---
 	"github.com/munisp/pfaengine/internal/diaspora"
@@ -987,6 +988,16 @@ func main() {
 		} else {
 			log.Printf("member-svc: event backbone: in-process bus (set KAFKA_BROKERS for Kafka)")
 		}
+		// Wave 24 (Dapr, optional sidecar): add the Dapr pub/sub sink
+		// alongside the active backbone. Same fail-soft contract as the
+		// Kafka BusAdapter — publish failures log-and-continue, money
+		// paths never block on the sidecar. The in-process bridge keeps
+		// the pre-fanout bus so subscribeEvents still recognises it.
+		bridgeBus := bus
+		if dcfg := dapr.ConfigFromEnv(); dcfg.Enabled() {
+			bus = events.Fanout{bus, dapr.NewBusAdapter(dapr.NewClient(dcfg), "")}
+			log.Printf("member-svc: dapr pub/sub sink added (pubsub=%s via 127.0.0.1:%d)", dapr.DefaultPubsub, dcfg.HTTPPort)
+		}
 		d.ledger.SetBus(bus)
 		d.recon.SetBus(bus)
 		d.retirees.SetBus(bus)
@@ -1000,7 +1011,7 @@ func main() {
 		// activation (FR-520 bridge; see onboarding.go). In-process when
 		// the bus is *events.Bus; under Kafka the consumers above deliver
 		// the same handler.
-		d.subscribeEvents(bus)
+		d.subscribeEvents(bridgeBus)
 	}
 	if snapRepo != nil {
 		d.docslib.AttachSink(snapRepo)

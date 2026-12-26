@@ -5,6 +5,7 @@ import type { Api, StatementPayload } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { SkeletonLines } from '../ui'
 
 interface Props {
   api: Api;
@@ -67,13 +68,19 @@ export default function Statement({ api, session, locale }: Props) {
     }
   }
 
-  if (error && !stmt) return <div className="banner">{error}</div>
-  if (!stmt) return <p className="muted">{t(locale, 'common.loading')}</p>
+  if (error && !stmt) return <div className="banner" role="alert">{error}</div>
+  if (!stmt) {
+    return (
+      <div className="card" aria-busy="true" aria-label={t(locale, 'common.loading')}>
+        <SkeletonLines lines={4} />
+      </div>
+    )
+  }
 
   return (
     <>
       <div className="card">
-        <h1>{t(locale, 'statement')}</h1>
+        <h2 className="page-title">{t(locale, 'statement')}</h2>
         <p className="muted">{stmt.member_name} · {stmt.rsa_pin}</p>
         <p><span className="muted">{t(locale, 'statement.period')}:</span> {stmt.period}</p>
         <p>

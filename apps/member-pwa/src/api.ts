@@ -85,6 +85,31 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * Snapshot layer for read views (stale-while-revalidate). The service
+ * worker already caches /api GETs in CacheStorage; these helpers persist
+ * the last successful *parsed* payload in localStorage so a view can paint
+ * last-known data instantly and revalidate in the background. Keys must be
+ * member-scoped (e.g. `pfa.transfer.tracking.${memberId}`). All failures
+ * are silent — snapshots are a nicety, never a source of truth.
+ */
+export function readSnapshot<T>(key: string): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeSnapshot<T>(key: string, data: T): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(data));
+  } catch {
+    // storage full / unavailable — non-fatal
+  }
+}
+
 export class Api {
   base: string;
   tenantId: string;

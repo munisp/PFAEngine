@@ -71,4 +71,30 @@ describe('Dashboard one retirement view', () => {
     await waitFor(() => expect(screen.getByText('₦1.00')).toBeTruthy())
     expect(screen.queryByText('All My Pension Money')).toBeNull()
   })
+
+  it('shows a skeleton (not a spinner) while the balance is loading', () => {
+    const never = () => new Promise<never>(() => {})
+    const api = {
+      balance: vi.fn(never),
+      statement: vi.fn(never),
+      retirementView: vi.fn(never),
+      fcyBalance: vi.fn(never),
+    } as unknown as Api
+    const { container } = render(<Dashboard api={api} session={session} locale="en" />)
+    expect(container.querySelector('.skel-amount')).toBeTruthy()
+    expect(screen.getByRole('main').getAttribute('aria-busy')).toBe('true')
+  })
+
+  it('offers a designed error state with retry when everything fails', async () => {
+    const api = {
+      balance: vi.fn(async () => { throw new Error('down') }),
+      statement: vi.fn(),
+      retirementView: vi.fn(),
+      fcyBalance: vi.fn(),
+    } as unknown as Api
+    render(<Dashboard api={api} session={session} locale="en" />)
+    await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy())
+    expect(screen.getByText('Something didn’t work')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy()
+  })
 })

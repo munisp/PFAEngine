@@ -3,6 +3,7 @@ import type { Api, Article, Disclosure } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { SkeletonLines } from '../ui'
 
 interface Props { api: Api; session: Session; locale: Locale }
 
@@ -24,7 +25,7 @@ export default function News({ api, locale }: Props) {
       const r = await api.newsFeed(cat || undefined)
       const list = r.data.articles ?? []
       setArticles([...list].sort((a, b) => Number(b.pinned) - Number(a.pinned)))
-    } catch (e) { setErr(String(e)) } finally { setLoading(false) }
+    } catch { setErr(t(locale, 'state.error.body')) } finally { setLoading(false) }
   }, [api, cat])
 
   useEffect(() => { void refresh() }, [refresh])
@@ -40,7 +41,7 @@ export default function News({ api, locale }: Props) {
 
   return (
     <main className="view">
-      <h2>{t(locale, 'news.title')}</h2>
+      <h2 className="page-title">{t(locale, 'news.title')}</h2>
 
       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
         {['', ...CATEGORIES].map((c) => (
@@ -60,9 +61,9 @@ export default function News({ api, locale }: Props) {
         ))}
       </div>
 
-      <section className="card">
-        {loading && <p className="muted">{t(locale, 'common.loading')}</p>}
-        {err && <p className="err">{err}</p>}
+      <section className="card" aria-busy={loading}>
+        {loading && <SkeletonLines lines={4} />}
+        {err && <p className="err" role="alert">{err}</p>}
         <ul className="lesson-list">
           {!loading && articles.map((a) => (
             <li key={a.id}>

@@ -3,6 +3,7 @@ import type { Api } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
+import { Celebrate, haptic } from '../ui'
 
 interface Props {
   api: Api;
@@ -66,6 +67,7 @@ export default function Alive({ api, session, locale }: Props) {
   function capture(): void {
     const video = videoRef.current
     if (!video) return
+    haptic(15) // shutter feel
     const canvas = document.createElement('canvas')
     canvas.width = video.videoWidth || 640
     canvas.height = video.videoHeight || 480
@@ -94,6 +96,7 @@ export default function Alive({ api, session, locale }: Props) {
         consent: true,
       })
       setStage('success')
+      haptic([10, 40, 10])
     } catch {
       // Stub endpoint not live yet (or offline): queue and report scheduled.
       enqueue(session.memberId, image)
@@ -105,10 +108,15 @@ export default function Alive({ api, session, locale }: Props) {
 
   if (stage === 'success' || stage === 'scheduled') {
     return (
-      <div className={`card`}>
-        <h1>{t(locale, 'i_am_alive')}</h1>
+      <div className="card">
+        <h2 className="page-title">{t(locale, 'i_am_alive')}</h2>
         {image && <div className="video-wrap"><img src={image} alt="" /></div>}
-        <div className={`banner ${stage === 'success' ? 'ok' : ''}`}>
+        {stage === 'success' && (
+          <Celebrate>
+            <span className="celebrate-badge">✓</span>
+          </Celebrate>
+        )}
+        <div className={`banner ${stage === 'success' ? 'ok' : ''}`} role="status">
           {t(locale, stage === 'success' ? 'i_am_alive.success' : 'i_am_alive.scheduled')}
         </div>
         <button className="secondary" type="button" onClick={() => { setImage(''); setStage('ready') }}>
@@ -120,13 +128,13 @@ export default function Alive({ api, session, locale }: Props) {
 
   return (
     <div className="card">
-      <h1>{t(locale, 'i_am_alive')}</h1>
+      <h2 className="page-title">{t(locale, 'i_am_alive')}</h2>
       <p className="muted">{t(locale, 'i_am_alive.intro')}</p>
       {stage === 'camera' && (
-        <div className="video-wrap"><video ref={videoRef} playsInline muted /></div>
+        <div className="video-wrap"><video ref={videoRef} playsInline muted aria-label={t(locale, 'i_am_alive.capture')} /></div>
       )}
       {stage === 'preview' && image && (
-        <div className="video-wrap"><img src={image} alt="" /></div>
+        <div className="video-wrap"><img src={image} alt={t(locale, 'i_am_alive.capture')} /></div>
       )}
       {stage === 'ready' && (
         <button className="primary" type="button" onClick={() => void openCamera()}>
