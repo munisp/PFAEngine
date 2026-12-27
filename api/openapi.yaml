@@ -1203,9 +1203,15 @@ paths:
         '409': { description: Wrong claim state }
   /v1/geo/branches/nearest:
     get:
-      summary: "Geo: nearest branches by lat/lng (PostGIS KNN, haversine fallback)"
+      summary: "Geo: nearest branches by lat/lng (PostGIS KNN, haversine fallback). Each result is {branch, distance_km, distance_source}; distance_source is \"osrm\" when the routing table service (ROUTING_URL) supplied road distances, else \"haversine\" (great-circle, in-memory or PostGIS spheroid). Outside-Nigeria queries are soft-flagged via the X-Geo-Outside-Nigeria response header"
       tags: [Geo]
-      responses: { '200': { description: OK } }
+      parameters:
+        - { name: lat, in: query, required: true, schema: { type: number, example: 6.4541 } }
+        - { name: lng, in: query, required: true, schema: { type: number, example: 3.3947 } }
+        - { name: k, in: query, schema: { type: integer, example: 5, description: "default 5, max 50" } }
+      responses:
+        '200': { description: "[]BranchDistance ascending by distance_km" }
+        '400': { description: "Invalid lat/lng (|lat|>90, |lng|>180) or non-integer k" }
   /v1/geo/coverage:
     get:
       summary: "Geo: branch coverage per state"
@@ -1333,6 +1339,16 @@ paths:
       summary: Available appointment slots for a date
       tags: [Regulatory]
       responses: { '200': { description: OK } }
+  /v1/branches/{id}/geocode:
+    post:
+      summary: "Geocoding seam (staff): resolve one un-geocoded branch's coordinates via the Nominatim-compatible client (GEOCODE_URL); advisory — used by scripts/geocode-backfill.sh"
+      tags: [Geo]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200': { description: "{branch, geocoded} — geocoded=false when coords already present or the lookup soft-failed" }
+        '404': { description: Branch not found }
+        '503': { description: Geocoding client not configured (GEOCODE_URL unset) }
   /v1/appointments:
     post:
       summary: Book a branch appointment

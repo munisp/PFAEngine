@@ -1,0 +1,363 @@
+
+==================================================================
+## 0. ENVIRONMENT
+==================================================================
+Sat Dec 26 23:47:54 UTC 2026
+Python 3.12.12
+duckdb 1.4.3 | pyarrow 26.0.1 | psycopg2 2.9.13 (dt dec pq3 ext lo64)
+PostgreSQL 15.18 (Debian 15.18-0+deb12u1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit
+-rw-r--r-- 1 kimi kimi 18432 May 12  2026 /tmp/pgsys/usr/lib/postgresql/15/lib/test_decoding.so
+logical
+4
+4
+pfaengine_pub|f
+12 published tables
+
+==================================================================
+## 1. BASELINE SEED (pre-slot; the initial full refresh is the seed)
+==================================================================
+DELETE FROM fund_price;
+DELETE 0
+DELETE FROM fund;
+DELETE 0
+INSERT INTO fund (id, tenant_id, name) VALUES ('FUND1','t1','PFA Growth Fund I');
+INSERT 0 1
+INSERT INTO fund_price (fund_id, price_date, price_kobo) VALUES ('FUND1','2024-06-01',100000);
+INSERT 0 1
+INSERT INTO employer (id, tenant_id, rc_number, name) VALUES
+  ('E1','t1','RC001','Acme Ltd'), ('E2','t1','RC002','Beta Corp');
+INSERT 0 2
+INSERT INTO contribution_schedule (id, tenant_id, employer_id, period) VALUES
+  ('S1','t1','E1','2024-06'), ('S2','t1','E2','2024-06');
+INSERT 0 2
+INSERT INTO person (id, tenant_id, full_name, dob) VALUES
+  ('P1','t1','Ada Lovelace','1990-01-01'),
+  ('P2','t1','Alan Turing','1988-05-12'),
+  ('P3','t1','Grace Hopper','1992-11-03');
+INSERT 0 3
+INSERT INTO member (id, tenant_id, pin, fund_code, created_at) VALUES
+  ('M1','t1','PIN001','FUND_I','2024-06-10 09:00:00+00'),
+  ('M2','t1','PIN002','FUND_I','2024-06-10 09:05:00+00'),
+  ('M3','t1','PIN003','FUND_I','2024-06-10 09:10:00+00');
+INSERT 0 3
+INSERT INTO rsa_account (id, tenant_id, person_id, pin, fund_id, opened_at) VALUES
+  ('R1','t1','P1','PIN001','FUND1','2024-06-10 09:00:00+00'),
+  ('R2','t1','P2','PIN002','FUND1','2024-06-10 09:05:00+00'),
+  ('R3','t1','P3','PIN003','FUND1','2024-06-10 09:10:00+00');
+INSERT 0 3
+INSERT INTO contribution (id, tenant_id, schedule_id, rsa_pin, gross_kobo, employee_kobo, employer_kobo, created_at) VALUES
+  ('C1','t1','S1','PIN001',100000,37500,62500,'2024-06-15 10:00:00+00'),
+  ('C2','t1','S1','PIN002',200000,75000,125000,'2024-06-16 10:00:00+00'),
+  ('C3','t1','S2','PIN003',300000,112500,187500,'2024-06-17 10:00:00+00');
+INSERT 0 3
+
+==================================================================
+## 2. BASELINE FULL REFRESH (extract + all models + export)
+==================================================================
+INFO bronze tb_account_map               incremental rows=0
+INFO bronze transfer_request             incremental rows=0
+INFO bronze unit_holding                 full        rows=0
+INFO bronze unit_holding_snapshot        incremental rows=0
+INFO bronze webhook_sub                  full        rows=0
+INFO bronze withdrawal_schedule          incremental rows=0
+INFO bronze withdrawal_schedule_run      incremental rows=0
+WARNING extract finished with 1 table errors: ['geo_point']
+INFO silver  silver_members                           rows=3
+INFO silver  silver_contributions                     rows=3
+INFO silver  silver_employers                         rows=2
+INFO silver  silver_cases                             rows=0
+INFO silver  silver_funds_nav                         rows=1
+INFO silver  silver_kyc_sessions                      rows=0
+INFO gold    gold_member_growth_daily                 rows=1
+INFO gold    gold_contribution_monthly_by_employer    rows=2
+INFO gold    gold_fund_aum_daily                      rows=1
+INFO gold    gold_case_sla_compliance                 rows=0
+INFO gold    gold_kyc_funnel                          rows=0
+INFO gold    gold_employer_remittance_health          rows=2
+INFO gold    gold_retirement_pipeline                 rows=1
+INFO wrote lineage.json (6 silver, 7 gold models)
+INFO export analytics.gold_member_growth_daily               rows=1
+INFO export analytics.gold_contribution_monthly_by_employer  rows=2
+INFO export analytics.gold_fund_aum_daily                    rows=1
+INFO export analytics.gold_case_sla_compliance               rows=0
+INFO export analytics.gold_kyc_funnel                        rows=0
+INFO export analytics.gold_employer_remittance_health        rows=2
+INFO export analytics.gold_retirement_pipeline               rows=1
+INFO lakehouse run complete: 7 gold models
+
+==================================================================
+## 3. BASELINE GOLD (hand-computed expectation: E1=300000/2 rows, E2=300000/1 row; members=3)
+==================================================================
+ employer_id |   month    | contributions | gross_kobo 
+-------------+------------+---------------+------------
+ E1          | 2024-06-01 |             2 |     300000
+ E2          | 2024-06-01 |             1 |     300000
+(2 rows)
+
+ total_members 
+---------------
+             3
+(1 row)
+
+
+==================================================================
+## 4. CREATE THE pgcdc SLOT (first --once drains nothing)
+==================================================================
+INFO created logical replication slot 'pgcdc_slot' (test_decoding)
+INFO slot='pgcdc_slot' publication='pfaengine_pub' tables=['benefit_claim', 'contribution', 'contribution_schedule', 'employer', 'fund', 'fund_price', 'member', 'ops_case', 'person', 'rsa_account', 'state_snapshot', 'unit_holding']
+INFO pgcdc following slot='pgcdc_slot' lake=/tmp/lake39 batch=500 poll=1s (once)
+INFO pgcdc stopped (seq=0, slot flush=0/34199B0)
+ slot_name  |    plugin     | slot_type | active | confirmed_flush_lsn 
+------------+---------------+-----------+--------+---------------------
+ pgcdc_slot | test_decoding | logical   | f      | 0/34199B0
+(1 row)
+
+
+==================================================================
+## 5. CDC WINDOW 1: UPDATE + DELETE (+ second table: member UPDATE)
+==================================================================
+UPDATE contribution SET gross_kobo = 250000, employer_kobo = 150000 WHERE id = 'C2';
+UPDATE 1
+DELETE FROM contribution WHERE id = 'C3';
+DELETE 1
+UPDATE member SET status = 'SUSPENDED' WHERE id = 'M3';
+UPDATE 1
+
+==================================================================
+## 6. CONSUME WINDOW 1 (pgcdc --once)
+==================================================================
+INFO slot='pgcdc_slot' publication='pfaengine_pub' tables=['benefit_claim', 'contribution', 'contribution_schedule', 'employer', 'fund', 'fund_price', 'member', 'ops_case', 'person', 'rsa_account', 'state_snapshot', 'unit_holding']
+INFO pgcdc following slot='pgcdc_slot' lake=/tmp/lake39 batch=500 poll=1s (once)
+INFO cdc contribution                 superseded 1 legacy partition(s)
+INFO cdc contribution                 events=2     rows=2
+INFO cdc member                       superseded 1 legacy partition(s)
+INFO cdc member                       events=1     rows=3
+INFO flushed {'contribution': 2, 'member': 1}; slot advanced to 0/3419C20
+INFO pgcdc stopped (seq=3, slot flush=0/3419C20)
+--- watermark after window 1:
+{
+  "version": 1,
+  "seq": 3,
+  "offsets": {
+    "pgcdc/pgcdc_slot": {
+      "0": 54631257
+    }
+  },
+  "lsn": "0/3419B58",
+  "tables": {
+    "contribution": {
+      "events": 2,
+      "last_seq": 2,
+      "last_op": "delete",
+      "last_applied_at": "2026-12-26T23:48:31.571494+00:00"
+    },
+    "member": {
+      "events": 1,
+      "last_seq": 3,
+      "last_op": "upsert",
+      "last_applied_at": "2026-12-26T23:48:31.571499+00:00"
+    }
+  },
+  "updated_at": "2026-12-26T23:48:31.571504+00:00"
+}
+==================================================================
+## 7. INCREMENTAL MODEL REBUILD (affected models only)
+==================================================================
+INFO incremental: dirty=['contribution', 'member'] -> silver=['01_members', '02_contributions', '03_employers'] gold=['01_member_growth_daily', '02_contribution_monthly_by_employer', '06_employer_remittance_health', '07_retirement_pipeline']
+INFO silver  silver_members                           rows=3
+INFO silver  silver_contributions                     rows=2
+INFO silver  silver_employers                         rows=2
+INFO gold    gold_member_growth_daily                 rows=1
+INFO gold    gold_contribution_monthly_by_employer    rows=1
+INFO gold    gold_employer_remittance_health          rows=2
+INFO gold    gold_retirement_pipeline                 rows=1
+INFO wrote lineage.json (6 silver, 7 gold models)
+INFO export analytics.gold_member_growth_daily               rows=1
+INFO export analytics.gold_contribution_monthly_by_employer  rows=1
+INFO export analytics.gold_employer_remittance_health        rows=2
+INFO export analytics.gold_retirement_pipeline               rows=1
+INFO lakehouse run complete: 4 gold models
+
+==================================================================
+## 8. GOLD AFTER WINDOW 1 (expect E1=350000/2 rows, E2 row gone)
+==================================================================
+ employer_id |   month    | contributions | gross_kobo 
+-------------+------------+---------------+------------
+ E1          | 2024-06-01 |             2 |     350000
+(1 row)
+
+
+==================================================================
+## 9. WINDOW 2 AFTER CONSUMER STOP: INSERT person/member/rsa/contribution + DELETE member (resume proof)
+==================================================================
+INSERT INTO person (id, tenant_id, full_name, dob) VALUES ('P4','t1','Katherine Johnson','1995-03-14');
+INSERT 0 1
+INSERT INTO member (id, tenant_id, pin, fund_code, created_at) VALUES ('M4','t1','PIN004','FUND_I','2024-06-20 08:00:00+00');
+INSERT 0 1
+INSERT INTO rsa_account (id, tenant_id, person_id, pin, fund_id, opened_at) VALUES ('R4','t1','P4','PIN004','FUND1','2024-06-20 08:00:00+00');
+INSERT 0 1
+INSERT INTO contribution (id, tenant_id, schedule_id, rsa_pin, gross_kobo, employee_kobo, employer_kobo, created_at)
+  VALUES ('C5','t1','S1','PIN004',50000,18750,31250,'2024-06-20 10:00:00+00');
+INSERT 0 1
+DELETE FROM member WHERE id = 'M2';
+DELETE 1
+--- slot retained WAL while consumer was down:
+ slot_name  | active | confirmed_flush_lsn | retained_bytes 
+------------+--------+---------------------+----------------
+ pgcdc_slot | f      | 0/3419C20           |         102152
+(1 row)
+
+
+==================================================================
+## 10. RESTART CONSUMER (resume from slot — zero loss)
+==================================================================
+INFO slot='pgcdc_slot' publication='pfaengine_pub' tables=['benefit_claim', 'contribution', 'contribution_schedule', 'employer', 'fund', 'fund_price', 'member', 'ops_case', 'person', 'rsa_account', 'state_snapshot', 'unit_holding']
+INFO pgcdc following slot='pgcdc_slot' lake=/tmp/lake39 batch=500 poll=1s (once)
+INFO cdc contribution                 events=1     rows=3
+INFO cdc member                       events=2     rows=3
+INFO cdc person                       superseded 1 legacy partition(s)
+INFO cdc person                       events=1     rows=4
+INFO cdc rsa_account                  superseded 1 legacy partition(s)
+INFO cdc rsa_account                  events=1     rows=4
+INFO flushed {'contribution': 1, 'member': 2, 'person': 1, 'rsa_account': 1}; slot advanced to 0/3432B28
+INFO pgcdc stopped (seq=8, slot flush=0/3432B28)
+INFO incremental: dirty=['contribution', 'member', 'person', 'rsa_account'] -> silver=['01_members', '02_contributions', '03_employers'] gold=['01_member_growth_daily', '02_contribution_monthly_by_employer', '06_employer_remittance_health', '07_retirement_pipeline']
+INFO silver  silver_members                           rows=4
+INFO silver  silver_contributions                     rows=3
+INFO silver  silver_employers                         rows=2
+INFO gold    gold_member_growth_daily                 rows=2
+INFO gold    gold_contribution_monthly_by_employer    rows=1
+INFO gold    gold_employer_remittance_health          rows=2
+INFO gold    gold_retirement_pipeline                 rows=1
+INFO wrote lineage.json (6 silver, 7 gold models)
+INFO export analytics.gold_member_growth_daily               rows=2
+INFO export analytics.gold_contribution_monthly_by_employer  rows=1
+INFO export analytics.gold_employer_remittance_health        rows=2
+INFO export analytics.gold_retirement_pipeline               rows=1
+INFO lakehouse run complete: 4 gold models
+
+==================================================================
+## 11. GOLD AFTER WINDOW 2 (expect E1=400000/3 rows, total_members=4)
+==================================================================
+ employer_id |   month    | contributions | gross_kobo 
+-------------+------------+---------------+------------
+ E1          | 2024-06-01 |             3 |     400000
+(1 row)
+
+ tenant_id |     dt     | new_members | new_active_members | total_members | total_active_members 
+-----------+------------+-------------+--------------------+---------------+----------------------
+ t1        | 2024-06-10 |           3 |                  3 |             3 |                    3
+ t1        | 2024-06-20 |           1 |                  1 |             4 |                    4
+(2 rows)
+
+--- DELETE tombstone check: M2 must be gone from bronze member registry
+bronze member registry: [('M1', 'ACTIVE'), ('M3', 'SUSPENDED'), ('M4', 'ACTIVE')]
+
+==================================================================
+## 12. WINDOW 3 + CRASH-WINDOW REPLAY (--no-slot-advance, then normal re-run)
+==================================================================
+UPDATE contribution SET gross_kobo = 60000 WHERE id = 'C5';
+UPDATE 1
+--- consumer run A: flushes bronze but does NOT advance the slot (crash between flush and commit)
+INFO slot='pgcdc_slot' publication='pfaengine_pub' tables=['benefit_claim', 'contribution', 'contribution_schedule', 'employer', 'fund', 'fund_price', 'member', 'ops_case', 'person', 'rsa_account', 'state_snapshot', 'unit_holding']
+INFO pgcdc following slot='pgcdc_slot' lake=/tmp/lake39 batch=500 poll=1s (once)
+INFO cdc contribution                 events=1     rows=3
+WARNING --no-slot-advance: leaving slot at 0/3432B28 (crash simulation; next run replays)
+INFO flushed {'contribution': 1}
+INFO pgcdc stopped (seq=9, slot flush=0/3432B28)
+INFO incremental: dirty=['contribution'] -> silver=['02_contributions', '03_employers'] gold=['02_contribution_monthly_by_employer', '06_employer_remittance_health']
+INFO silver  silver_contributions                     rows=3
+INFO silver  silver_employers                         rows=2
+INFO gold    gold_contribution_monthly_by_employer    rows=1
+INFO gold    gold_employer_remittance_health          rows=2
+INFO wrote lineage.json (6 silver, 7 gold models)
+INFO export analytics.gold_contribution_monthly_by_employer  rows=1
+INFO export analytics.gold_employer_remittance_health        rows=2
+INFO lakehouse run complete: 2 gold models
+--- gold after run A:
+E1 3 410000
+bronze contribution rows/gross after run A: (3, 410000)
+watermark seq after run A: 9
+--- consumer run B (restart): slot never advanced, so the SAME window replays
+INFO slot='pgcdc_slot' publication='pfaengine_pub' tables=['benefit_claim', 'contribution', 'contribution_schedule', 'employer', 'fund', 'fund_price', 'member', 'ops_case', 'person', 'rsa_account', 'state_snapshot', 'unit_holding']
+INFO pgcdc following slot='pgcdc_slot' lake=/tmp/lake39 batch=500 poll=1s (once)
+INFO cdc contribution                 events=1     rows=3
+INFO flushed {'contribution': 1}; slot advanced to 0/3457B38
+INFO pgcdc stopped (seq=10, slot flush=0/3457B38)
+INFO incremental: dirty=['contribution'] -> silver=['02_contributions', '03_employers'] gold=['02_contribution_monthly_by_employer', '06_employer_remittance_health']
+INFO silver  silver_contributions                     rows=3
+INFO silver  silver_employers                         rows=2
+INFO gold    gold_contribution_monthly_by_employer    rows=1
+INFO gold    gold_employer_remittance_health          rows=2
+INFO wrote lineage.json (6 silver, 7 gold models)
+INFO export analytics.gold_contribution_monthly_by_employer  rows=1
+INFO export analytics.gold_employer_remittance_health        rows=2
+INFO lakehouse run complete: 2 gold models
+--- gold after run B (must equal run A => idempotent convergence):
+E1 3 410000
+bronze contribution rows/gross after run B: (3, 410000)
+watermark seq after run B: 10
+
+==================================================================
+## 13. INCREMENTAL NO-OP RUN (fully caught up)
+==================================================================
+INFO incremental: no new CDC events — nothing to do
+
+==================================================================
+## 14. analytics-svc /v1/analytics/cdc-status (CDC_WATERMARK_PATH)
+==================================================================
+analytics-svc pid=8756
+{
+    "cdc_enabled": true,
+    "lag_seconds": 18.188143879,
+    "lsn": "0/344AD80",
+    "offsets": {
+        "pgcdc/pgcdc_slot": {
+            "0": 54832513
+        }
+    },
+    "seq": 10,
+    "status": "ok",
+    "tables": {
+        "contribution": {
+            "events": 5,
+            "lag_seconds": 18.188165639,
+            "last_applied_at": "2026-12-26T23:48:34.523081+00:00",
+            "last_op": "upsert"
+        },
+        "member": {
+            "events": 3,
+            "lag_seconds": 20.014778989,
+            "last_applied_at": "2026-12-26T23:48:32.696468+00:00",
+            "last_op": "delete"
+        },
+        "person": {
+            "events": 1,
+            "lag_seconds": 20.014813289,
+            "last_applied_at": "2026-12-26T23:48:32.696434+00:00",
+            "last_op": "upsert"
+        },
+        "rsa_account": {
+            "events": 1,
+            "lag_seconds": 20.014784599,
+            "last_applied_at": "2026-12-26T23:48:32.696461+00:00",
+            "last_op": "upsert"
+        }
+    },
+    "updated_at": "2026-12-26T23:48:34.523104+00:00"
+}
+
+==================================================================
+## 15. CLEANUP (drop slot, show WAL unpinned)
+==================================================================
+ pg_drop_replication_slot 
+--------------------------
+ 
+(1 row)
+
+ remaining_slots 
+-----------------
+               0
+(1 row)
+
+DONE

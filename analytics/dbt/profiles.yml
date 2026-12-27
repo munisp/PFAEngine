@@ -1,0 +1,12 @@
+# dbt-duckdb profile for the PFAEngine lakehouse (docs/ANALYTICS.md
+# gap #3). Local dev default; point DBT_DUCKDB_PATH at any DuckDB file.
+# Use with: DBT_PROFILES_DIR=analytics/dbt dbt build \
+#     --project-dir analytics/dbt --vars "lake: /abs/path/to/lake"
+pfaengine_analytics:
+  target: dev
+  outputs:
+    dev:
+      type: duckdb
+      path: "{{ env_var('DBT_DUCKDB_PATH', 'lake/lake.duckdb') }}"
+      schema: main
+      threads: 4

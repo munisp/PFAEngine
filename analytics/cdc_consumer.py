@@ -511,8 +511,20 @@ class CDCApplier:
         kind, row = classify_event(value, key)
         if kind == "skip" or row is None:
             return "skip"
+        return self.handle_event(table, kind, row, topic,
+                                 partition=partition, offset=offset, lsn=lsn)
+
+    def handle_event(self, table: str, kind: str, row: dict,
+                     source: str, partition: int = 0, offset: int = 0,
+                     lsn=None) -> str:
+        """Buffer one already-classified event. Shared entry point for the
+        source adapters: the Debezium/Kafka path (handle(), above) and the
+        docker-less test_decoding path (analytics/pgcdc.py), which parses
+        logical-decoding text into the same (kind, row) shape. `source`
+        is the offset namespace recorded in the watermark (Kafka topic or
+        the pgcdc slot name)."""
         self._pending.setdefault(table, []).append((kind, row))
-        self._pending_meta.append((topic, partition, offset, table, kind, lsn))
+        self._pending_meta.append((source, partition, offset, table, kind, lsn))
         return kind
 
     def due(self) -> bool:

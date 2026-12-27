@@ -284,7 +284,9 @@ class TestDependencyMap(unittest.TestCase):
 
     def test_select_models(self):
         silver, gold = run.select_models({"contribution"})
-        self.assertEqual(silver, {"02_contributions"})
+        # gold 02/06 join silver_employers, which must be rebuilt in the
+        # same DuckDB session even though `employer` is not dirty
+        self.assertEqual(silver, {"02_contributions", "03_employers"})
         self.assertEqual(gold, {"02_contribution_monthly_by_employer",
                                 "06_employer_remittance_health"})
 
@@ -293,10 +295,22 @@ class TestDependencyMap(unittest.TestCase):
         self.assertEqual(gold, {"01_member_growth_daily",
                                 "07_retirement_pipeline"})
 
-        # benefit_claim feeds gold directly (no silver model)
+        # benefit_claim feeds gold directly (no silver model of its own),
+        # but gold 07 reads silver_members — rebuilt for session closure
         silver, gold = run.select_models({"benefit_claim"})
-        self.assertEqual(silver, set())
+        self.assertEqual(silver, {"01_members"})
         self.assertEqual(gold, {"07_retirement_pipeline"})
+
+    def test_gold_to_silver_closure_matches_sql(self):
+        """Every silver_* table a gold model reads must be rebuilt with it:
+        GOLD_TO_SILVER (derived from SILVER_TO_GOLD) must equal the set of
+        silver references found in each gold model's SQL."""
+        name_to_stem = {v: k for k, v in _SILVER_TABLES.items()}
+        for p in sorted((HERE / "models" / "gold").glob("*.sql")):
+            silvers = {name_to_stem[s]
+                       for s in re.findall(r"silver_[a-z_]+", p.read_text())}
+            self.assertEqual(set(run.GOLD_TO_SILVER.get(p.stem, ())),
+                             silvers, p.stem)
 
         # conservative: unknown table -> full rebuild
         self.assertIsNone(run.select_models({"some_new_table"}))

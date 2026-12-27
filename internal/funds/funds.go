@@ -108,6 +108,7 @@ type Registry struct {
 	navs     map[string]map[string]money.Kobo // fundID -> date -> price
 	holdings map[string]map[string]money.Unit // rsaID -> fundID -> units
 	sink     persist.Sink                     // nil in pure in-memory mode
+	holdSink HoldingSnapshotSink              // nil when 0043 snapshots are not wired
 }
 
 func NewRegistry() *Registry {
@@ -119,6 +120,56 @@ func NewRegistry() *Registry {
 
 // AttachSink wires write-through snapshot persistence (NFR-10).
 func (r *Registry) AttachSink(s persist.Sink) { r.sink = s }
+
+// HoldingSnapshot is one member's unit position in one fund at an as-of
+// date — the row shape of unit_holding_snapshot (db/migrations/0043,
+// docs/ANALYTICS.md gap #5). Units stay raw 8-decimal units (DA-03).
+type HoldingSnapshot struct {
+	TenantID string     `json:"tenant_id"`
+	RsaID    string     `json:"rsa_id"`
+	FundID   string     `json:"fund_id"`
+	Units    money.Unit `json:"units"`
+}
+
+// HoldingSnapshotSink records an as-of-date copy of unit positions. The
+// Postgres implementation (internal/store.HoldingSnapshotRepo) appends to
+// the WORM unit_holding_snapshot table with first-write-wins semantics
+// (ON CONFLICT DO NOTHING), so same-day re-publication is a safe no-op.
+type HoldingSnapshotSink interface {
+	SnapshotHoldings(asOfDate string, rows []HoldingSnapshot) error
+}
+
+// AttachHoldingSink wires the as-of-date holdings snapshot writer
+// (0043). Nil-safe: without it PublishNAV skips snapshotting.
+func (r *Registry) AttachHoldingSink(s HoldingSnapshotSink) { r.holdSink = s }
+
+// snapshotHoldings appends the tenant's current unit positions to the
+// holdings-snapshot sink at date (source='nav'). Best-effort like every
+// write-through: failures are reported via persist.OnError and never
+// break NAV publication.
+func (r *Registry) snapshotHoldings(tenantID, date string) {
+	if r.holdSink == nil {
+		return
+	}
+	r.mu.Lock()
+	var rows []HoldingSnapshot
+	for rsaID, fundsOfRsa := range r.holdings {
+		for fundID, units := range fundsOfRsa {
+			if f, ok := r.funds[fundID]; ok && f.TenantID == tenantID {
+				rows = append(rows, HoldingSnapshot{
+					TenantID: tenantID, RsaID: rsaID, FundID: fundID, Units: units,
+				})
+			}
+		}
+	}
+	r.mu.Unlock()
+	if len(rows) == 0 {
+		return
+	}
+	if err := r.holdSink.SnapshotHoldings(date, rows); err != nil {
+		persist.OnError(fmt.Errorf("funds: holdings snapshot at %s: %w", date, err))
+	}
+}
 
 // holdingRecord is the persisted shape of one RSA's units in one fund.
 type holdingRecord struct {
@@ -186,6 +237,10 @@ func (r *Registry) PublishNAV(fundID, date string, price money.Kobo) error {
 	r.navs[fundID][date] = price
 	r.mu.Unlock()
 	persist.Save(r.sink, "funds.nav", tenantID, fundID+"|"+date, NAV{FundID: fundID, Date: date, Price: price})
+	// Wave 29 (docs/ANALYTICS.md gap #5): snapshot the tenant's holdings
+	// alongside the NAV so historical AUM stops approximating with current
+	// units (unit_holding_snapshot, source='nav').
+	r.snapshotHoldings(tenantID, date)
 	return nil
 }
 

@@ -1,9 +1,11 @@
 -- gold_retirement_pipeline: forward view of members approaching
 -- retirement (PRA 2014: RSA retirement benefits accessible from age 50)
--- cross-tabbed with retirement benefit-claim states. Grain: age band.
+-- cross-tabbed with retirement benefit-claim states, per tenant
+-- (gap #7). Grain: tenant x age band.
 CREATE OR REPLACE TABLE gold_retirement_pipeline AS
 WITH members AS (
     SELECT
+        tenant_id,
         rsa_id,
         CASE
             WHEN age_years >= 50 THEN '50+ (retirement-eligible)'
@@ -30,16 +32,18 @@ claims AS (
 ),
 claim_bands AS (
     SELECT
+        m.tenant_id,
         m.age_band,
         count(*)                                        AS retirement_claims,
         count(*) FILTER (cl.state NOT IN ('APPROVED', 'PAID', 'REJECTED')) AS pending_claims,
         count(*) FILTER (cl.state IN ('APPROVED', 'PAID'))                 AS approved_claims,
         sum(cl.amount_kobo)::BIGINT                     AS claim_value_kobo
     FROM claims cl
-    JOIN members m ON m.rsa_id = cl.rsa_id
-    GROUP BY 1
+    JOIN members m ON m.tenant_id = cl.tenant_id AND m.rsa_id = cl.rsa_id
+    GROUP BY 1, 2
 )
 SELECT
+    m.tenant_id                             AS tenant_id,
     m.age_band                              AS age_band,
     count(*)                                AS members,
     COALESCE(c.retirement_claims, 0)        AS retirement_claims,
@@ -47,7 +51,8 @@ SELECT
     COALESCE(c.approved_claims, 0)          AS approved_claims,
     COALESCE(c.claim_value_kobo, 0)         AS claim_value_kobo
 FROM members m
-LEFT JOIN claim_bands c ON c.age_band = m.age_band
-GROUP BY m.age_band, m.band_order, c.retirement_claims, c.pending_claims,
-         c.approved_claims, c.claim_value_kobo
-ORDER BY m.band_order;
+LEFT JOIN claim_bands c
+       ON c.tenant_id = m.tenant_id AND c.age_band = m.age_band
+GROUP BY m.tenant_id, m.age_band, m.band_order, c.retirement_claims,
+         c.pending_claims, c.approved_claims, c.claim_value_kobo
+ORDER BY m.tenant_id, m.band_order;

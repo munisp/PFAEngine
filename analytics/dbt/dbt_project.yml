@@ -1,0 +1,18 @@
+# dbt-duckdb adoption of the PFAEngine lakehouse models (docs/ANALYTICS.md
+# gap #3). The canonical models stay in analytics/models/{silver,gold} —
+# analytics/dbt/prepare_models.py generates the dbt model files under
+# models/ from them (strips the CREATE OR REPLACE TABLE wrapper, rewires
+# {{LAKE}} -> var('lake') and silver_* references -> ref()). Do not edit
+# models/ by hand; regenerate.
+name: pfaengine_analytics
+version: "1.0.0"
+config-version: 2
+profile: pfaengine_analytics
+model-paths: ["models"]
+vars:
+  # Absolute path of the parquet lake root (same value run.py substitutes
+  # for {{LAKE}}). Override: --vars "lake: /abs/path/to/lake"
+  lake: "{{ env_var('LAKE_DIR', 'lake') }}"
+models:
+  pfaengine_analytics:
+    +materialized: table

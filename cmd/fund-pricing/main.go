@@ -42,6 +42,10 @@ func main() {
 		defer pool.Close()
 		db = pool
 		reg.AttachSink(store.NewSnapshotRepo(pool))
+		// Wave 29 (docs/ANALYTICS.md gap #5): append as-of-date holdings
+		// snapshots to unit_holding_snapshot on every NAV publication
+		// (source='nav'), so historical AUM has real unit history.
+		reg.AttachHoldingSink(store.NewHoldingSnapshotRepo(pool))
 		persist.OnError = func(err error) { log.Printf("fund-pricing: snapshot persist: %v", err) }
 		log.Printf("fund-pricing: db: connected (fund/NAV/holding snapshots write through to Postgres)")
 	} else {

@@ -14,6 +14,12 @@
 #   PERMIFY_LIVE_URL    — internal/permify/live_test.go     (permify v1.7.2)
 #   TEST_KAFKA_BROKERS  — internal/stream/kafka_integration_test.go
 #
+# Wave 29: the `pgcdc-live` job below proves the CDC pipeline end-to-end
+# with the docker-less test_decoding adapter (analytics/pgcdc.py) — no
+# Kafka, no Connect. It was authored in the same no-docker environment
+# (verified locally against a rootless Postgres 15, port 55439; see
+# docs/CDC.md "Live evidence"); the first CI run is likewise a shakeout.
+#
 # Deliberately NOT set globally (unit tests assert their unset behaviour
 # or use httptest fakes — surveyed in Wave 28):
 #   TEMPORAL_HOST_PORT (cmd/transfer nil-starter test), KEYCLOAK_ISSUER,
@@ -281,3 +287,118 @@ jobs:
         run: |
           docker rm -f pg-replica tigerbeetle caddy openappsec-agent keycloak placement daprd 2>/dev/null || true
           docker volume rm tbdata 2>/dev/null || true
+
+  # Wave 29: LIVE proof of the CDC pipeline with the docker-less source
+  # adapter analytics/pgcdc.py (test_decoding logical decoding — no
+  # Kafka/Connect). Same machinery as production: shared CDCApplier,
+  # compacted bronze partitions, cdc_watermark.json, run.py --incremental.
+  pgcdc-live:
+    name: pgcdc live proof (test_decoding, no Kafka)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: true
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # postgres as a docker step (not a service) because GitHub
+      # `services:` cannot pass command args, and wal_level=logical is a
+      # startup flag. postgis variant so migration 0010 applies too.
+      - name: Start Postgres 15 with logical decoding
+        run: |
+          docker run -d --name pg-pgcdc -p 5432:5432 \
+            -e POSTGRES_PASSWORD=pfaengine -e POSTGRES_DB=pfaengine \
+            postgis/postgis:15-3.4 \
+            -c wal_level=logical -c max_replication_slots=4 -c max_wal_senders=4
+          for i in $(seq 1 30); do
+            docker exec pg-pgcdc pg_isready -U postgres -d pfaengine && break
+            sleep 2
+          done
+          docker exec pg-pgcdc psql -U postgres -d pfaengine -Atc "SHOW wal_level" | grep -qx logical
+
+      - name: Apply migrations (cmd/migrate)
+        run: go run ./cmd/migrate
+        env:
+          DATABASE_URL: postgres://postgres:pfaengine@localhost:5432/pfaengine?sslmode=disable
+          MIGRATIONS_DIR: db/migrations
+
+      - name: Install python deps
+        run: pip install duckdb pyarrow psycopg2-binary
+
+      # Mirrors the local Wave 29 transcript (docs/CDC.md "Live evidence"):
+      # baseline full refresh -> UPDATE/DELETE window -> pgcdc --once ->
+      # incremental rebuild -> hand-checked gold aggregates -> consumer
+      # stop/restart resume -> analytics-svc /v1/analytics/cdc-status.
+      - name: pgcdc live end-to-end
+        run: |
+          set -euo pipefail
+          DSN='postgres://postgres:pfaengine@localhost:5432/pfaengine?sslmode=disable'
+          export DATABASE_URL="$DSN"
+          LAKE="$PWD/lake-pgcdc"
+          PSQL="docker exec pg-pgcdc psql -U postgres -d pfaengine -v ON_ERROR_STOP=1 -At"
+
+          echo "== 1. seed + baseline full refresh =="
+          $PSQL -c "
+            INSERT INTO fund (id, tenant_id, name) VALUES ('FUND1','t1','PFA Growth Fund I');
+            INSERT INTO employer (id, tenant_id, rc_number, name) VALUES
+              ('E1','t1','RC001','Acme Ltd'), ('E2','t1','RC002','Beta Corp');
+            INSERT INTO contribution_schedule (id, tenant_id, employer_id, period) VALUES
+              ('S1','t1','E1','2024-06'), ('S2','t1','E2','2024-06');
+            INSERT INTO contribution (id, tenant_id, schedule_id, rsa_pin, gross_kobo, employee_kobo, employer_kobo, created_at) VALUES
+              ('C1','t1','S1','PIN001',100000,37500,62500,'2024-06-15 10:00:00+00'),
+              ('C2','t1','S1','PIN002',200000,75000,125000,'2024-06-16 10:00:00+00'),
+              ('C3','t1','S2','PIN003',300000,112500,187500,'2024-06-17 10:00:00+00');"
+          python3 analytics/run.py --lake "$LAKE" --dsn "$DSN"
+
+          echo "== 2. create slot, then CDC window 1: UPDATE + DELETE =="
+          python3 analytics/pgcdc.py --lake "$LAKE" --dsn "$DSN" --once
+          $PSQL -c "UPDATE contribution SET gross_kobo=250000, employer_kobo=150000 WHERE id='C2'"
+          $PSQL -c "DELETE FROM contribution WHERE id='C3'"
+          python3 analytics/pgcdc.py --lake "$LAKE" --dsn "$DSN" --once
+          python3 analytics/run.py --lake "$LAKE" --skip-extract --incremental --dsn "$DSN"
+          [ "$($PSQL -c "SELECT gross_kobo FROM analytics.gold_contribution_monthly_by_employer WHERE employer_id='E1'")" = "350000" ]
+          [ "$($PSQL -c "SELECT count(*) FROM analytics.gold_contribution_monthly_by_employer WHERE employer_id='E2'")" = "0" ]
+          echo "window 1 verified: E1=350000/2 rows, E2 row deleted"
+
+          echo "== 3. consumer stopped; window 2 written; restart = zero-loss resume =="
+          $PSQL -c "INSERT INTO contribution (id, tenant_id, schedule_id, rsa_pin, gross_kobo, employee_kobo, employer_kobo, created_at)
+                    VALUES ('C5','t1','S1','PIN004',50000,18750,31250,'2024-06-20 10:00:00+00')"
+          python3 analytics/pgcdc.py --lake "$LAKE" --dsn "$DSN" --once
+          python3 analytics/run.py --lake "$LAKE" --skip-extract --incremental --dsn "$DSN"
+          [ "$($PSQL -c "SELECT gross_kobo FROM analytics.gold_contribution_monthly_by_employer WHERE employer_id='E1'")" = "400000" ]
+          [ "$($PSQL -c "SELECT contributions FROM analytics.gold_contribution_monthly_by_employer WHERE employer_id='E1'")" = "3" ]
+          echo "resume verified: E1=400000/3 rows (zero loss)"
+
+          echo "== 4. analytics-svc /v1/analytics/cdc-status =="
+          go build -o /tmp/analytics-svc ./cmd/analytics-svc
+          PORT=8097 CDC_WATERMARK_PATH="$LAKE/bronze/cdc_watermark.json" \
+            DATABASE_URL="$DSN" /tmp/analytics-svc &
+          SVC_PID=$!
+          sleep 2
+          curl -sf http://localhost:8097/v1/analytics/cdc-status | tee /tmp/cdc-status.json | python3 -m json.tool
+          kill "$SVC_PID" 2>/dev/null || true
+          python3 - <<'PY'
+          import json
+          s = json.load(open("/tmp/cdc-status.json"))
+          assert s["cdc_enabled"] and s["status"] == "ok", s
+          assert s["tables"]["contribution"]["events"] == 3, s
+          assert s["lsn"], s
+          print("cdc-status verified: seq=%d lsn=%s" % (s["seq"], s["lsn"]))
+          PY
+
+      - name: Tear down pg-pgcdc (drop slot first)
+        if: always()
+        run: |
+          docker exec pg-pgcdc psql -U postgres -d pfaengine -c \
+            "SELECT pg_drop_replication_slot('pgcdc_slot')" 2>/dev/null || true
+          docker rm -f pg-pgcdc 2>/dev/null || true

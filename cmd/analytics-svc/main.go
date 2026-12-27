@@ -8,7 +8,8 @@
 // Query layer is an interface (Querier) so handlers are unit-testable
 // with an in-memory fake — no live database required in tests.
 //
-// Endpoints (all read-only GET):
+// Endpoints (all read-only GET; all accept an optional ?tenant=<id>
+// filter — gap #7, default is the platform-wide aggregation):
 //
 //	/v1/analytics/overview              member counts, AUM, contribution
 //	                                    velocity, case SLA %, KYC funnel
@@ -29,6 +30,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"time"
 
 	"encoding/json"
@@ -74,6 +76,7 @@ type Timeseries struct {
 }
 
 type EmployerHealth struct {
+	TenantID             string  `json:"tenant_id"`
 	EmployerID           string  `json:"employer_id"`
 	EmployerName         string  `json:"employer_name"`
 	ComplianceState      string  `json:"compliance_state"`
@@ -86,6 +89,7 @@ type EmployerHealth struct {
 }
 
 type FundAUM struct {
+	TenantID  string `json:"tenant_id"`
 	FundID    string `json:"fund_id"`
 	FundName  string `json:"fund_name"`
 	AsOf      string `json:"as_of"`
@@ -96,11 +100,37 @@ type FundAUM struct {
 
 // ---- Query layer (interface for testability) ----
 
+// Tenant scoping (docs/ANALYTICS.md gap #7): gold rows are per-tenant.
+// Every query takes a tenant argument: "" means the platform-ops view
+// (an explicit cross-tenant AGGREGATION over the per-tenant rows — one
+// grain, no stored '*' rows); a tenant id scopes the query with
+// WHERE tenant_id = $n, so an unknown tenant simply yields an empty
+// result and rows can never leak across tenants.
 type Querier interface {
-	Overview(ctx context.Context) (*Overview, error)
-	Timeseries(ctx context.Context, metric string, from, to *time.Time) (*Timeseries, error)
-	EmployerHealth(ctx context.Context) ([]EmployerHealth, error)
-	FundAUM(ctx context.Context) ([]FundAUM, error)
+	Overview(ctx context.Context, tenant string) (*Overview, error)
+	Timeseries(ctx context.Context, metric string, from, to *time.Time, tenant string) (*Timeseries, error)
+	EmployerHealth(ctx context.Context, tenant string) ([]EmployerHealth, error)
+	FundAUM(ctx context.Context, tenant string) ([]FundAUM, error)
+}
+
+// tenantPattern is the fail-closed shape check for the ?tenant= filter:
+// it must match the platform's tenant-id conventions and can never
+// become SQL (the value is always a bind parameter anyway; the pattern
+// is defence in depth and rejects garbage early).
+var tenantPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+
+var errBadTenant = errors.New("invalid tenant (want 1-64 chars of [A-Za-z0-9_.-], starting alphanumeric)")
+
+// tenantFilter returns nil for a valid (or empty) tenant, errBadTenant
+// otherwise.
+func tenantFilter(tenant string) (any, error) {
+	if tenant == "" {
+		return nil, nil
+	}
+	if !tenantPattern.MatchString(tenant) {
+		return nil, errBadTenant
+	}
+	return tenant, nil
 }
 
 // ---- Postgres implementation ----
@@ -138,12 +168,22 @@ func classify(err error) error {
 	return err
 }
 
-func (q *pgQuerier) Overview(ctx context.Context) (*Overview, error) {
+func (q *pgQuerier) Overview(ctx context.Context, tenant string) (*Overview, error) {
 	o := &Overview{KycFunnel: []FunnelStage{}}
-	// Latest member totals.
+	// Latest member totals: per-tenant latest rows summed (the platform
+	// view is an explicit aggregation; a tenant filter reduces it to one
+	// tenant's latest row).
 	err := q.db.QueryRowContext(ctx,
-		`SELECT total_members, total_active_members, dt::text
-		   FROM analytics.gold_member_growth_daily ORDER BY dt DESC LIMIT 1`).
+		`SELECT COALESCE(sum(total_members), 0)::bigint,
+		        COALESCE(sum(total_active_members), 0)::bigint,
+		        COALESCE(max(dt)::text, '')
+		   FROM (
+		        SELECT DISTINCT ON (tenant_id)
+		               tenant_id, dt, total_members, total_active_members
+		          FROM analytics.gold_member_growth_daily
+		         WHERE ($1::text IS NULL OR tenant_id = $1::text)
+		         ORDER BY tenant_id, dt DESC
+		   ) latest`, tenantOr(tenant)).
 		Scan(&o.TotalMembers, &o.TotalActiveMembers, &o.MembersAsOf)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, classify(err)
@@ -151,7 +191,8 @@ func (q *pgQuerier) Overview(ctx context.Context) (*Overview, error) {
 	// Latest AUM (sum across funds on the most recent NAV date).
 	err = q.db.QueryRowContext(ctx,
 		`SELECT dt::text, sum(aum_kobo)::bigint FROM analytics.gold_fund_aum_daily
-		  GROUP BY dt ORDER BY dt DESC LIMIT 1`).Scan(&o.AumAsOf, &o.AumKobo)
+		  WHERE ($1::text IS NULL OR tenant_id = $1::text)
+		  GROUP BY dt ORDER BY dt DESC LIMIT 1`, tenantOr(tenant)).Scan(&o.AumAsOf, &o.AumKobo)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, classify(err)
 	}
@@ -159,7 +200,8 @@ func (q *pgQuerier) Overview(ctx context.Context) (*Overview, error) {
 	rows, err := q.db.QueryContext(ctx,
 		`SELECT month::text, sum(gross_kobo)::bigint
 		   FROM analytics.gold_contribution_monthly_by_employer
-		  GROUP BY month ORDER BY month DESC LIMIT 2`)
+		  WHERE ($1::text IS NULL OR tenant_id = $1::text)
+		  GROUP BY month ORDER BY month DESC LIMIT 2`, tenantOr(tenant))
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -185,14 +227,19 @@ func (q *pgQuerier) Overview(ctx context.Context) (*Overview, error) {
 		        round(10000.0 * (1.0 - sum(breached_cases)::numeric
 		                         / nullif(sum(total_cases), 0)))::bigint
 		   FROM analytics.gold_case_sla_compliance
-		  WHERE month = (SELECT max(month) FROM analytics.gold_case_sla_compliance)
-		  GROUP BY month`).Scan(&o.CaseSLAMonth, &o.CaseSLAComplianceBps)
+		  WHERE month = (SELECT max(month) FROM analytics.gold_case_sla_compliance
+		                 WHERE ($1::text IS NULL OR tenant_id = $1::text))
+		    AND ($1::text IS NULL OR tenant_id = $1::text)
+		  GROUP BY month`, tenantOr(tenant)).Scan(&o.CaseSLAMonth, &o.CaseSLAComplianceBps)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, classify(err)
 	}
 	// KYC funnel stages.
 	frows, err := q.db.QueryContext(ctx,
-		`SELECT stage, sessions FROM analytics.gold_kyc_funnel ORDER BY stage_order`)
+		`SELECT stage, sum(sessions)::bigint
+		   FROM analytics.gold_kyc_funnel
+		  WHERE ($1::text IS NULL OR tenant_id = $1::text)
+		  GROUP BY stage ORDER BY min(stage_order)`, tenantOr(tenant))
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -207,32 +254,57 @@ func (q *pgQuerier) Overview(ctx context.Context) (*Overview, error) {
 	return o, classify(frows.Err())
 }
 
+// tenantOr maps the handler-facing "" (platform view) onto the nil bind
+// parameter the ($n::text IS NULL OR tenant_id = $n) filter expects.
+func tenantOr(tenant string) any {
+	if tenant == "" {
+		return nil
+	}
+	return tenant
+}
+
 // metrics whitelist — metric name -> gold query returning
 // (label, value, value2). Prevents arbitrary SQL / table injection.
+// $1/$2 are the from/to dates; $3 is the tenant filter (NULL = platform
+// view, an explicit cross-tenant aggregation — gold rows are per-tenant
+// and there are deliberately no '*' rows to double-count).
 var metricQueries = map[string]string{
-	"member_growth": `SELECT dt::text, new_members, total_members
-		FROM analytics.gold_member_growth_daily
-		WHERE ($1::date IS NULL OR dt >= $1::date) AND ($2::date IS NULL OR dt <= $2::date)
-		ORDER BY dt`,
+	// member_growth: the platform cumulative is derived by summing the
+	// per-tenant daily increments and re-cumulating (a tenant with no
+	// opening on a day still holds its book — summing stored per-tenant
+	// totals by day would undercount). With a tenant filter this reduces
+	// to that tenant's own series.
+	"member_growth": `SELECT dt::text, new_members, cumulative FROM (
+		SELECT dt, sum(new_members)::bigint AS new_members,
+		       sum(sum(new_members)) OVER (ORDER BY dt)::bigint AS cumulative
+		  FROM analytics.gold_member_growth_daily
+		 WHERE ($3::text IS NULL OR tenant_id = $3::text)
+		 GROUP BY dt
+	) s
+	WHERE ($1::date IS NULL OR dt >= $1::date) AND ($2::date IS NULL OR dt <= $2::date)
+	ORDER BY dt`,
 	"fund_aum": `SELECT dt::text, sum(aum_kobo)::bigint, count(DISTINCT fund_id)::bigint
 		FROM analytics.gold_fund_aum_daily
 		WHERE ($1::date IS NULL OR dt >= $1::date) AND ($2::date IS NULL OR dt <= $2::date)
+		  AND ($3::text IS NULL OR tenant_id = $3::text)
 		GROUP BY dt ORDER BY dt`,
 	"contribution_monthly": `SELECT month::text, sum(gross_kobo)::bigint, sum(contributions)::bigint
 		FROM analytics.gold_contribution_monthly_by_employer
 		WHERE ($1::date IS NULL OR month >= $1::date) AND ($2::date IS NULL OR month <= $2::date)
+		  AND ($3::text IS NULL OR tenant_id = $3::text)
 		GROUP BY month ORDER BY month`,
 	"case_sla": `SELECT month::text,
 		round(10000.0 * (1.0 - sum(breached_cases)::numeric / nullif(sum(total_cases), 0)))::bigint,
 		sum(total_cases)::bigint
 		FROM analytics.gold_case_sla_compliance
 		WHERE ($1::date IS NULL OR month >= $1::date) AND ($2::date IS NULL OR month <= $2::date)
+		  AND ($3::text IS NULL OR tenant_id = $3::text)
 		GROUP BY month ORDER BY month`,
 }
 
 var errUnknownMetric = errors.New("unknown metric (want one of: member_growth, fund_aum, contribution_monthly, case_sla)")
 
-func (q *pgQuerier) Timeseries(ctx context.Context, metric string, from, to *time.Time) (*Timeseries, error) {
+func (q *pgQuerier) Timeseries(ctx context.Context, metric string, from, to *time.Time, tenant string) (*Timeseries, error) {
 	sqlText, ok := metricQueries[metric]
 	if !ok {
 		return nil, errUnknownMetric
@@ -244,7 +316,7 @@ func (q *pgQuerier) Timeseries(ctx context.Context, metric string, from, to *tim
 	if to != nil {
 		toArg = to.Format("2006-01-02")
 	}
-	rows, err := q.db.QueryContext(ctx, sqlText, fromArg, toArg)
+	rows, err := q.db.QueryContext(ctx, sqlText, fromArg, toArg, tenantOr(tenant))
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -260,13 +332,14 @@ func (q *pgQuerier) Timeseries(ctx context.Context, metric string, from, to *tim
 	return out, classify(rows.Err())
 }
 
-func (q *pgQuerier) EmployerHealth(ctx context.Context) ([]EmployerHealth, error) {
+func (q *pgQuerier) EmployerHealth(ctx context.Context, tenant string) ([]EmployerHealth, error) {
 	rows, err := q.db.QueryContext(ctx,
-		`SELECT employer_id, employer_name, compliance_state, schedules_total,
+		`SELECT tenant_id, employer_id, employer_name, compliance_state, schedules_total,
 		        schedules_posted, months_remitted, total_remitted_kobo,
 		        last_contribution_date::text, remittance_health
 		   FROM analytics.gold_employer_remittance_health
-		  ORDER BY total_remitted_kobo DESC LIMIT 500`)
+		  WHERE ($1::text IS NULL OR tenant_id = $1::text)
+		  ORDER BY total_remitted_kobo DESC LIMIT 500`, tenantOr(tenant))
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -274,7 +347,7 @@ func (q *pgQuerier) EmployerHealth(ctx context.Context) ([]EmployerHealth, error
 	out := []EmployerHealth{}
 	for rows.Next() {
 		var e EmployerHealth
-		if err := rows.Scan(&e.EmployerID, &e.EmployerName, &e.ComplianceState,
+		if err := rows.Scan(&e.TenantID, &e.EmployerID, &e.EmployerName, &e.ComplianceState,
 			&e.SchedulesTotal, &e.SchedulesPosted, &e.MonthsRemitted,
 			&e.TotalRemittedKobo, &e.LastContributionDate, &e.RemittanceHealth); err != nil {
 			return nil, err
@@ -284,12 +357,13 @@ func (q *pgQuerier) EmployerHealth(ctx context.Context) ([]EmployerHealth, error
 	return out, classify(rows.Err())
 }
 
-func (q *pgQuerier) FundAUM(ctx context.Context) ([]FundAUM, error) {
+func (q *pgQuerier) FundAUM(ctx context.Context, tenant string) ([]FundAUM, error) {
 	rows, err := q.db.QueryContext(ctx,
-		`SELECT DISTINCT ON (fund_id)
-		        fund_id, fund_name, dt::text, price_kobo, units_raw, aum_kobo
+		`SELECT DISTINCT ON (tenant_id, fund_id)
+		        tenant_id, fund_id, fund_name, dt::text, price_kobo, units_raw, aum_kobo
 		   FROM analytics.gold_fund_aum_daily
-		  ORDER BY fund_id, dt DESC`)
+		  WHERE ($1::text IS NULL OR tenant_id = $1::text)
+		  ORDER BY tenant_id, fund_id, dt DESC`, tenantOr(tenant))
 	if err != nil {
 		return nil, classify(err)
 	}
@@ -297,7 +371,7 @@ func (q *pgQuerier) FundAUM(ctx context.Context) ([]FundAUM, error) {
 	out := []FundAUM{}
 	for rows.Next() {
 		var f FundAUM
-		if err := rows.Scan(&f.FundID, &f.FundName, &f.AsOf, &f.PriceKobo, &f.UnitsRaw, &f.AumKobo); err != nil {
+		if err := rows.Scan(&f.TenantID, &f.FundID, &f.FundName, &f.AsOf, &f.PriceKobo, &f.UnitsRaw, &f.AumKobo); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -416,16 +490,34 @@ func routes(q Querier) *http.ServeMux {
 			appx.Err(w, 503, "ANALYTICS_NOT_READY", err)
 		case errors.Is(err, errUnknownMetric):
 			appx.Err(w, 400, "UNKNOWN_METRIC", err)
+		case errors.Is(err, errBadTenant):
+			appx.Err(w, 400, "BAD_TENANT", err)
 		default:
 			appx.Err(w, 500, "QUERY_FAILED", err)
 		}
+	}
+	// tenantArg extracts and validates the optional ?tenant= filter
+	// (gap #7). Empty = platform view; an unknown-but-valid tenant simply
+	// yields an empty result (WHERE tenant_id = $n matches nothing), never
+	// a cross-tenant leak.
+	tenantArg := func(w http.ResponseWriter, r *http.Request) (string, bool) {
+		t := r.URL.Query().Get("tenant")
+		if _, err := tenantFilter(t); err != nil {
+			writeErr(w, err)
+			return "", false
+		}
+		return t, true
 	}
 
 	mux.HandleFunc("GET /v1/analytics/overview", func(w http.ResponseWriter, r *http.Request) {
 		if !ready(w) {
 			return
 		}
-		o, err := q.Overview(r.Context())
+		tenant, ok := tenantArg(w, r)
+		if !ok {
+			return
+		}
+		o, err := q.Overview(r.Context(), tenant)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -437,8 +529,12 @@ func routes(q Querier) *http.ServeMux {
 		if !ready(w) {
 			return
 		}
+		tenant, ok := tenantArg(w, r)
+		if !ok {
+			return
+		}
 		ts, err := q.Timeseries(r.Context(), r.URL.Query().Get("metric"),
-			parseDate(r.URL.Query().Get("from")), parseDate(r.URL.Query().Get("to")))
+			parseDate(r.URL.Query().Get("from")), parseDate(r.URL.Query().Get("to")), tenant)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -450,7 +546,11 @@ func routes(q Querier) *http.ServeMux {
 		if !ready(w) {
 			return
 		}
-		rows, err := q.EmployerHealth(r.Context())
+		tenant, ok := tenantArg(w, r)
+		if !ok {
+			return
+		}
+		rows, err := q.EmployerHealth(r.Context(), tenant)
 		if err != nil {
 			writeErr(w, err)
 			return
@@ -462,7 +562,11 @@ func routes(q Querier) *http.ServeMux {
 		if !ready(w) {
 			return
 		}
-		funds, err := q.FundAUM(r.Context())
+		tenant, ok := tenantArg(w, r)
+		if !ok {
+			return
+		}
+		funds, err := q.FundAUM(r.Context(), tenant)
 		if err != nil {
 			writeErr(w, err)
 			return

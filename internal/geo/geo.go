@@ -36,9 +36,14 @@ const (
 )
 
 // BranchDistance pairs a branch with its distance from a query point.
+// DistanceSource marks the provenance of the number: "haversine" for
+// great-circle math (in-memory scan or PostGIS spheroid ST_Distance) or
+// "osrm" when the routing table service supplied road distances
+// (docs/GEOSPATIAL.md — routing seam).
 type BranchDistance struct {
-	Branch     branch.Branch `json:"branch"`
-	DistanceKm float64       `json:"distance_km"`
+	Branch         branch.Branch `json:"branch"`
+	DistanceKm     float64       `json:"distance_km"`
+	DistanceSource string        `json:"distance_source"`
 }
 
 // StateCoverage summarises the branch network within one state.
@@ -50,12 +55,18 @@ type StateCoverage struct {
 
 // Engine resolves geospatial queries for a tenant.
 type Engine struct {
-	br *branch.Engine
-	db *store.DB // nil → in-memory haversine path
+	br     *branch.Engine
+	db     *store.DB // nil → in-memory haversine path
+	router *Router   // nil → great-circle distances (haversine provenance)
 }
 
 // New returns the engine. db may be nil (in-memory fallback mode).
 func New(br *branch.Engine, db *store.DB) *Engine { return &Engine{br: br, db: db} }
+
+// SetRouter attaches an optional routing client (ROUTING_URL). When set,
+// Nearest re-scores its results with road distances from the routing table
+// service; any routing failure fails open to the great-circle numbers.
+func (e *Engine) SetRouter(r *Router) { e.router = r }
 
 // ValidCoord reports whether lat/lng are physically possible coordinates.
 func ValidCoord(lat, lng float64) bool {
@@ -83,17 +94,51 @@ func clampK(k int) int {
 
 // Nearest returns the k closest branches to (lat,lng), ascending by
 // distance. With a database it uses the PostGIS KNN operator; otherwise an
-// in-memory haversine scan. Un-geocoded branches are excluded.
+// in-memory haversine scan. Un-geocoded branches are excluded. When a
+// routing client is attached the result distances are re-scored with road
+// distances (provenance "osrm"); any routing failure keeps the great-circle
+// numbers (provenance "haversine").
 func (e *Engine) Nearest(tenantID string, lat, lng float64, k int) []BranchDistance {
 	k = clampK(k)
+	var out []BranchDistance
 	if e.db != nil {
-		if out, err := e.nearestPostGIS(tenantID, lat, lng, k); err == nil {
-			return out
+		if pg, err := e.nearestPostGIS(tenantID, lat, lng, k); err == nil {
+			out = pg
 		}
 		// Fall through to haversine on any PostGIS error (extension not
 		// installed, migration pending) so reads stay available.
 	}
-	return e.nearestHaversine(tenantID, lat, lng, k)
+	if out == nil {
+		out = e.nearestHaversine(tenantID, lat, lng, k)
+	}
+	return e.applyDistanceSource(lat, lng, out)
+}
+
+// applyDistanceSource marks distance provenance and, when a routing client
+// is enabled, replaces the great-circle distances with road distances from
+// the routing table service (fail-open: any error keeps the original
+// numbers and the "haversine" provenance).
+func (e *Engine) applyDistanceSource(lat, lng float64, out []BranchDistance) []BranchDistance {
+	for i := range out {
+		out[i].DistanceSource = DistanceSourceHaversine
+	}
+	if e.router == nil || !e.router.Enabled() || len(out) == 0 {
+		return out
+	}
+	targets := make([][2]float64, len(out))
+	for i, bd := range out {
+		targets[i] = [2]float64{bd.Branch.Lat, bd.Branch.Lng}
+	}
+	km, err := e.router.TableDistances(context.Background(), lat, lng, targets)
+	if err != nil {
+		return out // soft-fail: keep great-circle distances
+	}
+	for i := range out {
+		out[i].DistanceKm = km[i]
+		out[i].DistanceSource = DistanceSourceOSRM
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].DistanceKm < out[j].DistanceKm })
+	return out
 }
 
 // CoverageByState counts branches per state and how many carry coordinates.

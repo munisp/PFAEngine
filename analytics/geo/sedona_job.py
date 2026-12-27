@@ -14,9 +14,11 @@ Inputs (bronze parquet):
                 kind='branch' rows carry WGS84 points. Because
                 extract_full.py enumerates migrations, this table lands in
                 bronze automatically once 0010 is applied.
-  * ng_states.geo.json (this directory) — SIMPLIFIED placeholder polygons
-                (octagons around state capitals). Swap for GADM/NGA-OSM
-                boundaries in production; the job is unchanged.
+  * ng_states.geo.json (this directory) — real GADM 4.1 level-1 state
+                boundaries for Nigeria (36 states + FCT); see the metadata
+                block in that file and docs/GEOSPATIAL.md for the GADM
+                attribution/licence note. `fetch_gadm_ng_states.py`
+                regenerates it.
 
 Output columns (one row per state x tenant):
   tenant_id, state_code, state_name, members, branches, geocoded_branches,
@@ -26,12 +28,21 @@ Output columns (one row per state x tenant):
 
 Requirements (NOT installed at import time; see py_compile guard below):
   pip install apache-sedona pyspark==3.5.* pyarrow
-  Sedona needs a JVM; spark.jars.packages resolves
-  org.apache.sedona:sedona-spark-shaded-3.5_2.12 from Maven.
+  Sedona needs a JVM. Verified live with Spark 3.5.10 + Sedona 1.9.1 on
+  OpenJDK 17 (see docs/GEOSPATIAL.md §5). JVM jars come from one of:
+    * spark-submit --jars / spark.jars / spark.jars.packages
+      (org.apache.sedona:sedona-spark-shaded-3.5_2.12 +
+       org.datasyslab:geotools-wrapper), or
+    * SEDONA_JARS=/path/sedona-spark-shaded-3.5_2.12-x.y.z.jar,/path/geotools-wrapper-*.jar
+      (local jars, no Maven needed — used for the sandboxed live run).
 
 Run:
   LAKE=./lake SPARK_MASTER=local[*] python3 analytics/geo/sedona_job.py \
       --dt 2025-01-31
+  # small reproducible smoke without Postgres:
+  python3 analytics/geo/build_fixture_lake.py --lake /tmp/lake-fixture
+  SEDONA_JARS=... python3 analytics/geo/sedona_job.py \
+      --lake /tmp/lake-fixture --master 'local[2]' --dt 2025-01-31
 
 This module is import-safe without pyspark/sedona installed so that
 `python3 -m py_compile analytics/geo/sedona_job.py` passes in CI and in the
@@ -57,13 +68,13 @@ def states_geojson_path() -> Path:
     return HERE / "ng_states.geo.json"
 
 
-def bronze_glob(table: str) -> str:
+def bronze_glob(lake: Path, table: str) -> str:
     """All partitions of a bronze table (Hive layout from extract_full.py)."""
-    return str(LAKE / "bronze" / table / "dt=*" / "*.parquet")
+    return str(Path(lake) / "bronze" / table / "dt=*" / "*.parquet")
 
 
-def gold_out(dt: str) -> str:
-    return str(LAKE / "gold" / "geo_coverage" / f"dt={dt}")
+def gold_out(lake: Path, dt: str) -> str:
+    return str(Path(lake) / "gold" / "geo_coverage" / f"dt={dt}")
 
 
 def latest_partition(path: Path) -> str | None:
@@ -77,24 +88,37 @@ def latest_partition(path: Path) -> str | None:
     return best
 
 
-def run(dt: str, lake: Path, master: str) -> None:
+def run(dt: str, lake: Path, master: str,
+        states_path: Path | None = None) -> None:
     # ---- lazy imports: keep module importable without Spark installed ----
     from pyspark.sql import SparkSession, functions as F  # noqa: PLC0415
     from sedona.spark import SedonaContext  # noqa: PLC0415
 
-    spark = SedonaContext.builder() \
+    builder = SedonaContext.builder() \
         .appName("pfaengine-geo-coverage") \
-        .master(master) \
+        .master(master)
+    # Sedona's JVM side needs the shaded Sedona + GeoTools jars. When they
+    # are not already on the Spark classpath (e.g. spark-submit --jars or
+    # spark.jars.packages), SEDONA_JARS may carry a comma-separated list of
+    # local jar paths (handy offline / in sandboxes without Maven access).
+    if jars := os.environ.get("SEDONA_JARS", "").strip():
+        builder = builder.config("spark.jars", jars)
+    spark = builder \
         .config("spark.sql.parquet.filterPushdown", "true") \
         .getOrCreate()
     SedonaContext.create(spark) if not hasattr(spark, "sedona") else None
     spark.sparkContext.setLogLevel("WARN")
 
-    # ---- state polygons (simplified placeholders; see file metadata) ----
-    states = spark.read.format("geojson") \
+    # ---- state polygons (GADM 4.1; see file metadata block) ------------
+    raw_states = spark.read.format("geojson") \
         .option("multiLine", "true") \
-        .load(str(states_geojson_path())) \
-        .select(
+        .load(str(states_path or states_geojson_path()))
+    # A FeatureCollection document parses as one row keyed {type, features,
+    # ...}; explode it. A line-delimited feature file parses directly.
+    if "features" in raw_states.columns:
+        raw_states = raw_states.select(F.explode("features").alias("f")) \
+            .select("f.*")
+    states = raw_states.select(
             F.col("properties.state_code").alias("state_code"),
             F.col("properties.state_name").alias("state_name"),
             F.col("geometry").alias("geom"),
@@ -103,11 +127,18 @@ def run(dt: str, lake: Path, master: str) -> None:
     states.createOrReplaceTempView("states")
 
     # ---- branches from the PostGIS mirror (kind='branch') ----------------
-    branches = spark.read.parquet(bronze_glob("geo_point")) \
+    branches = spark.read.parquet(bronze_glob(lake, "geo_point")) \
         .where("kind = 'branch'")
-    # geo_point.geog round-trips as WKB/WKT text via parquet; normalise.
+    # geo_point.geog round-trips as WKB/WKT text via parquet (psycopg2
+    # returns PostGIS geography as hex EWKB text; ST_AsBinary-style exports
+    # are raw WKB bytes). Normalise all three representations.
     branches = branches.withColumn(
-        "geom", F.expr("ST_GeomFromWKB(CAST(geog AS binary))"))
+        "geom", F.expr("""
+            CASE WHEN geog IS NULL THEN NULL
+                 WHEN typeof(geog) = 'binary' THEN ST_GeomFromWKB(CAST(geog AS binary))
+                 WHEN geog RLIKE '^(00|01)[0-9A-Fa-f]+$' THEN ST_GeomFromWKB(unhex(geog))
+                 ELSE ST_GeomFromWKT(geog) END
+        """))
     branches.createOrReplaceTempView("branches")
 
     # Spatial join branches -> states.
@@ -124,7 +155,7 @@ def run(dt: str, lake: Path, master: str) -> None:
     branch_counts.createOrReplaceTempView("branch_counts")
 
     # ---- members: prefer declared state_code, else spatial join ----------
-    members = spark.read.parquet(bronze_glob("member"))
+    members = spark.read.parquet(bronze_glob(lake, "member"))
     cols = set(members.columns)
     if {"lat", "lng"} <= cols:
         members = members.withColumn(
@@ -177,8 +208,8 @@ def run(dt: str, lake: Path, master: str) -> None:
         LEFT JOIN branch_counts b ON b.state_code = s.state_code
                                AND b.tenant_id = m.tenant_id
     """)
-    gold.coalesce(1).write.mode("overwrite").parquet(gold_out(dt))
-    log.info("geo coverage written to %s", gold_out(dt))
+    gold.coalesce(1).write.mode("overwrite").parquet(gold_out(lake, dt))
+    log.info("geo coverage written to %s", gold_out(lake, dt))
     spark.stop()
 
 
@@ -188,8 +219,13 @@ def main() -> None:
                     help="gold partition date (default: today)")
     ap.add_argument("--lake", default=str(LAKE), help="lakehouse root")
     ap.add_argument("--master", default=os.environ.get("SPARK_MASTER", "local[*]"))
+    ap.add_argument("--states", default=None,
+                    help="override the state-polygon GeoJSON (default: "
+                         "ng_states.geo.json next to this file); used for "
+                         "placeholder-vs-GADM comparison runs")
     args = ap.parse_args()
-    run(args.dt, Path(args.lake), args.master)
+    run(args.dt, Path(args.lake), args.master,
+        Path(args.states) if args.states else None)
 
 
 def selftest() -> dict:

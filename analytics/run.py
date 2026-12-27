@@ -60,6 +60,7 @@ TABLE_TO_SILVER: dict[str, tuple[str, ...]] = {
     "fund": ("05_funds_nav",),
     "fund_price": ("05_funds_nav",),
     "unit_holding": ("05_funds_nav",),
+    "unit_holding_snapshot": ("05_funds_nav",),  # 0043 holdings history
     "state_snapshot": ("06_kyc_sessions",),
 }
 SILVER_TO_GOLD: dict[str, tuple[str, ...]] = {
@@ -74,6 +75,18 @@ SILVER_TO_GOLD: dict[str, tuple[str, ...]] = {
 }
 TABLE_TO_GOLD_DIRECT: dict[str, tuple[str, ...]] = {
     "benefit_claim": ("07_retirement_pipeline",),
+}
+
+# Inverse of SILVER_TO_GOLD: gold model -> silver models it reads. A gold
+# model can read silvers whose upstream bronze tables are NOT dirty (e.g.
+# gold_02 joins silver_employers); because every run builds models in a
+# fresh in-memory DuckDB, those silvers must be rebuilt in the same run
+# even when only one of their siblings is dirty. Deriving this from
+# SILVER_TO_GOLD keeps it covered by the dependency-map drift test in
+# cdc_test.py (which re-derives both directions from the model SQL).
+GOLD_TO_SILVER: dict[str, tuple[str, ...]] = {
+    g: tuple(s for s, golds in SILVER_TO_GOLD.items() if g in golds)
+    for g in {g for golds in SILVER_TO_GOLD.values() for g in golds}
 }
 
 # Arrow -> Postgres type map for the analytics schema export, keyed by
@@ -189,6 +202,12 @@ def select_models(dirty_tables: set[str]) -> tuple[set[str], set[str]] | None:
         gold.update(g)
     for s in silver:
         gold.update(SILVER_TO_GOLD.get(s, ()))
+    # Gold models are rebuilt in a fresh DuckDB session, so every silver
+    # table they read must exist in-session — rebuild those silvers too,
+    # even when their upstream bronze tables are clean (silver rebuilds
+    # are cheap, deterministic passes over bronze).
+    for g in list(gold):
+        silver.update(GOLD_TO_SILVER.get(g, ()))
     return silver, gold
 
 
@@ -246,6 +265,51 @@ def clear_cdc_partitions(lake: str | Path, tables: set[str]) -> int:
             log.info("cleared CDC compacted partition for %s "
                      "(full extract is authoritative)", t)
     return removed
+
+
+# ---- lineage (docs/ANALYTICS.md gap #4) ----
+
+LINEAGE_REL = "lineage.json"
+
+
+def build_lineage(gold_tables: list[str],
+                  gold_counts: dict | None = None) -> dict:
+    """The lake's lineage document: model inventory, the curated
+    table->model dependency map (the same map that drives CDC incremental
+    rebuilds, so it cannot drift silently — lineage_test.py re-derives it
+    from the SQL and fails on drift), and a pointer to the run manifest.
+    """
+    silver = [stem for stem, _ in _load_models(SILVER_DIR)]
+    gold = [stem for stem, _ in _load_models(GOLD_DIR)]
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "models": {"silver": silver, "gold": gold},
+        "tables": {  # model stem -> lake/warehouse table it builds
+            "silver": {s: f"silver_{s.split('_', 1)[1]}" for s in silver},
+            "gold": {g: f"gold_{g.split('_', 1)[1]}" for g in gold},
+        },
+        "dependencies": {
+            "table_to_silver": {k: list(v) for k, v in TABLE_TO_SILVER.items()},
+            "silver_to_gold": {k: list(v) for k, v in SILVER_TO_GOLD.items()},
+            "table_to_gold_direct": {k: list(v)
+                                     for k, v in TABLE_TO_GOLD_DIRECT.items()},
+        },
+        "run_manifest": "bronze/_manifest.json",
+        "gold_rows": gold_counts or {},
+        "gold_tables_built": gold_tables,
+    }
+
+
+def write_lineage(lake: str | Path, gold_tables: list[str],
+                  gold_counts: dict | None = None) -> dict:
+    """Write lake/lineage.json through the lake I/O adapter (so the S3
+    mirror / OpenDAL backends get it too) and return the document."""
+    doc = build_lineage(gold_tables, gold_counts)
+    lakeio.open_lake(lake).write_text(
+        LINEAGE_REL, json.dumps(doc, indent=2))
+    log.info("wrote %s (%d silver, %d gold models)", LINEAGE_REL,
+             len(doc["models"]["silver"]), len(doc["models"]["gold"]))
+    return doc
 
 
 def export_gold(con, dsn: str, gold_tables: list[str]) -> dict:
@@ -368,6 +432,18 @@ def main(argv: list[str] | None = None) -> int:
                             silver_only=silver_only, gold_only=gold_only)
     finally:
         pass
+
+    # Lineage artefact (gap #4): models inventory + dependency map +
+    # manifest reference, refreshed every run. Row counts are
+    # best-effort (incremental runs may skip untouched models).
+    gold_counts: dict = {}
+    for t in gold:
+        try:
+            gold_counts[t] = con.execute(
+                f"SELECT count(*) FROM {t}").fetchone()[0]
+        except Exception:  # noqa: BLE001 — lineage must never break a run
+            log.debug("lineage: no row count for %s", t)
+    write_lineage(a.lake, gold, gold_counts)
 
     if not a.skip_export:
         if not export_dsn:

@@ -284,8 +284,11 @@ type deps struct {
 	payMu        sync.Mutex
 	paySchedules map[string]payroll.Schedule
 	// Geospatial engine: PostGIS-backed when DATABASE_URL is set, in-memory
-	// haversine otherwise. Wraps the branch registry.
-	geo *geo.Engine
+	// haversine otherwise. Wraps the branch registry. geocoder is the
+	// Nominatim-compatible address→coordinate client (GEOCODE_URL; nil =
+	// disabled); the routing seam (ROUTING_URL) hangs off the geo engine.
+	geo      *geo.Engine
+	geocoder *geo.Geocoder
 	// Wave-3 scheduler jobs: idempotency ledger for batch statement
 	// generation, keyed tenant|member|period (durable artifact is the
 	// blobstore PDF when a store is configured).
@@ -673,6 +676,12 @@ func main() {
 
 	// Geospatial: PostGIS KNN when Postgres is up, in-memory haversine else.
 	d.geo = geo.New(d.branch, geoDB)
+	// Routing seam (optional): road distances via OSRM/BRouter when
+	// ROUTING_URL is set; fails open to great-circle distances otherwise.
+	d.geo.SetRouter(geo.NewRouterFromEnv())
+	// Geocoding seam (optional): Nominatim-compatible address→coordinate
+	// resolution when GEOCODE_URL is set; advisory only.
+	d.geocoder = geo.NewGeocoderFromEnv()
 
 	// --- Wave 13 Track A: e-sign ---
 	// Digital agreement execution (R1 PenCom digitalisation circular):
@@ -1424,6 +1433,7 @@ var apiRoutes = []routeEntry{
 	{"GET", "/api/v1/branches", func(d *deps) http.HandlerFunc { return d.branchList }},
 	{"POST", "/api/v1/branches", func(d *deps) http.HandlerFunc { return d.branchAdd }},
 	{"GET", "/api/v1/branches/{id}/availability", func(d *deps) http.HandlerFunc { return d.branchAvailability }},
+	{"POST", "/api/v1/branches/{id}/geocode", func(d *deps) http.HandlerFunc { return d.branchGeocode }},
 	{"POST", "/api/v1/appointments", func(d *deps) http.HandlerFunc { return d.apptBook }},
 	{"GET", "/api/v1/appointments", func(d *deps) http.HandlerFunc { return d.apptList }},
 	{"POST", "/api/v1/appointments/{id}/transition", func(d *deps) http.HandlerFunc { return d.apptTransition }},

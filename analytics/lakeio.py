@@ -52,7 +52,10 @@ def open_lake(lake) -> "LakeIO":
         uri = lake
     if uri:
         return OpenDALLake(uri)
-    return LocalLake(Path(lake))
+    # Optional S3 write-through mirror (LAKE_S3_*, docs/ANALYTICS.md
+    # gap #6). Lazy import to avoid a cycle (lakes3 imports this module).
+    import lakes3
+    return lakes3.from_env(Path(lake))
 
 
 def _check_rel(rel: str) -> str:

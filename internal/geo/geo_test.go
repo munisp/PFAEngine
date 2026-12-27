@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"math"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/munisp/pfaengine/internal/branch"
@@ -160,17 +161,33 @@ func TestPostGIS(t *testing.T) {
 		if _, err := tx.ExecContext(context.Background(), `CREATE EXTENSION IF NOT EXISTS postgis`); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(context.Background(), `
+		if _, err := tx.ExecContext(context.Background(), `
 			CREATE TABLE IF NOT EXISTS geo_point (
 				kind text NOT NULL, tenant_id text NOT NULL, entity_id text NOT NULL,
 				geog geography(Point,4326) NOT NULL,
 				updated_at timestamptz NOT NULL DEFAULT now(),
-				PRIMARY KEY (kind, tenant_id, entity_id))`)
+				PRIMARY KEY (kind, tenant_id, entity_id))`); err != nil {
+			return err
+		}
+		// Mirror migration 0010's GiST index so the KNN proof below works on
+		// fresh databases too.
+		_, err := tx.ExecContext(context.Background(),
+			`CREATE INDEX IF NOT EXISTS geo_point_geog_gist ON geo_point USING gist (geog)`)
 		return err
 	})
 	if err != nil {
 		t.Skipf("PostGIS unavailable (extension/table): %v", err)
 	}
+
+	// Proof marker 1: the extension is really installed (not just creatable).
+	var extVersion string
+	if err := db.WithTenant(context.Background(), tenant, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(context.Background(),
+			`SELECT extversion FROM pg_extension WHERE extname = 'postgis'`).Scan(&extVersion)
+	}); err != nil {
+		t.Fatalf("postgis extension missing after CREATE EXTENSION: %v", err)
+	}
+	t.Logf("postgis extension version: %s (KNN path required below)", extVersion)
 
 	// Fresh registry under the test tenant so branch IDs line up with the
 	// geo_point mirror (Nearest joins PostGIS entity IDs back onto it).
@@ -207,6 +224,60 @@ func TestPostGIS(t *testing.T) {
 	}
 	if d := out[1].DistanceKm; d < 15 || d > 25 {
 		t.Fatalf("PostGIS Lagos→Ikeja = %.2f km, want ~18 km", d)
+	}
+	// No router attached: provenance must be the great-circle marker.
+	for _, bd := range out {
+		if bd.DistanceSource != DistanceSourceHaversine {
+			t.Fatalf("DistanceSource = %q, want %q", bd.DistanceSource, DistanceSourceHaversine)
+		}
+	}
+
+	// Proof marker 2: EXPLAIN must show the KNN operator executing
+	// database-side (not the in-memory haversine fallback). Two angles:
+	//  a) the default plan contains the <-> operator;
+	//  b) with enable_sort=off the planner can ONLY satisfy the ORDER BY via
+	//     the GiST KNN index scan (geo_point_geog_gist) — proving the
+	//     index-backed KNN path is live.
+	explain := func(extra string) string {
+		plan := ""
+		err := db.WithTenant(context.Background(), tenant, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(context.Background(), extra); err != nil {
+				return err
+			}
+			rows, err := tx.QueryContext(context.Background(), `
+				EXPLAIN SELECT entity_id
+				FROM geo_point
+				WHERE kind = 'branch' AND tenant_id = $1
+				ORDER BY geog <-> ST_SetSRID(ST_MakePoint($2, $3), 4326)::geography
+				LIMIT $4`, tenant, lagosIslandLng, lagosIslandLat, 2)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var line string
+				if err := rows.Scan(&line); err != nil {
+					return err
+				}
+				plan += line + "\n"
+			}
+			return rows.Err()
+		})
+		if err != nil {
+			t.Fatalf("EXPLAIN KNN query: %v", err)
+		}
+		return plan
+	}
+	if plan := explain(`SET LOCAL enable_sort = on`); !strings.Contains(plan, "<->") {
+		t.Fatalf("KNN operator <-> absent from plan (fallback suspected):\n%s", plan)
+	} else {
+		t.Logf("default plan (KNN operator present):\n%s", plan)
+	}
+	if plan := explain(`SET LOCAL enable_sort = off`); !strings.Contains(plan, "Index Scan") ||
+		!strings.Contains(plan, "geo_point_geog_gist") {
+		t.Fatalf("KNN GiST index geo_point_geog_gist cannot serve the query; plan:\n%s", plan)
+	} else {
+		t.Logf("KNN GiST index plan (enable_sort=off):\n%s", plan)
 	}
 
 	// In-memory fallback must agree with PostGIS on ordering.

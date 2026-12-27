@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Api } from '../api';
+import RealMap from '../map/RealMap';
+import { NG_CENTER } from '../map/osmStyle';
+import { supportsWebGL } from '../map/webgl';
 import { Empty, ErrMsg, Notice, Td, Th, humanApiErr } from '../ui';
 
-// BranchMap — staff geospatial view (GEOSPATIAL tranche).
+// BranchMap — staff geospatial view (GEOSPATIAL tranche, MapLibre upgrade).
 //
-// "Geolibre" interpretation: the libre/open-source mapping stack is
-// MapLibre GL + OpenStreetMap tiles. maplibre-gl is NOT yet in
-// apps/staff-portal/package.json, so this view deliberately renders WITHOUT
-// adding a build dependency: an SVG schematic of Nigeria (lat 4..14,
-// lng 2..15 bounding box) with branch markers and a click-to-query
-// nearest-branch tool, powered by /api/v1/geo/branches/nearest and
-// /api/v1/geo/coverage. To upgrade to real tiles later:
-//   npm i maplibre-gl && render <maplibregl.Map> with an OSM raster style —
-//   the data plumbing below (fetchers, marker model) carries over as-is.
+// "Geolibre" = the libre/open-source mapping stack: MapLibre GL rendering
+// OpenStreetMap tiles. The primary view is a real interactive map
+// (src/map/RealMap.tsx) with ranked branch markers, popup distances and
+// click-to-query nearest branches, powered by /api/v1/geo/branches/nearest
+// and /api/v1/geo/coverage. WebGL is required for MapLibre; devices without
+// it (old hardware, locked-down browsers, some VMs) gracefully degrade to
+// the original self-contained SVG schematic below — same fetchers, same
+// data, no functionality lost beyond pan/zoom. Tiles can be self-hosted
+// later by swapping one URL (see src/map/osmStyle.ts, docs/GEOSPATIAL.md).
 
 interface GeoBranch {
   id: string; name: string; state: string; city: string;
@@ -24,8 +27,8 @@ interface StateCoverage { state: string; branches: number; has_geo: number }
 // Nigeria bounding box used server-side for data-quality soft-flagging.
 const NG = { minLat: 4, maxLat: 14, minLng: 2, maxLng: 15 };
 
-// Rough simplified Nigeria outline (placeholder; replace with a real
-// boundary GeoJSON or MapLibre tiles when maplibre-gl is added).
+// Rough simplified Nigeria outline for the no-WebGL fallback schematic
+// (the real map renders GADM-accurate geography via OSM tiles).
 const NG_OUTLINE: [number, number][] = [ // [lng, lat]
   [2.7, 6.3], [3.0, 6.4], [3.6, 6.4], [4.3, 6.1], [4.5, 5.8], [5.0, 4.7],
   [6.0, 4.4], [7.0, 4.4], [8.0, 4.6], [8.5, 4.8], [8.5, 5.5], [9.2, 5.9],
@@ -49,6 +52,7 @@ export default function BranchMap({ api }: { api: Api }) {
   const [pin, setPin] = useState<[number, number] | null>(null); // [lat, lng]
   const [outsideNg, setOutsideNg] = useState(false);
   const [err, setErr] = useState('');
+  const webgl = useMemo(supportsWebGL, []);
 
   // The geo endpoints are not yet on the typed Api client (api.ts is a
   // shared file); call them directly with the same auth/tenant headers.
@@ -64,13 +68,6 @@ export default function BranchMap({ api }: { api: Api }) {
     return res;
   }, [api]);
 
-  useEffect(() => {
-    get('/api/v1/geo/coverage')
-      .then(r => r.json())
-      .then((body: { states: StateCoverage[] }) => { setCoverage(body.states); setErr(''); })
-      .catch((e: Error) => setErr(humanApiErr(e)));
-  }, [get]);
-
   const queryNearest = useCallback(async (lat: number, lng: number) => {
     try {
       const r = await get(`/api/v1/geo/branches/nearest?lat=${lat}&lng=${lng}&k=10`);
@@ -80,25 +77,35 @@ export default function BranchMap({ api }: { api: Api }) {
     } catch (e) { setErr(humanApiErr(e)); }
   }, [get]);
 
-  const onMapClick = (e: React.MouseEvent<SVGSVGElement>) => {
+  useEffect(() => {
+    get('/api/v1/geo/coverage')
+      .then(r => r.json())
+      .then((body: { states: StateCoverage[] }) => { setCoverage(body.states); setErr(''); })
+      .catch((e: Error) => setErr(humanApiErr(e)));
+    // Seed branch markers around the country's centre so the map opens
+    // with live data instead of an empty canvas (no query pin yet).
+    void queryNearest(NG_CENTER[1], NG_CENTER[0]);
+  }, [get, queryNearest]);
+
+  const pick = useCallback((lat: number, lng: number) => {
+    setPin([lat, lng]);
+    void queryNearest(lat, lng);
+  }, [queryNearest]);
+
+  const onSchematicClick = (e: React.MouseEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const [lat, lng] = inv(
       (e.clientX - rect.left) * (W / rect.width),
       (e.clientY - rect.top) * (H / rect.height),
     );
-    setPin([lat, lng]);
-    void queryNearest(lat, lng);
+    pick(lat, lng);
   };
 
   const markers = useMemo(() => {
     const ranked = new Map(nearest.map((d, i) => [d.branch.id, i]));
-    const merged: { b: GeoBranch; rank?: number; km?: number }[] = [];
-    for (const d of nearest) {
-      if (d.branch.lat || d.branch.lng) {
-        merged.push({ b: d.branch, rank: ranked.get(d.branch.id), km: d.distance_km });
-      }
-    }
-    return merged;
+    return nearest
+      .filter(d => d.branch.lat || d.branch.lng)
+      .map(d => ({ b: d.branch, rank: ranked.get(d.branch.id) }));
   }, [nearest]);
 
   const totalBranches = coverage.reduce((s, c) => s + c.branches, 0);
@@ -109,34 +116,40 @@ export default function BranchMap({ api }: { api: Api }) {
     <section>
       <h2>Branch map &amp; coverage</h2>
       <p className="muted">
-        Schematic SVG map (MapLibre GL + OSM tiles can replace this when maplibre-gl is added —
-        see docs/GEOSPATIAL.md). Click anywhere to find the nearest branches.
+        {webgl
+          ? 'Interactive map (MapLibre GL + OpenStreetMap tiles). Click anywhere to find the nearest branches.'
+          : 'WebGL unavailable — showing the schematic fallback map. Click anywhere to find the nearest branches.'}
       </p>
       <ErrMsg msg={err} />
 
-      <svg viewBox={`0 0 ${W} ${H}`} onClick={onMapClick} role="application"
-        aria-label="Schematic map of Nigeria — click to query the nearest branches"
-        style={{ width: '100%', maxWidth: W, background: 'var(--info-soft)', border: '1px solid var(--border)', borderRadius: 8, cursor: 'crosshair' }}>
-        <polygon
-          points={NG_OUTLINE.map(([lng, lat]) => `${x(lng)},${y(lat)}`).join(' ')}
-          fill="var(--ok-soft)" stroke="var(--ok)" strokeWidth={1.5} />
-        {markers.map(({ b, rank }) => (
-          <g key={b.id}>
-            <circle cx={x(b.lng)} cy={y(b.lat)} r={rank === 0 ? 7 : 4}
-              fill={rank === 0 ? 'var(--err)' : 'var(--info)'} stroke="#fff" strokeWidth={1.5}>
-              <title>{b.name} — {b.city}, {b.state}</title>
-            </circle>
-            {rank !== undefined && (
-              <text x={x(b.lng) + 8} y={y(b.lat) - 6} fontSize={11} fill="var(--ink)">
-                {rank + 1}. {b.name}
-              </text>
-            )}
-          </g>
-        ))}
-        {pin && (
-          <circle cx={x(pin[1])} cy={y(pin[0])} r={5} fill="none" stroke="var(--err)" strokeWidth={2} strokeDasharray="3 2" />
-        )}
-      </svg>
+      {webgl ? (
+        <RealMap nearest={nearest} pin={pin} onPick={pick} />
+      ) : (
+        <svg viewBox={`0 0 ${W} ${H}`} onClick={onSchematicClick} role="application"
+          aria-label="Schematic map of Nigeria — click to query the nearest branches"
+          data-testid="schematic-map"
+          style={{ width: '100%', maxWidth: W, background: 'var(--info-soft)', border: '1px solid var(--border)', borderRadius: 8, cursor: 'crosshair' }}>
+          <polygon
+            points={NG_OUTLINE.map(([lng, lat]) => `${x(lng)},${y(lat)}`).join(' ')}
+            fill="var(--ok-soft)" stroke="var(--ok)" strokeWidth={1.5} />
+          {markers.map(({ b, rank }) => (
+            <g key={b.id}>
+              <circle cx={x(b.lng)} cy={y(b.lat)} r={rank === 0 ? 7 : 4}
+                fill={rank === 0 ? 'var(--err)' : 'var(--info)'} stroke="#fff" strokeWidth={1.5}>
+                <title>{b.name} — {b.city}, {b.state}</title>
+              </circle>
+              {rank !== undefined && (
+                <text x={x(b.lng) + 8} y={y(b.lat) - 6} fontSize={11} fill="var(--ink)">
+                  {rank + 1}. {b.name}
+                </text>
+              )}
+            </g>
+          ))}
+          {pin && (
+            <circle cx={x(pin[1])} cy={y(pin[0])} r={5} fill="none" stroke="var(--err)" strokeWidth={2} strokeDasharray="3 2" />
+          )}
+        </svg>
+      )}
       {outsideNg && <Notice tone="warn">Query point is outside Nigeria — results may be sparse (diaspora mode).</Notice>}
 
       {nearest.length > 0 && (

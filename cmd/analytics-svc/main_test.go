@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -18,36 +20,44 @@ type fakeQuerier struct {
 	employers []EmployerHealth
 	funds     []FundAUM
 	err       error // injected failure (e.g. errNotReady)
+
+	// lastTenant records the tenant filter the handler passed through, so
+	// tests can prove the ?tenant= parameter reaches the query layer.
+	lastTenant string
 }
 
-func (f *fakeQuerier) Overview(context.Context) (*Overview, error) {
+func (f *fakeQuerier) Overview(_ context.Context, tenant string) (*Overview, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
+	f.lastTenant = tenant
 	return f.overview, nil
 }
 
-func (f *fakeQuerier) Timeseries(_ context.Context, metric string, _, _ *time.Time) (*Timeseries, error) {
+func (f *fakeQuerier) Timeseries(_ context.Context, metric string, _, _ *time.Time, tenant string) (*Timeseries, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
+	f.lastTenant = tenant
 	if metric != "member_growth" {
 		return nil, errUnknownMetric
 	}
 	return f.ts, nil
 }
 
-func (f *fakeQuerier) EmployerHealth(context.Context) ([]EmployerHealth, error) {
+func (f *fakeQuerier) EmployerHealth(_ context.Context, tenant string) ([]EmployerHealth, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
+	f.lastTenant = tenant
 	return f.employers, nil
 }
 
-func (f *fakeQuerier) FundAUM(context.Context) ([]FundAUM, error) {
+func (f *fakeQuerier) FundAUM(_ context.Context, tenant string) ([]FundAUM, error) {
 	if f.err != nil {
 		return nil, f.err
 	}
+	f.lastTenant = tenant
 	return f.funds, nil
 }
 
@@ -267,5 +277,193 @@ func TestCDCStatusWithWatermark(t *testing.T) {
 	}
 	if body.LagSeconds < 4 || body.Tables["member"].Events != 40 {
 		t.Fatalf("lag/tables: %+v", body)
+	}
+}
+
+// ---- tenant scoping (gap #7) ----
+
+func TestTenantValidation(t *testing.T) {
+	h := routes(&fakeQuerier{overview: &Overview{KycFunnel: []FunnelStage{}}})
+	// Invalid tenant shapes are rejected before any query runs.
+	for _, bad := range []string{
+		"' OR '1'='1", "a b", "../x", "t;DROP", "", "*",
+		"-lead-dash", string(make([]byte, 65)),
+	} {
+		if bad == "" {
+			continue // empty means platform view, tested below
+		}
+		rr := get(t, h, "/v1/analytics/overview?tenant="+url.QueryEscape(bad))
+		if rr.Code != 400 {
+			t.Fatalf("tenant %q: got %d, want 400", bad, rr.Code)
+		}
+		var body map[string]string
+		if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if body["code"] != "BAD_TENANT" {
+			t.Fatalf("tenant %q: code = %q", bad, body["code"])
+		}
+	}
+}
+
+func TestTenantFilterPassedThrough(t *testing.T) {
+	fq := &fakeQuerier{overview: &Overview{KycFunnel: []FunnelStage{}}}
+	h := routes(fq)
+	if rr := get(t, h, "/v1/analytics/overview"); rr.Code != 200 {
+		t.Fatalf("platform view: got %d", rr.Code)
+	}
+	if fq.lastTenant != "" {
+		t.Fatalf("default must stay the platform view, tenant=%q", fq.lastTenant)
+	}
+	if rr := get(t, h, "/v1/analytics/overview?tenant=acme-pfa"); rr.Code != 200 {
+		t.Fatalf("tenant view: got %d", rr.Code)
+	}
+	if fq.lastTenant != "acme-pfa" {
+		t.Fatalf("tenant filter not passed through: %q", fq.lastTenant)
+	}
+}
+
+// TestPGTwoTenantNoLeak proves at the query layer that the ?tenant=
+// filter can never return another tenant's rows. It needs a live
+// Postgres with the analytics schema exported by analytics/run.py —
+// guarded by TEST_DATABASE_URL like the Python export test.
+func TestPGTwoTenantNoLeak(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+
+	// Build a minimal two-tenant gold schema (dropped on cleanup), so the
+	// test is idempotent and side-effect free.
+	stmts := []string{
+		`CREATE SCHEMA IF NOT EXISTS analytics`,
+		`CREATE TABLE analytics.gold_member_growth_daily (
+		    tenant_id TEXT, dt DATE, new_members BIGINT,
+		    new_active_members BIGINT, total_members BIGINT,
+		    total_active_members BIGINT)`,
+		`INSERT INTO analytics.gold_member_growth_daily VALUES
+		    ('tt-a', '2024-01-05', 1, 1, 2, 2),
+		    ('tt-b', '2024-01-05', 1, 1, 1, 1)`,
+		`CREATE TABLE analytics.gold_fund_aum_daily (
+		    dt DATE, tenant_id TEXT, fund_id TEXT, fund_name TEXT,
+		    price_kobo BIGINT, units_raw BIGINT, aum_kobo BIGINT,
+		    data_quality TEXT, total_aum_kobo BIGINT)`,
+		`INSERT INTO analytics.gold_fund_aum_daily VALUES
+		    ('2024-06-01', 'tt-a', 'FUND_A', 'Fund A', 10000, 100000000, 10000, 'snapshot', 10000),
+		    ('2024-06-01', 'tt-b', 'FUND_B', 'Fund B', 20000, 200000000, 40000, 'snapshot', 40000)`,
+		`CREATE TABLE analytics.gold_contribution_monthly_by_employer (
+		    tenant_id TEXT, employer_id TEXT, employer_name TEXT, month DATE,
+		    contributions BIGINT, distinct_members BIGINT, gross_kobo BIGINT,
+		    employee_kobo BIGINT, employer_kobo BIGINT, voluntary_kobo BIGINT)`,
+		`INSERT INTO analytics.gold_contribution_monthly_by_employer VALUES
+		    ('tt-a', 'emp-a', 'Acme', '2024-05-01', 2, 2, 30000, 12000, 18000, 0),
+		    ('tt-b', 'emp-b', 'Zulu', '2024-05-01', 1, 1, 70000, 30000, 40000, 0)`,
+		`CREATE TABLE analytics.gold_case_sla_compliance (
+		    tenant_id TEXT, month DATE, case_type TEXT, queue TEXT,
+		    total_cases BIGINT, open_cases BIGINT, resolved_cases BIGINT,
+		    breached_cases BIGINT, sla_compliance_bps BIGINT,
+		    avg_resolution_hours DOUBLE PRECISION)`,
+		`INSERT INTO analytics.gold_case_sla_compliance VALUES
+		    ('tt-a', '2024-06-01', 'COMPLAINT', 'service', 1, 0, 1, 0, 10000, 24.0),
+		    ('tt-b', '2024-06-01', 'FRAUD', 'fraud', 1, 1, 0, 1, 0, NULL)`,
+		`CREATE TABLE analytics.gold_kyc_funnel (
+		    tenant_id TEXT, stage_order INT, stage TEXT, sessions BIGINT)`,
+		`INSERT INTO analytics.gold_kyc_funnel VALUES
+		    ('tt-a', 1, 'started', 5), ('tt-a', 5, 'auto_approved', 4),
+		    ('tt-b', 1, 'started', 7), ('tt-b', 5, 'auto_approved', 1)`,
+	}
+	db2, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+	db2.SetMaxOpenConns(1)
+	if _, err := db2.ExecContext(ctx, `DROP TABLE IF EXISTS
+	    analytics.gold_member_growth_daily, analytics.gold_fund_aum_daily,
+	    analytics.gold_contribution_monthly_by_employer,
+	    analytics.gold_case_sla_compliance, analytics.gold_kyc_funnel`); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range stmts {
+		if _, err := db2.ExecContext(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := &pgQuerier{db: db2}
+	t.Cleanup(func() {
+		db2.ExecContext(context.Background(), `DROP TABLE IF EXISTS
+		    analytics.gold_member_growth_daily, analytics.gold_fund_aum_daily,
+		    analytics.gold_contribution_monthly_by_employer,
+		    analytics.gold_case_sla_compliance, analytics.gold_kyc_funnel`)
+	})
+
+	// Tenant A sees only tenant A numbers.
+	ov, err := q.Overview(ctx, "tt-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ov.TotalMembers != 2 || ov.AumKobo != 10000 || ov.LastMonthGrossKobo != 30000 {
+		t.Fatalf("tt-a overview leaked or wrong: %+v", ov)
+	}
+	var started int64
+	for _, st := range ov.KycFunnel {
+		if st.Stage == "started" {
+			started = st.Sessions
+		}
+	}
+	if started != 5 {
+		t.Fatalf("tt-a funnel leaked: %+v", ov.KycFunnel)
+	}
+
+	// Tenant B sees only tenant B numbers.
+	ovB, err := q.Overview(ctx, "tt-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovB.TotalMembers != 1 || ovB.AumKobo != 40000 || ovB.LastMonthGrossKobo != 70000 {
+		t.Fatalf("tt-b overview leaked or wrong: %+v", ovB)
+	}
+
+	// Platform view is the explicit aggregation: 2 + 1 members, and the
+	// AUM of the shared NAV date summed across tenants.
+	ovP, err := q.Overview(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovP.TotalMembers != 3 || ovP.AumKobo != 50000 {
+		t.Fatalf("platform aggregation wrong: %+v", ovP)
+	}
+
+	// Unknown tenant: empty result, never a leak.
+	ovU, err := q.Overview(ctx, "no-such-tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ovU.TotalMembers != 0 || ovU.AumKobo != 0 || len(ovU.KycFunnel) != 0 {
+		t.Fatalf("unknown tenant must be empty: %+v", ovU)
+	}
+	tsU, err := q.Timeseries(ctx, "member_growth", nil, nil, "no-such-tenant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tsU.Points) != 0 {
+		t.Fatalf("unknown tenant timeseries must be empty: %+v", tsU.Points)
+	}
+
+	// Timeseries: tenant filter vs platform view.
+	tsA, err := q.Timeseries(ctx, "member_growth", nil, nil, "tt-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tsA.Points) != 1 || tsA.Points[0].Value2 != 1 {
+		t.Fatalf("tt-a member_growth wrong: %+v", tsA.Points)
+	}
+	fundsB, err := q.FundAUM(ctx, "tt-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fundsB) != 1 || fundsB[0].FundID != "FUND_B" {
+		t.Fatalf("tt-b funds leaked: %+v", fundsB)
 	}
 }

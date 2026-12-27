@@ -148,6 +148,34 @@ func (e *Engine) Branches(tenantID, state string) []Branch {
 	return out
 }
 
+// Get returns one branch by ID (tenant-scoped).
+func (e *Engine) Get(tenantID, id string) (Branch, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	b, ok := e.branches[id]
+	if !ok || b.TenantID != tenantID {
+		return Branch{}, errors.New("branch: not found")
+	}
+	return *b, nil
+}
+
+// SetCoords updates a branch's coordinates (geocoding seam — see
+// internal/geo/geocode.go) and write-through persists the snapshot like
+// AddBranch does.
+func (e *Engine) SetCoords(tenantID, id string, lat, lng float64) (Branch, error) {
+	e.mu.Lock()
+	b, ok := e.branches[id]
+	if !ok || b.TenantID != tenantID {
+		e.mu.Unlock()
+		return Branch{}, errors.New("branch: not found")
+	}
+	b.Lat, b.Lng = lat, lng
+	cp := *b
+	e.mu.Unlock()
+	persist.Save(e.sink, "branch.branch", tenantID, id, cp)
+	return cp, nil
+}
+
 // Availability returns free slot indexes for a branch on a date.
 func (e *Engine) Availability(tenantID, branchID, date string) ([]int, error) {
 	b, err := e.getBranch(tenantID, branchID)

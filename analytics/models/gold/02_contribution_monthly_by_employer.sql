@@ -1,7 +1,9 @@
 -- gold_contribution_monthly_by_employer: remittance value/volume per
--- employer per month. All amounts integer kobo (DA-03).
+-- tenant per employer per month (tenant scoping, gap #7). All amounts
+-- integer kobo (DA-03).
 CREATE OR REPLACE TABLE gold_contribution_monthly_by_employer AS
 SELECT
+    c.tenant_id                                 AS tenant_id,
     COALESCE(c.employer_id, '(unattributed)')   AS employer_id,
     COALESCE(e.employer_name, '(unattributed)') AS employer_name,
     c.contribution_month                        AS month,
@@ -14,5 +16,5 @@ SELECT
 FROM silver_contributions c
 LEFT JOIN silver_employers e ON e.employer_id = c.employer_id
 WHERE c.contribution_month IS NOT NULL
-GROUP BY 1, 2, 3
-ORDER BY 3, 1;
+GROUP BY 1, 2, 3, 4
+ORDER BY 1, 4, 2;

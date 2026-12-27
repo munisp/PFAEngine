@@ -127,14 +127,31 @@ def write_fixture_lake(lake: Path) -> None:
         "currency": ["NGN"],
     })
     write_bronze(lake, "fund_price", {
-        "fund_id": ["FUND_II", "FUND_II"],
-        "price_date": pa.array([date(2024, 5, 31), date(2024, 6, 1)], type=pa.date32()),
-        "price_kobo": [150_00, 160_00],
+        "fund_id": ["FUND_II"] * 3,
+        # 2024-05-28 predates every snapshot (approx fallback);
+        # 2024-05-31 / 2024-06-01 are snapshot-covered.
+        "price_date": pa.array([date(2024, 5, 28), date(2024, 5, 31),
+                                date(2024, 6, 1)], type=pa.date32()),
+        "price_kobo": [150_00, 150_00, 160_00],
     })
     write_bronze(lake, "unit_holding", {
         "rsa_id": ["r1", "r2"],
         "fund_id": ["FUND_II", "FUND_II"],
         "units_raw": [100_000_000, 100_000_000],       # 1 unit each
+    })
+    # 0043 holdings history: r1 held 0.5 units as of 2024-05-30 and
+    # 1.0 unit as of 2024-06-01. Price dates at/after 2024-05-30 use
+    # the point-in-time position (data_quality='snapshot'); earlier
+    # dates fall back to current unit_holding (approx).
+    write_bronze(lake, "unit_holding_snapshot", {
+        "tenant_id": ["t1", "t1"],
+        "member_id": ["r1", "r1"],
+        "fund_id": ["FUND_II", "FUND_II"],
+        "units_raw": [50_000_000, 100_000_000],
+        "as_of_date": pa.array([date(2024, 5, 30), date(2024, 6, 1)],
+                               type=pa.date32()),
+        "source": ["backfill", "backfill"],
+        "created_at": pa.array([ts(2024, 5, 31), ts(2024, 6, 2)], type=TS),
     })
     write_bronze(lake, "ops_case", {
         "id": ["case-1", "case-2"],
@@ -240,11 +257,24 @@ class FixtureLake(unittest.TestCase):
         self.assertEqual((n, gross, vol), (2, 430_000_00, 5_000_00))
 
     def test_fund_aum_kobo_math(self):
-        # 2 units (2e8 raw) at 15000/16000 kobo per unit.
         rows = self.q("SELECT dt, aum_kobo, total_aum_kobo "
                       "FROM gold_fund_aum_daily ORDER BY dt")
+        # 2024-05-28: no snapshot coverage -> current units (2 x 1e8 raw)
+        # at 15000 kobo/unit (approximation).
         self.assertEqual(rows[0][1:], (2 * 150_00, 2 * 150_00))
-        self.assertEqual(rows[1][1:], (2 * 160_00, 2 * 160_00))
+        # 2024-05-31: snapshot says 0.5 units as of 2024-05-30.
+        self.assertEqual(rows[1][1:], (50_000_000 * 150_00 // 100_000_000,) * 2)
+        # 2024-06-01: latest snapshot (2024-05-31) says 1.0 unit at 16000.
+        self.assertEqual(rows[2][1:], (160_00, 160_00))
+
+    def test_fund_aum_data_quality_flag(self):
+        # The approximation is explicit, never silent: pre-snapshot dates
+        # are flagged 'approx_current_units', snapshot-covered dates
+        # 'snapshot' (docs/ANALYTICS.md gap #5).
+        rows = self.q("SELECT dt, data_quality FROM gold_fund_aum_daily "
+                      "ORDER BY dt")
+        self.assertEqual([r[1] for r in rows],
+                         ["approx_current_units", "snapshot", "snapshot"])
 
     def test_case_sla(self):
         rows = self.q("SELECT case_type, total_cases, breached_cases, sla_compliance_bps "
@@ -304,7 +334,7 @@ class TestGoldExport(unittest.TestCase):
         gold = run.build_models(con, tmp)
         counts = run.export_gold(con, dsn, gold)
         con.close()
-        self.assertEqual(counts["gold_fund_aum_daily"], 2)
+        self.assertEqual(counts["gold_fund_aum_daily"], 3)
         import psycopg2
         pg = psycopg2.connect(dsn)
         try:

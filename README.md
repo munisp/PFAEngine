@@ -24,7 +24,7 @@ rules/               versioned rule packs (NFR-19, SCM-15, REG-08)
 docs/                traceability matrix, scorecard, runbooks, live-verification transcripts
 ```
 
-## Current status (Wave 28 — final)
+## Current status (Wave 29)
 
 The platform is **production-shaped and production-honest**: every
 component is scored in [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md)
@@ -33,23 +33,32 @@ transcript in-repo), simulator/hermetic-verified, or unrun/external-only.
 Highlights:
 
 - **Ledger**: Postgres WORM journal (HA live-drilled — streaming
-  replication, RPO=0 failover) with TigerBeetle adopted behind the
-  fail-closed AC-05 gate (5/6 capabilities evidenced; only the full 72h
-  soak outstanding — `cmd/tbsoak`).
+  replication, RPO=0 failover; read-replica routing shipped) with
+  TigerBeetle adopted behind the fail-closed AC-05 gate (5/6 capabilities
+  evidenced; only the full 72h soak outstanding — `cmd/tbsoak`).
 - **Live-verified**: Temporal workflows, Permify staff policy plane
   (per-pack claimsfast), Keycloak OIDC (real 26.0.8), APISIX API plane
   (load-tested), Kafka (KRaft, acks=-1 on the wire), Dapr sidecar,
   OpenSearch audit search (+ reindex), MLflow tracking.
+- **Data plane (Wave 29)**: medallion lakehouse with tenant-scoped gold
+  and WORM holdings history; CDC proven live docker-less via test_decoding
+  (peek-then-commit, zero-loss resume, replay convergence); dbt-duckdb
+  build green; S3 bronze mirror code-complete.
+- **Geospatial (Wave 29)**: PostGIS 3.3.2 live with index-proven KNN,
+  geocoding seam (real Nominatim call), routing seam (real OSRM,
+  provenance-marked), Apache Sedona executed live against real GADM
+  boundaries, staff map on MapLibre+OSM with WebGL→SVG fallback.
 - **Member surface**: PWA (store-ready for TWA), Flutter app, WhatsApp /
   USSD / SMS channels, staff portal; device_id capture feeding the
-  fraud stack (champion v4, four honest challenger gate rejections).
+  fraud stack (champion v4, five honest challenger gate rejections).
 - **Rails**: Mojaloop DFSP connector (simulator-verified), Paystack /
   OPay / NIP instant top-ups with signed settlement webhooks, Remita —
   all fail-closed when credentials are absent.
 - **What remains is external, not code**: PenCom bilateral specs, vendor
   credentials, store enrollment, Mojaloop hub onboarding, the TB 72h
-  soak, the first CI live-stack run, and Postgres ops hardening — the
-  single runbook is [docs/GO-LIVE.md](docs/GO-LIVE.md).
+  soak, the first CI live-stack run, Postgres ops hardening, and the
+  commercially-licensed boundary swap (GADM is non-commercial-only) —
+  the single runbook is [docs/GO-LIVE.md](docs/GO-LIVE.md).
 
 ## Quick start
 

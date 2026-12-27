@@ -270,23 +270,27 @@ manual `pg_ctl promote` (RTO ≈ 12.7 s operator-bound) and no service
 supported a read DSN at drill time. **Executor: platform ops** (DBA
 role).
 
-1. **Read-replica routing (`READ_DATABASE_URL`)** — lands in Wave 28:
-   services gain a separate read DSN so the hot standby carries read
-   load, not just HA duty. Rollout: set `READ_DATABASE_URL` per service
-   to the standby (or pgbouncer read pool), verify read traffic shifts
+1. **Read-replica routing (`READ_DATABASE_URL`)** — **shipped in Wave
+   28** (`appx.ReadDSN()`, live-proven two-DSN routing in
+   `internal/store/read_replica_routing_test.go`; wired into
+   analytics-svc and the audit read paths — verify/Export/reindex).
+   Rollout: set `READ_DATABASE_URL` per service to the standby (or
+   pgbouncer read pool), verify read traffic shifts
    (`pg_stat_activity` on the replica), keep `DATABASE_URL` as the
    single write target. Rollback: unset `READ_DATABASE_URL`.
-2. **Failover-manager adoption (Patroni/repmgr)** — lands in Wave 28 as
-   the automated successor to the manual drill: detection, fencing, and
-   promotion without an operator in the loop, driving RTO from
-   operator-bound (~12.7 s manual) toward the manager's loop time.
-   Adoption checklist: pick the manager, template its config against the
-   tuned `deploy/tuning/postgresql.conf`, rehearse the same Drill B
-   failure (kill primary → automatic promote → services reconnect), and
-   document the new RTO in PG-HA.md's gap list.
-3. **Old-primary rejoin** — enable `wal_log_hints = on` (or data
-   checksums) so `pg_rewind` can rejoin a promoted-then-replaced primary
-   without a full `pg_basebackup` (PG-HA.md §8 item 4).
+2. **Failover-manager adoption (Patroni/repmgr)** — documented in
+   [PG-HA.md](PG-HA.md) §8 (Wave 28) as the automated successor to the
+   manual drill: detection, fencing, and promotion without an operator
+   in the loop, driving RTO from operator-bound (~12.7 s manual) toward
+   the manager's loop time. Adoption checklist: pick the manager,
+   template its config against the tuned
+   `deploy/tuning/postgresql.conf`, rehearse the same Drill B failure
+   (kill primary → automatic promote → services reconnect), and document
+   the new RTO in PG-HA.md's gap list.
+3. **Old-primary rejoin** — `wal_log_hints = on` **shipped in Wave 28**
+   in `deploy/tuning/postgresql.conf` (validated on PG 15.18), so
+   `pg_rewind` can rejoin a promoted-then-replaced primary without a
+   full `pg_basebackup` (PG-HA.md §5).
 4. **Synchronous-standby decision** — async replication admits RPO > 0
    under lag; `synchronous_standby_names` is a latency-vs-durability
    product decision to take before go-live (PG-HA.md §8 item 2).
@@ -296,3 +300,47 @@ role).
 
 Unblocks: read scale-out, automated RTO, and the last Postgres score
 headroom in [PRODUCTION-READINESS.md](PRODUCTION-READINESS.md).
+
+## H. Geospatial + lakehouse data operations (Wave 29 closures)
+
+**Geospatial — code complete and live-verified; data/infra choices remain.**
+Executor: platform ops + data.
+
+1. **Boundary licence swap (required before commercial use)** — the
+   Sedona analytics boundaries ship as GADM 4.1 level-1
+   (`analytics/geo/ng_states.geo.json`), which is **non-commercial-only
+   licensed**. Procure or derive a commercially-usable boundary set
+   (GRID3 Nigeria, National Bureau of Statistics, or OSM-derived) and
+   re-run `analytics/geo/fetch_gadm_ng_states.py`'s transform against it
+   (the script's `NAME_1`→state_code map and loud-failure checks are the
+   integration points). See [GEOSPATIAL.md](GEOSPATIAL.md) §6.
+2. **Geocoding** — seam shipped (`internal/geo/geocode.go`, live-verified
+   against public Nominatim). Production: self-host Nominatim (OSM) and
+   set `GEOCODE_URL`; public-instance use must respect the OSM usage
+   policy (1 req/s — the client self-throttles). Backfill:
+   `scripts/geocode-backfill.sh`.
+3. **Routing** — seam shipped (`internal/geo/routing.go`,
+   OSRM/BRouter-compatible, live-verified against the public OSRM demo;
+   responses carry `distance_source: "osrm"|"haversine"` provenance).
+   Production: self-host OSRM or the team's OpenRide/BRouter engine and
+   set `ROUTING_URL`; unset falls back to great-circle automatically.
+4. **Tiles** — the staff map renders MapLibre + OSM raster with a WebGL
+   → SVG-schematic fallback. For offline/sovereign operation, self-host
+   tiles (Martin or pg_tileserv directly off `geo_point`) — roadmap.
+
+**Lakehouse — pipelines verified; durable-object home remains.**
+
+5. **Bronze mirror to object storage** — `analytics/lakes3.py` is
+   code-complete (stdlib SigV4, FS fallback, `LAKE_S3_REQUIRED` fail
+   closed). Set `LAKE_S3_BUCKET`, `LAKE_S3_ENDPOINT`,
+   `LAKE_S3_ACCESS_KEY`, `LAKE_S3_SECRET_KEY` against the production
+   bucket (the platform blobstore's S3/MinIO works).
+6. **CDC connector choice** — the docker-less `pgcdc` path
+   (test_decoding slot) is live-verified with transcripts
+   ([CDC.md](CDC.md)); the Debezium connector remains the production
+   option on a docker host (compose profile + `deploy/debezium/
+   register.sh`). Either way: monitor slot retained-bytes — an inactive
+   logical slot pins WAL forever.
+
+Unblocks: commercially-clean geo analytics, production geocoding/
+routing, durable lake storage, and near-real-time analytics freshness.

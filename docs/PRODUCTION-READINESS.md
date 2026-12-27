@@ -28,7 +28,7 @@ one of three tiers:
 
 | Component | Score | Evidence | Remaining gaps |
 |---|---|---|---|
-| PostgreSQL (system of record) | **8.5/10** | WORM journal (`0013`/`0017`), reversal-only corrections, tuning file validated live against PG 15.18; HA drill: streaming replication at 5 ms visibility / 0-byte replay lag, crash recovery redo exact to the acknowledged LSN, failover drill RPO=0, RTO ≈ 12.7 s manual ([PG-HA.md](PG-HA.md)) | Automated failover manager (Patroni/repmgr) and read-replica routing (`READ_DATABASE_URL`) land in Wave 28; multi-AZ untested; async-only replication; old-primary rejoin (pg_rewind) needs `wal_log_hints`; no soak |
+| PostgreSQL (system of record) | **9/10** | WORM journal (`0013`/`0017`), reversal-only corrections, tuning file validated live against PG 15.18; HA drill: streaming replication at 5 ms visibility / 0-byte replay lag, crash recovery redo exact to the acknowledged LSN, failover drill RPO=0, RTO ≈ 12.7 s manual; read-replica routing shipped (`READ_DATABASE_URL` via `appx.ReadDSN`, live-proven two-DSN routing, Wave 28); `wal_log_hints` shipped for pg_rewind rejoin (Wave 28); **PostGIS 3.3.2 extension live-verified in Wave 29** (migration `0010` now runs everywhere; restore kit at `/mnt/agents/toolchains/postgis-debs/`) ([PG-HA.md](PG-HA.md)) | Automated failover manager (Patroni/repmgr) documented, not adopted; multi-AZ untested; async-only replication; no soak |
 | Temporal (durable workflows) | **9.5/10** | All workflows exercised live against a real Temporal server, zero-retry completion, worker kill/restart resume, RTS-SLA breach fail-closed ([TEMPORAL-LIVE.md](TEMPORAL-LIVE.md), [SCHEDULER-WORKFLOWS.md](SCHEDULER-WORKFLOWS.md)) | Scale-out dispatch tuning is ops-level |
 | Permify (staff policy plane) | **9.5/10** | Live-verified against Permify v1.7.2 incl. attribute negation; choke-point middleware across member-svc/employer-portal/benefit; per-pack claimsfast payout gate (`benefit_claim:cf-NNNNNN`); role-sync live relationship writes; shadow→enforce staged ([PERMIFY.md](PERMIFY.md)) | Enforce is opt-in per deploy (`PERMIFY_MODE`); in-code dual control remains primary |
 | Keycloak (staff OIDC) | **9/10** | Live run against real Keycloak 26.0.8 (sha1-verified download); end-to-end token issuance through identity-svc; live-found mapper bug fixed; in-house HMAC authn remains primary ([KEYCLOAK.md](KEYCLOAK.md)) | Optional alternative issuer; realm IaC/external DB sizing is ops-level |
@@ -36,8 +36,10 @@ one of three tiers:
 | Kafka (event backbone, AR-01) | **8.5/10** | Live single-node KRaft 3.8.1; producer tuning verified on the wire (acks=-1, batch, lz4); consumer-group restart behaviour; 3 live-found bugs fixed ([KAFKA-LIVE.md](KAFKA-LIVE.md)) | Live run was single-node; multi-broker cluster drill is ops-level |
 | Dapr (optional sidecar) | **8/10** | Adopted Wave 24; live-verified end-to-end with real daprd v1.19.3; fail-soft Noop when `DAPR_HTTP_PORT` unset; never on the money path ([DAPR.md](DAPR.md)) | Optional; k8s annotations need a Dapr-enabled cluster |
 | OpenSearch (audit search) | **8/10** | Live end-to-end against 2.19.1: write-through + `GET /v1/audit/search`, tuning keys boot-checked, 5 live-found bugs fixed; `POST /v1/audit/reindex` repairs outage windows (Wave 26, gateway whitelist fix Wave 27) ([OPENSEARCH-LIVE.md](OPENSEARCH-LIVE.md)) | Single node, security disabled (dev profile); no ISM/rollover |
-| TigerBeetle (ledger hot path, AC-05 gated) | **8/10** | Real 0.17.0 cluster drills (Wave 26): quorum commits, failover with zero failed writes / zero double-applies, backup-restore, ledger replay parity vs PG shadow; Wave 27: dual-control evidence export live + shortened 20-min soak (132,427 entries, 0 errors, 40/40 parity ticks). **5 of 6 AC-05 capabilities pass** ([TIGERBEETLE.md](TIGERBEETLE.md), `deploy/tb-gate-evidence.json`) | Only the full 72 h soak is outstanding (`TB_SOAK_MINUTES=4320 go run ./cmd/tbsoak`); drills ran 2-of-3 replicas on a 4 GiB sandbox — production rerun on real hosts; boot-time cluster-replay restore is future work. Gate stays fail-closed: `LEDGER_BACKEND` default `postgres` |
+| TigerBeetle (ledger hot path, AC-05 gated) | **8/10** | Real 0.17.0 cluster drills (Wave 26): quorum commits, failover with zero failed writes / zero double-applies, backup-restore, ledger replay parity vs PG shadow; Wave 27: dual-control evidence export live + shortened 20-min soak (132,427 entries, 0 errors, 40/40 parity ticks); Wave 28: 60-min soak (167,123 entries / 217,379 transfers, 0 errors, 115/115 parity ticks, mid-soak replica kill recovered; a destroyed 90-min attempt honestly recorded) + export bundles to object storage. **5 of 6 AC-05 capabilities pass** ([TIGERBEETLE.md](TIGERBEETLE.md), `deploy/tb-gate-evidence.json`) | Only the full 72 h soak is outstanding (`TB_SOAK_MINUTES=4320 go run ./cmd/tbsoak`); drills ran 2-of-3 replicas on a 4 GiB sandbox — production rerun on real hosts; boot-time cluster-replay restore is future work. Gate stays fail-closed: `LEDGER_BACKEND` default `postgres` |
 | MLflow tracking | verified | Register/promote mirrored to a live tracking server ([MLFLOW.md](MLFLOW.md)) | Compose service never run in-sandbox (no docker) |
+| Lakehouse + analytics (AR data plane) | **8/10** | Medallion bronze/silver/gold over hive-partitioned parquet + DuckDB, least-privilege roles, transactional gold swaps, 164 analytics tests green; **CDC proven live in Wave 29 without docker** via `analytics/pgcdc.py` (test_decoding logical slot, peek-then-commit durability, zero-loss resume with WAL pinned, crash-window replay convergence, tombstone semantics — transcript: [cdc-live-transcript.txt](cdc-live-transcript.txt), [CDC.md](CDC.md)); holdings history (`0043` WORM `unit_holding_snapshot` + honest backfill + explicit `data_quality`), tenant-scoped gold + `?tenant=` no-leak (Wave 29); dbt-duckdb build 13/13 PASS ([ANALYTICS.md](ANALYTICS.md)) | Debezium path remains the production connector (unrun — docker); S3 lake mirror code-complete (`lakes3.py`) but no real bucket configured; gold cross-tenant platform view aggregates query-time; eKYC JSON coupling guarded by drift test, still a manual sync point |
+| Geospatial | **8/10** | **PostGIS 3.3.2 live in Wave 29** — extension created for real, migration `0010` applied, KNN proven via EXPLAIN GiST index scan (not fallback); geocoding seam live-verified with a real Nominatim call (Tafawa Balewa Square → 6.4470740, 3.4015101) + backfill script; routing seam live-verified against public OSRM (Ikeja 21.95 km road vs ~18 km great-circle, `distance_source` provenance); **Apache Sedona live in Wave 29** (Spark 3.5.10 + Sedona 1.9.1 on Java 17, 4 spec bugs fixed by first execution, real **GADM 4.1** level-1 boundaries — 37 features, placeholder-vs-real deltas documented); staff map on real MapLibre+OSM tiles with WebGL→SVG fallback ([GEOSPATIAL.md](GEOSPATIAL.md)) | **GADM licence is non-commercial-only** — production swap to GRID3/NBS/OSM boundaries documented; self-hosted Nominatim + OSRM/BRouter (OpenRide) are ops-level; tile self-host (Martin/pg_tileserv) roadmap; Sedona scheduling + employer/agent layers roadmap |
 
 ## Tier 2 — SIMULATOR / HERMETIC-VERIFIED
 
@@ -56,7 +58,7 @@ one of three tiers:
 | open-appsec WAF | **6/10** | Real v1beta1 policy authored and statically validated (schema cross-checked against the upstream parser); agent + shm transport **never run** — no docker daemon in any wave sandbox ([OPENAPPSEC.md](OPENAPPSEC.md)) | [GO-LIVE.md](GO-LIVE.md) §F — first live run on CI/docker host |
 | TigerBeetle 72 h soak | (gates the flip) | Harness ready (`cmd/tbsoak`, `TB_SOAK_MINUTES=4320`); shortened 20-min soak passed; `soak-test-72h` stays `passed: false` in `deploy/tb-gate-evidence.json` | [GO-LIVE.md](GO-LIVE.md) §E |
 | Full-stack CI live verification | — | `.github/workflows/live-stack.yml` (Wave 28) runs the openappsec/keycloak/dapr full stack on GitHub-hosted runners with docker; first real run pending | [GO-LIVE.md](GO-LIVE.md) §F |
-| Postgres failover manager + read-replica routing | — | HA primitives live-verified; automated promotion (Patroni/repmgr) and `READ_DATABASE_URL` routing land in Wave 28 | [GO-LIVE.md](GO-LIVE.md) §G |
+| Postgres failover manager | — | HA primitives live-verified; read-replica routing shipped (Wave 28); automated promotion (Patroni/repmgr) documented in [PG-HA.md](PG-HA.md) §8, not adopted | [GO-LIVE.md](GO-LIVE.md) §G |
 | Apple/Google org store enrollment | — | Release runbook + CI signing path written, untested without real keystores ([APP-STORE-RELEASE.md](APP-STORE-RELEASE.md)) | [GO-LIVE.md](GO-LIVE.md) §C |
 | Real Mojaloop hub onboarding | — | See Tier 2 | [GO-LIVE.md](GO-LIVE.md) §D |
 | Multi-AZ / network-partition drills | — | All live drills (PG, TB, Kafka) ran on one kernel/disk | Ops environment — [GO-LIVE.md](GO-LIVE.md) §E/§G |
@@ -79,8 +81,8 @@ What stands between this repository and go-live is **not code**: it is the
 enumerated set of external actions in [docs/GO-LIVE.md](GO-LIVE.md) —
 PenCom bilateral specifications, vendor credentials, store enrollment,
 Mojaloop hub onboarding, the TigerBeetle 72 h soak, the first CI
-live-stack run, and Postgres operations hardening (failover manager,
-read-replica routing).
+live-stack run, and Postgres operations hardening (failover manager
+adoption, synchronous-standby decision, multi-AZ).
 
 ## Complete remaining-gaps list
 
@@ -100,14 +102,23 @@ read-replica routing).
    stack on docker-enabled runners; WAF k8s coverage gap remains.
    → GO-LIVE §F
 7. **Postgres operations** — automated failover manager adoption,
-   read-replica routing rollout, `wal_log_hints` for pg_rewind,
-   synchronous-standby decision, multi-AZ drill. → GO-LIVE §G
+   synchronous-standby decision, multi-AZ drill. (Read-replica routing
+   shipped Wave 28; `wal_log_hints` for pg_rewind shipped Wave 28;
+   PostGIS extension live-verified Wave 29.) → GO-LIVE §G
 8. **OpenSearch production profile** — security plugin + TLS, ISM/rollover
    for daily `audit-*` indices.
 9. **ML operations** — nightly re-embedding/snapshot publication job;
    A5-ring residual model work.
 10. **TigerBeetle operational hardening** — production-host rerun of all
-    drills (2-of-3 replica sandbox caveat), export bundles to object
-    storage, boot-time cluster-replay restore.
+    drills (2-of-3 replica sandbox caveat), boot-time cluster-replay
+    restore. (Export bundles to object storage shipped Wave 28.)
+11. **Geospatial production data** — swap GADM boundaries to a
+    commercially-licensed source (GRID3/NBS/OSM — GADM is
+    non-commercial-only); self-hosted Nominatim geocoding and
+    OSRM/BRouter routing; tile self-host. → [GEOSPATIAL.md](GEOSPATIAL.md) roadmap
+12. **Lakehouse operations** — real S3 bucket for the bronze mirror
+    (`lakes3.py` is code-complete); Debezium connector bring-up on a
+    docker host (pgcdc/test_decoding is the verified docker-less path);
+    eKYC payload-shape sync is manual (drift-guarded). → [CDC.md](CDC.md), [ANALYTICS.md](ANALYTICS.md)
 11. **Store release mechanics** — `package-lock.json` for member-pwa CI
     builds, first local `bubblewrap init` commit, macOS runner for iOS.
