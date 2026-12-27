@@ -128,6 +128,115 @@ def _batch(changes: list[str], base: int = 0x100):
     return out
 
 
+class SlotFakeSource:
+    """Slot-faithful FakeSource: peek(n) returns at most n rows WITHOUT
+    consuming; advance(lsn) consumes everything up to lsn. Models the
+    real pg_logical_slot semantics the micro-batch window relies on."""
+
+    def __init__(self, rows: list[tuple[str, int, str]],
+                 tables=("member", "contribution", "fund_price")):
+        self._rows = list(rows)
+        self.tables = set(tables)
+        self.slot = SLOT
+        self.advanced: list[str] = []
+        self.peeked_limits: list[int] = []
+
+    def peek(self, n):
+        self.peeked_limits.append(n)
+        return self._rows[:n]
+
+    def advance(self, upto_lsn):
+        self.advanced.append(upto_lsn)
+        upto = pgcdc.lsn_to_int(upto_lsn)
+        self._rows = [r for r in self._rows
+                      if pgcdc.lsn_to_int(r[0]) > upto]
+
+    def confirmed_flush_lsn(self):
+        return self.advanced[-1] if self.advanced else "0/0"
+
+    def close(self):
+        pass
+
+
+class TestClipWindow(unittest.TestCase):
+    def test_no_commit_returns_empty(self):
+        rows = _batch([INSERT_LINE])[:-1]  # drop the COMMIT line
+        self.assertEqual(pgcdc.clip_window(rows), [])
+
+    def test_byte_budget_cuts_at_commit_boundary(self):
+        rows = _batch([INSERT_LINE], base=0x100) + _batch(
+            ["table public.member: INSERT: id[text]:'M2' pin[text]:'PIN2'"],
+            base=0x200)
+        # Budget that fits the first txn but not both.
+        budget = sum(len(d) for _, _, d in _batch([INSERT_LINE]))
+        clipped = pgcdc.clip_window(rows, budget)
+        self.assertEqual([d for _, _, d in clipped],
+                         [d for _, _, d in _batch([INSERT_LINE])])
+        self.assertTrue(pgcdc._COMMIT_RE.match(clipped[-1][2]))
+
+    def test_first_transaction_may_overshoot_budget(self):
+        rows = _batch([INSERT_LINE,
+                       "table public.member: INSERT: id[text]:'M2'"])
+        clipped = pgcdc.clip_window(rows, 10)  # smaller than one line
+        self.assertEqual(clipped, rows)  # whole first txn: progress
+
+
+class TestMicroBatching(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pgcdc-mb-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "bronze").mkdir(parents=True, exist_ok=True)
+
+    def compacted_ids(self):
+        p = (self.tmp / "bronze" / "member" / cdc.CDC_PARTITION
+             / "part-cdc.parquet")
+        return sorted(r["id"] for r in pq.read_table(p).to_pylist()) \
+            if p.exists() else []
+
+    def test_byte_budget_flushes_per_transaction(self):
+        rows = _batch([INSERT_LINE], base=0x100) + _batch(
+            ["table public.member: INSERT: id[text]:'M2' pin[text]:'PIN2'"],
+            base=0x200)
+        src = SlotFakeSource(rows)
+        budget = sum(len(d) for _, _, d in _batch([INSERT_LINE]))
+        rc = pgcdc.run_pgcdc("postgres://fake", self.tmp, slot=SLOT,
+                             source=src, once=True,
+                             max_batch_bytes=budget)
+        self.assertEqual(rc, 0)
+        # two flushes -> two advances, each at a COMMIT boundary
+        self.assertEqual(src.advanced, ["0/102", "0/202"])
+        self.assertEqual(self.compacted_ids(), ["M1", "M2"])
+
+    def test_giant_transaction_grows_peek_window(self):
+        changes = ["table public.member: INSERT: id[text]:'G%d'" % i
+                   for i in range(9)]
+        src = SlotFakeSource(_batch(changes, base=0x100))
+        rc = pgcdc.run_pgcdc("postgres://fake", self.tmp, slot=SLOT,
+                             source=src, once=True, batch_size=4)
+        self.assertEqual(rc, 0)
+        # peek limit doubled 4 -> 8 -> 16 until the COMMIT was visible
+        self.assertEqual(src.peeked_limits[:3], [4, 8, 16])
+        # exactly one advance, to the COMMIT of the single txn
+        self.assertEqual(src.advanced, ["0/10A"])  # COMMIT lsn (base+10)
+        self.assertEqual(len(self.compacted_ids()), 9)
+
+    def test_idle_backoff_sleeps_exponentially(self):
+        src = SlotFakeSource([])
+        sleeps: list[float] = []
+        import time as _time
+        orig = pgcdc.time.sleep
+        pgcdc.time.sleep = lambda s: sleeps.append(s)  # type: ignore
+        try:
+            pgcdc.run_pgcdc("postgres://fake", self.tmp, slot=SLOT,
+                            source=src, once=False, max_batches=4,
+                            poll_seconds=0.01, idle_backoff=2.0,
+                            max_poll_seconds=0.05)
+        finally:
+            pgcdc.time.sleep = orig  # type: ignore
+        self.assertEqual(sleeps, [0.01, 0.02, 0.04])
+        self.assertIsInstance(_time.sleep(0), type(None))  # no real sleep
+
+
 class TestPeekThenCommit(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="pgcdc-test-"))

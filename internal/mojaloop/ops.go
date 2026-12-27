@@ -136,6 +136,7 @@ func (e *Engine) commitInbound(tenant string, in IncomingTransfer, party Party, 
 		}); err != nil {
 			return Transfer{}, fmt.Errorf("mojaloop: inbound post: %w", err)
 		}
+		e.markPosted(ref)
 	}
 	t, err := e.transition(tenant, in.TransferID, StateReceived, StateCommitted)
 	if err != nil {
@@ -235,6 +236,7 @@ func (e *Engine) Payout(ctx context.Context, tenant, rsaPIN string, amount money
 	}); err != nil {
 		return Transfer{}, fmt.Errorf("mojaloop: reserve post: %w", err)
 	}
+	e.markPosted(ref)
 	t, _, _ := e.upsert(tenant, id, func(tr *Transfer) {
 		*tr = Transfer{
 			TenantID: tenant, TransferID: id,
@@ -286,6 +288,7 @@ func (e *Engine) reverseReserve(tenant string, t Transfer, memberID string) erro
 		}); err != nil {
 			return fmt.Errorf("mojaloop: reversal post: %w", err)
 		}
+		e.markPosted(revRef)
 	}
 	if _, err := e.transition(tenant, t.TransferID, StateReserved, StateAborted); err != nil {
 		return err
@@ -340,6 +343,7 @@ func (e *Engine) FulfilCallback(ctx context.Context, tenant, transferID, fulfil 
 			}); err != nil {
 				return Transfer{}, "", fmt.Errorf("mojaloop: settle post: %w", err)
 			}
+			e.markPosted(settleRef)
 		}
 		t, err := e.transition(tenant, transferID, StateCommitted, StateSettled)
 		if err != nil {
@@ -367,6 +371,7 @@ func (e *Engine) FulfilCallback(ctx context.Context, tenant, transferID, fulfil 
 			}); err != nil {
 				return Transfer{}, "", fmt.Errorf("mojaloop: reversal post: %w", err)
 			}
+			e.markPosted(revRef)
 		}
 		t, err := e.transition(tenant, transferID, StateAborted, StateReversed)
 		if err != nil {

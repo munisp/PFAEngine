@@ -61,11 +61,16 @@ pub struct Ledger {
     accounts: HashMap<String, Account>,
     entries: Vec<Entry>,
     seq: u64,
+    /// Running debit-normal movement per account (debit minus credit),
+    /// maintained incrementally on every journal append. Balance is O(1)
+    /// instead of a journal rescan — the value is exactly what a full
+    /// replay computes (Wave 31 perf; mirrors the Go engine's index).
+    net: HashMap<String, i128>,
 }
 
 impl Ledger {
     pub fn new() -> Self {
-        Ledger { accounts: HashMap::new(), entries: Vec::new(), seq: 0 }
+        Ledger { accounts: HashMap::new(), entries: Vec::new(), seq: 0, net: HashMap::new() }
     }
 
     pub fn open_account(&mut self, a: Account) -> Result<(), LedgerError> {
@@ -98,6 +103,9 @@ impl Ledger {
         }
         if deb != cred || deb == 0 {
             return Err(LedgerError::Unbalanced);
+        }
+        for p in &postings {
+            *self.net.entry(p.account_id.clone()).or_insert(0) += p.debit as i128 - p.credit as i128;
         }
         self.seq += 1;
         let e = Entry {
@@ -135,25 +143,23 @@ impl Ledger {
             Some(a) => a,
             None => return 0,
         };
-        let mut bal: i128 = 0;
-        for e in &self.entries {
-            for p in &e.postings {
-                if p.account_id != account_id {
-                    continue;
-                }
-                if a.kind.normal_debit() {
-                    bal += p.debit as i128 - p.credit as i128;
-                } else {
-                    bal += p.credit as i128 - p.debit as i128;
-                }
-            }
-        }
-        bal as Kobo
+        let n = self.net.get(account_id).copied().unwrap_or(0);
+        let signed = if a.kind.normal_debit() { n } else { -n };
+        signed as Kobo
     }
 
     /// Deterministic replay: rebuild balances from the journal (FR-306).
+    /// Served from the incremental projection in O(accounts) — identical
+    /// values to a full journal rescan.
     pub fn trial_balance(&self) -> HashMap<String, Kobo> {
-        self.accounts.keys().map(|id| (id.clone(), self.balance(id))).collect()
+        self.accounts
+            .iter()
+            .map(|(id, a)| {
+                let n = self.net.get(id).copied().unwrap_or(0);
+                let signed = if a.kind.normal_debit() { n } else { -n };
+                (id.clone(), signed as Kobo)
+            })
+            .collect()
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -217,5 +223,47 @@ mod tests {
         }
         let tb = l.trial_balance();
         assert_eq!(tb.get("custody-cash"), Some(&10_000));
+    }
+
+    /// Wave 31: the incremental projection must equal a full journal
+    /// rescan after mixed posts and a reversal.
+    #[test]
+    fn projection_matches_full_replay() {
+        fn replay(l: &Ledger, account_id: &str) -> Kobo {
+            let kind = l.accounts[account_id].kind;
+            let mut bal: i128 = 0;
+            for e in &l.entries {
+                for p in &e.postings {
+                    if p.account_id != account_id {
+                        continue;
+                    }
+                    if kind.normal_debit() {
+                        bal += p.debit as i128 - p.credit as i128;
+                    } else {
+                        bal += p.credit as i128 - p.debit as i128;
+                    }
+                }
+            }
+            bal as Kobo
+        }
+        let mut l = setup();
+        let first = l.post("t1", "c", "r0", vec![
+            Posting { account_id: "custody-cash".into(), debit: 7_700, credit: 0 },
+            Posting { account_id: "member-rsa:m1".into(), debit: 0, credit: 7_700 },
+        ]).unwrap();
+        for i in 1..64 {
+            l.post("t1", "c", &format!("r{}", i), vec![
+                Posting { account_id: "custody-cash".into(), debit: 1_000 + i, credit: 0 },
+                Posting { account_id: "member-rsa:m1".into(), debit: 0, credit: 1_000 + i },
+            ]).unwrap();
+        }
+        l.reverse(&first.id, "correction").unwrap();
+        for id in ["custody-cash", "member-rsa:m1"] {
+            assert_eq!(l.balance(id), replay(&l, id), "balance({id}) diverged from replay");
+        }
+        let tb = l.trial_balance();
+        for id in ["custody-cash", "member-rsa:m1"] {
+            assert_eq!(tb.get(id), Some(&replay(&l, id)), "trial_balance({id}) diverged");
+        }
     }
 }

@@ -165,25 +165,39 @@ Relationship writes/deletes also invalidate the decision cache.
 | Permify down/timeout (500ms, `PERMIFY_TIMEOUT`) | fall back to in-process RBAC (`permify-failopen`) | **DENY** — 503 `AUTHZ_UNAVAILABLE` (`permify-failclosed`) |
 | Permify denies | 403 `FORBIDDEN` (enforce) / logged (shadow) | 403 `FORBIDDEN` (enforce) / logged (shadow) |
 | `PERMIFY_URL` unset | in-process RBAC (current behavior) | in-process RBAC (current behavior) |
-| Malformed `PERMIFY_TIMEOUT`/`PERMIFY_CACHE_TTL` | defaults (500ms/30s) + logged warning | same |
+| Malformed `PERMIFY_TIMEOUT`/`PERMIFY_CACHE_TTL` | defaults (500ms/10s) + logged warning | same |
 
 Money and approvals NEVER proceed on a policy-plane outage when Permify
 is configured — this is the documented ApprovalGate behavior.
 
 ## Cache semantics & revocation SLA
 
-- Only **allow** decisions are cached (TTL default 30s,
-  `PERMIFY_CACHE_TTL`); denials are never cached, so a fresh grant takes
-  effect on the very next check.
+Wave 31 hardened the decision cache (the choke-point middleware was
+paying one Permify `permissions/check` HTTP call per request; hot staff
+routes now absorb repeats in-process):
+
+- Only **allow** decisions are cached (TTL default **10s** — tightened
+  from 30s in Wave 31 — `PERMIFY_CACHE_TTL`; an explicit **`0` disables
+  the cache** for revocation-critical rollouts at full check QPS);
+  denials are never cached, so a fresh grant takes effect on the very
+  next check.
 - Relationship writes/deletes **invalidate the whole cache immediately**
   (`WriteRelationship`/`DeleteRelationship`), so local revocations are
   instant.
-- Worst-case revocation latency for changes made OUTSIDE the client
-  (another pod, direct API): ≤ cache TTL (**revocation SLA ≤ 30s**).
-  Reduce `PERMIFY_CACHE_TTL` for tighter SLAs at the cost of check QPS.
+- **Worst-case revocation delay for changes made OUTSIDE the client**
+  (another pod, direct API): ≤ cache TTL — i.e. **≤10s at the default,
+  and ≤30s even if operators raise the TTL back to the pre-Wave-31
+  value**. Do not configure `PERMIFY_CACHE_TTL` above 30s: that is the
+  documented revocation-SLA envelope.
 - Cache keys include tenant, entity, permission, subject, and the ABAC
   context (two requests differing only in check-context attributes never
-  share an entry).
+  share an entry). The client never pins `snap_token`s (checks run at
+  "latest"), so the TTL is the only staleness bound.
+- **Metrics**: `Client.CacheStats()` returns cumulative allow-cache
+  hits/misses (process-local, like the cache). A healthy hot-route
+  deployment should show a high hit ratio; zero hits with climbing
+  misses means the cache was disabled (`PERMIFY_CACHE_TTL=0`), the TTL
+  collapsed, or relationship-write invalidations are churning.
 
 ## Status — Wave 21 (Permify completion)
 
@@ -257,10 +271,31 @@ Verification matrix (all live, all passing):
 | Client | `TestLivePermifySmoke` (`PERMIFY_LIVE_URL`-gated) | allow/deny/exclusion + cache invalidation on delete |
 | Middleware (enforce) | role-holder → passes to business layer (`DUAL_CONTROL_REQUIRED` from in-code dual control — primary enforcement intact) | PASS |
 | Middleware (enforce) | no-role staff → `403 FORBIDDEN permify: export on ledger_journal:journal denied` | PASS |
-| Fail-closed | policy plane down → `503 AUTHZ_UNAVAILABLE` after ≤30s allows-only cache TTL | PASS |
+| Fail-closed | policy plane down → `503 AUTHZ_UNAVAILABLE` after the allows-only cache TTL (was 30s in that run; default now 10s) | PASS |
 | Shadow | divergence logged, request passes through: `authz shadow GET /api/v1/audit/export (ledger_journal#journal export): permify=false inprocess=true` | PASS |
 
 Note: the allows-only TTL cache means a *cached allow* survives an
-outage for up to `PERMIFY_CACHE_TTL` (default 30s) — denials are never
-cached. This is the documented revocation SLA, not a fail-closed
-violation.
+outage for up to `PERMIFY_CACHE_TTL` (default 10s since Wave 31, 30s at
+the time of the Wave-21 live run) — denials are never cached. This is
+the documented revocation SLA, not a fail-closed violation.
+
+## Status — Wave 31 (decision-cache performance)
+
+- **Default TTL 30s → 10s** (`PERMIFY_CACHE_TTL`), halving the average
+  staleness of out-of-band revocations while keeping the in-process
+  absorption of repeated checks on hot staff routes. Worst-case
+  revocation delay is the TTL — documented envelope ≤30s.
+- **`PERMIFY_CACHE_TTL=0` disables the cache** (explicit escape hatch;
+  malformed/negative values still fail closed to the default with a
+  logged warning).
+- **`Client.CacheStats()`** exposes cumulative hits/misses for
+  observability.
+- Tests: `cache_wave31_test.go` covers disable=0 (every check reaches
+  the server, stats report 0/0 honestly), hit/miss counting, the TTL
+  parser, and the new default. All Wave-21 authorizer/syncer tests and
+  the hermetic fake-Permify matrix stay green. The **live matrix WAS
+  re-run this wave** (2026-12-27): `TestLivePermifySmoke` PASS against a
+  real Permify **1.7.2** server (re-downloaded release binary,
+  Postgres-backed) — schema write, relationship write/delete,
+  set-exclusion maker-checker, and cache invalidation on delete all
+  green with the Wave-31 cache in place.

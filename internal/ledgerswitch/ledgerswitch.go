@@ -216,13 +216,17 @@ func (b *DualBackend) Post(tenantID, memo, reference string, postings []ledger.P
 // shadowPost mirrors one entry into the shadow journal, skipping refs
 // the shadow already holds (idempotent retry). The shadow mints its own
 // "le-N" IDs; the caller keeps the primary's entry.
+//
+// Wave 31 perf: the dedupe uses the engine's O(1) reference index
+// (ledger.Ledger.HasReference) instead of copying and rescanning the
+// whole journal per post — the old path made dual-write Post O(journal)
+// and copied the full entry slice every call (~0.34 ms/op at 1k
+// entries, growing linearly). Semantics are unchanged: the index is
+// maintained on every journal append, including cross-engine Restore
+// merges, so a ref restored from the durable journal still dedupes.
 func (b *DualBackend) shadowPost(tenantID, memo, reference string, postings []ledger.Posting) error {
-	if reference != "" {
-		for _, e := range b.Shadow.Entries() {
-			if e.Reference == reference {
-				return nil // already mirrored — idempotent dedupe
-			}
-		}
+	if reference != "" && b.Shadow.HasReference(reference) {
+		return nil // already mirrored — idempotent dedupe
 	}
 	_, err := b.Shadow.Post(tenantID, memo, reference, postings)
 	return err

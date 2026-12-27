@@ -285,6 +285,27 @@ go-live item. **Executor: platform ops**.
 Unblocks: WAF live verification, and recurring CI regression coverage
 for the Keycloak/Dapr live paths.
 
+### F.1 eBPF program live load (Wave 31)
+
+The first-party eBPF programs (`internal/ebpf` XDP service guard +
+kprobe TCP-connect observer, `cmd/ebpfd`) compile and are spec-verified
+in the sandbox but have never been loaded on a live kernel (no
+capabilities/clang there — [EBPF-PROGRAMS.md](EBPF-PROGRAMS.md) has the
+build matrix: bpf2go + clang in CI vs the pure-Go `asm` fallback).
+Bring-up steps:
+
+1. In CI (or any privileged Linux host ≥5.8): `go generate ./internal/ebpf/...`
+   to build the CO-RE objects from `csrc/`, then run
+   `go test ./internal/ebpf/ -run Live -v` (auto-skips without CAP_BPF).
+2. Deploy `cmd/ebpfd` as a DaemonSet alongside Cilium; confirm
+   `ebpfd_bpf_enabled 1` and rising `ebpfd_xdp_packets_total` on
+   `/metrics`.
+3. Apply `deploy/k8s/cilium/` per [CILIUM-EBPF.md](CILIUM-EBPF.md) —
+   policies and Tetragon rules are statically validated
+   (`scripts/validate-cilium.py`) but enforce only on a live cluster;
+   watch `hubble observe --verdict DROPPED` during the default-deny
+   bake-in exactly as the doc's rollout section prescribes.
+
 ---
 
 ## G. Postgres operations (read-replica routing + failover manager)

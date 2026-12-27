@@ -244,3 +244,92 @@ age, Tetragon event rate.
 - **Encryption overhead.** WireGuard costs a few percent CPU per node and one
   encapsulation MTU hop; at the 1M-RSA target, load-test contribution-window
   peaks before enabling `strictMode`.
+
+---
+
+## (f) Wave 31 — validator, first-party programs, hardened policies
+
+### Static validator
+
+`scripts/validate-cilium.py` (same convention as `scripts/validate-apisix.py`,
+PyYAML only) statically validates the policy layer against the deploy
+surface — no cluster, no `cilium` CLI:
+
+1. every document parses; `apiVersion`/`kind` valid (`cilium.io/v2` CNP/
+   CCNP; `cilium.io/v1alpha1` TracingPolicyNamespaced);
+2. no duplicate policy names;
+3. the default-deny posture is present with `enableDefaultDeny` on
+   **ingress AND egress**;
+4. every `app:` selector exists in the k8s deploy surface — data-tier
+   labels that exist only in `docker-compose.yml` (postgres, kafka,
+   temporal, minio, opensearch, ollama, falkordb, mlflow) are WARN-tier
+   (policies inert until the tier runs in-cluster; kept deliberately),
+   labels found **nowhere** are hard errors;
+5. every `toPorts` port is a listener in the k8s/compose port matrix
+   (53/443 allowed as kube-dns / FQDN-pinned world egress) — port **8095**
+   is forbidden (reconciliation listens on 8085 in-cluster; 8095 is the
+   compose host-side remap only);
+6. Tetragon policies are namespaced to `pfaengine` and non-empty.
+
+Run it in CI:
+
+```bash
+PYTHONPATH=/mnt/agents/toolchains/pylib/lib/python3.12/site-packages \
+    python3 scripts/validate-cilium.py
+```
+
+### Policy hardening landed in Wave 31
+
+- **Money path verified against code + compose.** `postgres:5432` ingress
+  and the shared postgres egress now cover exactly the services that hold a
+  DB handle (compose `DATABASE_URL` + DB code in each `cmd` main).
+  **`api-gateway` was removed** — it has no DB code path; its compose
+  `depends_on postgres` is startup ordering only.
+- **kafka:9092 restricted to code-verified producers/consumers**:
+  `api-gateway` (webhook event consumer), `benefit` (producer),
+  `member-svc` (producer+consumer), `notification` (daprd sidecar —
+  `deploy/dapr/components/pubsub-kafka.yaml` scopes the kafka pubsub
+  component to member-svc/benefit/notification). `contribution`,
+  `reconciliation`, `audit`, `worker` were removed: they carry a stale
+  compose `depends_on kafka` but no code path touches the broker.
+- **ml-serve L7** was already present (`POST /score` + `GET /healthz`
+  only, member-svc only) — verified, no change needed.
+
+### New Tetragon policies (now six)
+
+- **5. `block-pgdata-writes` (ENFORCE, Sigkill)** — only the postgres
+  binary (and `initdb`, for the entrypoint's first boot of an empty
+  volume) may write the data-file subtrees (`base/`, `pg_wal/`,
+  `global/`). Scoped below the PGDATA root so the stock entrypoint's
+  `chmod`/`chown` of the mount root cannot trip the enforcer and boot-loop
+  the pod.
+- **6. `alert-tigerbeetle-data-open` (ALERT)** — any binary other than
+  `tigerbeetle` opening a `*.tigerbeetle` data file raises an event. The
+  DR copy path reads *quiesced* files out-of-band
+  (`scripts/backup-tb.sh`, `deploy/tuning/tigerbeetle.md`), so an open by
+  another binary on a running node is operator error (torn restore) or
+  ledger tampering. Alert only — Sigkill would fight the DR runbook.
+
+### First-party eBPF programs
+
+Two programs ship in `internal/ebpf/` with the daemon `cmd/ebpfd`
+(documented fully in `docs/EBPF-PROGRAMS.md`):
+
+| Program | Attach | Maps | Purpose |
+|---|---|---|---|
+| `xdp_service_guard` | XDP on the node NIC | `pkt_count` (per-CPU array) | packet census; optional drop of non-TCP traffic to the service range 8080–8110 |
+| `kprobe_tcp_connect` | kprobe `tcp_connect` (same hook as Tetragon policy 3) | `flow_events` (ring buffer) | flow-audit events (pid/tgid + ktime); observer only, never fails the connect |
+
+`ebpfd` loads them when privileges exist and NO-OPs with a clear log line
+when they don't (fail-soft), exposing `ebpfd_xdp_packets_total`,
+`ebpfd_xdp_dropped_total`, `ebpfd_tcp_connect_events_total`,
+`ebpfd_bpf_enabled` on `/metrics` (plain `net/http`).
+
+### Verification tiers (honest)
+
+| Tier | Status |
+|---|---|
+| **Config statically validated** | `scripts/validate-cilium.py` passes in this sandbox; CI gate |
+| **Programs compile + spec-verified** | `go test ./internal/ebpf/ ./cmd/ebpfd/` passes **without kernel privileges** — instruction counts, map definitions, GPL license, verdict exits, marshalling, event codec |
+| **Nothing loaded on a live kernel here** | The sandbox user has `CapEff: 0x0`; `bpf()` returns `EPERM`. Load paths are feature-detected (`CheckBPF`) and the live-load tests skip with a log line |
+| **Live verification** | Belongs to the CI live-stack / first EKS bring-up: `cilium connectivity test`, `hubble observe --verdict DROPPED`, Tetragon event stream, and an `ebpfd` DaemonSet canary watching counters move |

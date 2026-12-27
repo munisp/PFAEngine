@@ -107,6 +107,43 @@ _PG_TYPES = {
 }
 
 
+def _tune_duckdb(con) -> dict:
+    """Apply DuckDB execution pragmas for the model build.
+
+    Env overrides (docs/LAKEHOUSE-PERF.md):
+      ANALYTICS_DUCKDB_THREADS        default: all cores
+      ANALYTICS_DUCKDB_MEMORY         e.g. "2GB"; default: DuckDB's own
+                                      (80% of RAM) — left untouched
+      ANALYTICS_DUCKDB_PRESERVE_ORDER "true" to keep DuckDB's default;
+                                      default "false"
+
+    preserve_insertion_order=false is safe here: models are pure
+    CREATE OR REPLACE TABLE AS SELECT over parquet with no ORDER BY
+    contract — silver dedupes explicitly via row_number() — and the gold
+    export makes no row-order promise. Disabling it lets DuckDB vectorise
+    the windowed dedupe/aggregation without order-preserving barriers
+    (measured in docs/LAKEHOUSE-PERF.md). Returns the applied settings.
+    """
+    applied: dict = {}
+    threads = os.environ.get("ANALYTICS_DUCKDB_THREADS", "").strip()
+    if threads:
+        con.execute(f"SET threads = {int(threads)}")
+        applied["threads"] = int(threads)
+    memory = os.environ.get("ANALYTICS_DUCKDB_MEMORY", "").strip()
+    if memory:
+        if not re.match(r"^\d+(\.\d+)?\s*(KB|MB|GB|TB|B)$",
+                        memory, re.IGNORECASE):
+            raise ValueError(f"bad ANALYTICS_DUCKDB_MEMORY: {memory!r}")
+        con.execute(f"SET memory_limit = '{memory}'")
+        applied["memory_limit"] = memory
+    preserve = os.environ.get(
+        "ANALYTICS_DUCKDB_PRESERVE_ORDER", "false").strip().lower()
+    val = "true" if preserve in ("1", "true", "yes", "on") else "false"
+    con.execute(f"SET preserve_insertion_order = {val}")
+    applied["preserve_insertion_order"] = val
+    return applied
+
+
 def _load_models(model_dir: Path,
                  only: set[str] | None = None) -> list[tuple[str, str]]:
     """(name, sql) pairs sorted by filename. `only` filters by stem."""
@@ -432,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
 
     con = duckdb.connect()  # in-memory compute over the parquet lake
     try:
+        log.info("duckdb tuned: %s", _tune_duckdb(con))
         gold = build_models(con, a.lake,
                             silver_only=silver_only, gold_only=gold_only)
     finally:

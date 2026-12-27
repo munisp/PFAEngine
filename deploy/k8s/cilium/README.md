@@ -8,7 +8,7 @@ layer (Tetragon). **Why and how: [docs/CILIUM-EBPF.md](../../../docs/CILIUM-EBPF
 |---|---|
 | `values.yaml` | Cilium Helm values: kube-proxy replacement, eBPF host routing, Hubble (relay+UI+metrics+flow export), WireGuard encryption, bandwidth manager, Prometheus ServiceMonitors, EKS IPAM (kubernetes default, ENI alternative commented). |
 | `network-policies.yaml` | Zero-trust CiliumNetworkPolicies for namespace `pfaengine`: default-deny ingress+egress, per-service L3/L4 allows, L7 HTTP rules on the ML/eKYC paths, FQDN-pinned vendor egress. |
-| `tetragon.yaml` | Tetragon `TracingPolicyNamespaced` runtime policies: exec allowlist (Sigkill), sensitive-file write watch, data-tier egress detection, container-escape syscall alerts. |
+| `tetragon.yaml` | Tetragon `TracingPolicyNamespaced` runtime policies: exec allowlist (Sigkill), sensitive-file write watch, data-tier egress detection, container-escape syscall alerts, postgres data-file write enforcement (Sigkill), TigerBeetle data-file open watch. Validated by `scripts/validate-cilium.py`. |
 | `kustomization.yaml` | Overlay: `../base.yaml` + the two policy files. |
 
 ## Quick start (EKS)

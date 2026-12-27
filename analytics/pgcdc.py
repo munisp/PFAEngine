@@ -251,6 +251,51 @@ class PGLogicalSource:
         self.conn.close()
 
 
+def _commit_index(changes: list[tuple[str, int, str]]) -> int:
+    """Index of the LAST COMMIT line in a peeked batch, or -1.
+
+    The slot may only be advanced past a COMMIT: consuming a prefix that
+    ends mid-transaction would permanently drop that transaction's
+    remaining rows (get_changes never re-emits them)."""
+    idx = -1
+    for i, (_lsn, _xid, data) in enumerate(changes):
+        if _COMMIT_RE.match(data):
+            idx = i
+    return idx
+
+
+def clip_window(changes: list[tuple[str, int, str]],
+                max_bytes: int = 0) -> list[tuple[str, int, str]]:
+    """Clip a peeked batch to a complete-transaction prefix.
+
+    Two invariants, both required by the peek-then-commit contract:
+      * never advance the slot past an incomplete transaction — the
+        returned prefix ends at (or before) the last COMMIT line;
+      * when max_bytes > 0, the decoded payload of the prefix stays
+        under max_bytes unless the FIRST transaction alone exceeds it
+        (then that one transaction is returned whole — overshoot is the
+        price of guaranteed forward progress).
+    Rows beyond the prefix are simply not consumed; the next peek
+    re-reads them from the slot.
+    """
+    end = _commit_index(changes)
+    if end == -1:
+        return []  # no complete transaction in the window
+    changes = changes[:end + 1]
+    if not max_bytes or max_bytes <= 0:
+        return changes
+    total = 0
+    cut = 0
+    for i, (_lsn, _xid, data) in enumerate(changes):
+        total += len(data.encode("utf-8", "replace")) \
+            if isinstance(data, str) else len(data)
+        if _COMMIT_RE.match(data):
+            if total > max_bytes and cut:
+                return changes[:cut]
+            cut = i + 1  # first txn may overshoot: progress guarantee
+    return changes[:cut]
+
+
 def run_pgcdc(dsn: str, lake: str | Path,
               migrations_dir: str | Path = DEFAULT_MIGRATIONS,
               watermark_path: str | Path | None = None,
@@ -259,13 +304,27 @@ def run_pgcdc(dsn: str, lake: str | Path,
               batch_size: int = 500, poll_seconds: float = 1.0,
               once: bool = False, max_batches: int = 0,
               no_slot_advance: bool = False,
-              source: "PGLogicalSource | None" = None) -> int:
+              source: "PGLogicalSource | None" = None,
+              max_batch_bytes: int = 0,
+              max_poll_seconds: float | None = None,
+              idle_backoff: float = 2.0) -> int:
     """Peek -> apply -> flush -> advance loop.
 
     once: stop when a peek returns fewer than batch_size rows (caught up).
     max_batches: stop after N peek iterations (0 = unbounded); bounded
     mode for live runs / CI. no_slot_advance simulates a crash between
-    bronze flush and slot advance (the next run replays the window)."""
+    bronze flush and slot advance (the next run replays the window).
+
+    Micro-batching (docs/CDC.md): each poll peeks up to `batch_size`
+    rows, then clips the window to a complete-transaction prefix, bounded
+    by `max_batch_bytes` of decoded payload (0 = unbounded) — the slot is
+    NEVER advanced past an unflushed or uncommitted transaction. When a
+    single transaction straddles the whole peek window (more rows than
+    batch_size), the peek limit is grown (x2, up to 64x) until the
+    transaction's COMMIT is visible, so giant transactions cannot stall
+    or be split by the advance. Idle polls back off exponentially from
+    poll_seconds by `idle_backoff` up to `max_poll_seconds`
+    (default 10*poll_seconds); any non-empty peek resets the backoff."""
     pk_map = cdc.parse_primary_keys(migrations_dir)
     wm_override = watermark_path or os.environ.get("CDC_WATERMARK_PATH", "")
     if wm_override:
@@ -286,16 +345,51 @@ def run_pgcdc(dsn: str, lake: str | Path,
     signal.signal(signal.SIGINT, _sig)
     signal.signal(signal.SIGTERM, _sig)
 
+    if max_poll_seconds is None:
+        max_poll_seconds = max(poll_seconds, poll_seconds * 10)
     source_ns = f"pgcdc/{src.slot}"
     truncated: set[str] = set()
     batches = 0
-    log.info("pgcdc following slot=%r lake=%s batch=%d poll=%gs%s",
-             src.slot, lake, batch_size, poll_seconds,
-             " (once)" if once else "")
+    peek_limit = batch_size  # grows when a txn straddles the window
+    idle_sleep = poll_seconds
+    log.info("pgcdc following slot=%r lake=%s batch=%d max_bytes=%s "
+             "poll=%gs backoff=x%g<=%gs%s",
+             src.slot, lake, batch_size,
+             max_batch_bytes or "inf", poll_seconds, idle_backoff,
+             max_poll_seconds, " (once)" if once else "")
     try:
         while not stop["flag"]:
-            changes = src.peek(batch_size)
+            # Peek a window that ENDS on a transaction boundary. A giant
+            # transaction (> peek_limit rows) would otherwise be cut
+            # mid-txn; advancing there would drop its tail. Peeking is
+            # non-consuming, so re-peek with a doubled limit until the
+            # trailing COMMIT is visible (peek is idempotent).
+            changes = src.peek(peek_limit)
+            while (len(changes) == peek_limit
+                   and not _COMMIT_RE.match(changes[-1][2])):
+                peek_limit *= 2
+                log.log(logging.WARNING if peek_limit > batch_size * 64
+                        else logging.INFO,
+                        "transaction straddles peek window — growing "
+                        "peek limit to %d (a single committed txn exceeds "
+                        "the window; it must be consumed whole)",
+                        peek_limit)
+                changes = src.peek(peek_limit)
             batches += 1
+            # Clip to complete txns within the byte budget; the tail is
+            # left unconsumed and re-peeked next iteration.
+            peeked_len = len(changes)
+            window = clip_window(changes, max_batch_bytes)
+            if window and len(window) < peeked_len:
+                log.info("micro-batch: %d/%d peeked rows this flush "
+                         "(byte budget / txn boundary)",
+                         len(window), peeked_len)
+            # Caught up = the peek was short (slot had nothing more) and
+            # the whole window fit in this flush.
+            drained = len(window) == peeked_len and peeked_len < peek_limit
+            if drained:
+                peek_limit = batch_size  # window drained: reset growth
+            changes = window
             last_lsn = None
             commit_ts = None
             for lsn, _xid, data in changes:
@@ -335,11 +429,17 @@ def run_pgcdc(dsn: str, lake: str | Path,
                              else f"; slot advanced to {last_lsn}")
             else:
                 applier.flush()
-            if (once and len(changes) < batch_size) or (
+            if changes:
+                idle_sleep = poll_seconds  # progress: reset backoff
+            if (once and drained) or (
                     max_batches and batches >= max_batches):
                 break
             if not changes:
-                time.sleep(poll_seconds)
+                # Idle backoff: sleep longer the longer the slot stays
+                # empty (bounded by max_poll_seconds).
+                time.sleep(idle_sleep)
+                idle_sleep = min(idle_sleep * idle_backoff,
+                                 max_poll_seconds)
     finally:
         applier.flush()
         try:
@@ -363,8 +463,19 @@ def main(argv: list[str] | None = None) -> int:
                    help="default: <lake>/bronze/cdc_watermark.json")
     p.add_argument("--slot", default=os.environ.get("PGCDC_SLOT", DEFAULT_SLOT))
     p.add_argument("--publication", default=DEFAULT_PUBLICATION)
-    p.add_argument("--batch-size", type=int, default=500)
+    p.add_argument("--batch-size", type=int, default=500,
+                   help="max rows peeked per poll (grows automatically "
+                        "when one transaction straddles the window)")
+    p.add_argument("--max-batch-bytes", type=int, default=0,
+                   help="micro-batch byte budget: clip each flush to "
+                        "complete transactions within this many bytes of "
+                        "decoded payload (0 = unbounded)")
     p.add_argument("--poll-seconds", type=float, default=1.0)
+    p.add_argument("--max-poll-seconds", type=float, default=None,
+                   help="cap for idle backoff (default 10x --poll-seconds)")
+    p.add_argument("--idle-backoff", type=float, default=2.0,
+                   help="multiplier applied to the idle sleep after each "
+                        "empty poll, capped by --max-poll-seconds")
     p.add_argument("--once", action="store_true",
                    help="drain the slot until caught up, then exit")
     p.add_argument("--max-batches", type=int, default=0,
@@ -381,7 +492,10 @@ def main(argv: list[str] | None = None) -> int:
                      slot=a.slot, publication=a.publication,
                      batch_size=a.batch_size, poll_seconds=a.poll_seconds,
                      once=a.once, max_batches=a.max_batches,
-                     no_slot_advance=a.no_slot_advance)
+                     no_slot_advance=a.no_slot_advance,
+                     max_batch_bytes=a.max_batch_bytes,
+                     max_poll_seconds=a.max_poll_seconds,
+                     idle_backoff=a.idle_backoff)
 
 
 if __name__ == "__main__":  # pragma: no cover

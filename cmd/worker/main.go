@@ -36,7 +36,13 @@ func main() {
 	}
 	defer c.Close()
 
-	w := worker.New(c, "pfaengine-core", worker.Options{})
+	// Wave 31: env-tunable worker throughput knobs (poller counts,
+	// per-queue activity rate, sticky cache size) with SDK-safe defaults
+	// — see internal/workflow/worker_options.go and docs/TEMPORAL-LIVE.md.
+	// The sticky cache is process-global and must be sized before the
+	// first worker starts.
+	workflow.ApplyStickyCacheSizeFromEnv()
+	w := worker.New(c, "pfaengine-core", workflow.WorkerOptionsFromEnv())
 	workflow.RegisterAll(w)
 
 	log.Printf("[worker] task queue pfaengine-core on %s", hostPort)

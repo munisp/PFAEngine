@@ -17,6 +17,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/money"
@@ -92,6 +93,32 @@ type transferBody struct {
 	} `json:"payee"`
 }
 
+// encodeBufPool recycles the request-body encode buffers (Wave 31):
+// the hub POST paths run on every payout / bulk payout, and a pooled
+// bytes.Buffer + json.Encoder saves the json.Marshal result copy.
+var encodeBufPool = sync.Pool{New: func() any { return new(bytes.Buffer) }}
+
+// marshalBody JSON-encodes v into a pooled buffer. The caller must
+// return the buffer via releaseBody once the request is built (the
+// http.Request reads it synchronously when the client sends).
+func marshalBody(v any) (*bytes.Buffer, error) {
+	buf := encodeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if err := json.NewEncoder(buf).Encode(v); err != nil {
+		buf.Reset()
+		encodeBufPool.Put(buf)
+		return nil, err
+	}
+	return buf, nil
+}
+
+func releaseBody(buf *bytes.Buffer) {
+	if buf.Cap() <= 1<<20 { // don't pin pathological buffers in the pool
+		buf.Reset()
+		encodeBufPool.Put(buf)
+	}
+}
+
 // PostTransfer sends POST {hub}/transfers with the FSPIOP headers.
 // FAIL-CLOSED: any transport error or non-2xx response is an error
 // (the payer path reverses the reserve).
@@ -104,11 +131,12 @@ func (c *httpHubClient) PostTransfer(ctx context.Context, tr TransferRequest) er
 	body.Amount.Currency = tr.Currency
 	body.Payee.PartyIDInfo.PartyIDType = "MSISDN"
 	body.Payee.PartyIDInfo.PartyIdentifier = tr.PayeeMSISDN
-	raw, err := json.Marshal(body)
+	raw, err := marshalBody(body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/transfers", bytes.NewReader(raw))
+	defer releaseBody(raw)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/transfers", raw)
 	if err != nil {
 		return err
 	}
@@ -130,13 +158,28 @@ func (c *httpHubClient) PostTransfer(ctx context.Context, tr TransferRequest) er
 	return nil
 }
 
+// bulkBody is the typed POST /bulkTransfers wire body (Wave 31:
+// replaces map[string]any + []any — no reflection-heavy interface
+// boxing per item, one contiguous items slice).
+type bulkBody struct {
+	BulkTransferID      string         `json:"bulkTransferId"`
+	PayerFsp            string         `json:"payerFsp"`
+	PayeeFsp            string         `json:"payeeFsp"`
+	IndividualTransfers []transferBody `json:"individualTransfers"`
+}
+
 // PostBulkTransfer sends POST {hub}/bulkTransfers (Wave 20) with the
 // FSPIOP bulkTransfers content type. Same fail-closed contract as
 // PostTransfer.
 func (c *httpHubClient) PostBulkTransfer(ctx context.Context, br BulkTransferRequest) error {
-	items := make([]any, 0, len(br.Items))
-	for _, it := range br.Items {
-		var tb transferBody
+	body := bulkBody{
+		BulkTransferID:      br.BulkTransferID,
+		PayerFsp:            c.dfspID,
+		PayeeFsp:            "hub",
+		IndividualTransfers: make([]transferBody, len(br.Items)),
+	}
+	for i, it := range br.Items {
+		tb := &body.IndividualTransfers[i]
 		tb.TransferID = it.TransferID
 		tb.PayerFsp = c.dfspID
 		tb.PayeeFsp = "hub"
@@ -144,19 +187,13 @@ func (c *httpHubClient) PostBulkTransfer(ctx context.Context, br BulkTransferReq
 		tb.Amount.Currency = it.Currency
 		tb.Payee.PartyIDInfo.PartyIDType = "MSISDN"
 		tb.Payee.PartyIDInfo.PartyIdentifier = it.PayeeMSISDN
-		items = append(items, tb)
 	}
-	body := map[string]any{
-		"bulkTransferId":      br.BulkTransferID,
-		"payerFsp":            c.dfspID,
-		"payeeFsp":            "hub",
-		"individualTransfers": items,
-	}
-	raw, err := json.Marshal(body)
+	raw, err := marshalBody(body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/bulkTransfers", bytes.NewReader(raw))
+	defer releaseBody(raw)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/bulkTransfers", raw)
 	if err != nil {
 		return err
 	}

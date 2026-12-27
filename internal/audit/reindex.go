@@ -25,7 +25,9 @@ import (
 )
 
 // ReindexBatchSize is the default number of durable events checked per
-// _mget/_bulk round-trip.
+// _mget/_bulk round-trip. Wave 31: it is also the fallback behind
+// AUDIT_BULK_MAX_DOCS (DefaultBulkMaxDocs) so the repair path and the
+// hot-path bulk accumulator share one bulk sizing knob.
 const ReindexBatchSize = 200
 
 // ReindexReport summarises one reindex pass.
@@ -45,8 +47,10 @@ type ReindexReport struct {
 // Reindex walks the authoritative chain(s) — the durable audit_event
 // table via the attached Repo, else the in-memory projection — and
 // re-bulk-indexes every event whose document is missing from the
-// OpenSearch index. Batched (batchSize events per round-trip; defaults
-// to ReindexBatchSize when <= 0) and idempotent by event document id.
+// OpenSearch index. Batched (batchSize events per round-trip; when
+// batchSize <= 0 it defaults to the shared AUDIT_BULK_MAX_DOCS sizing —
+// DefaultBulkMaxDocs, fallback ReindexBatchSize) and idempotent by event
+// document id.
 // The WORM chain is never mutated. An OpenSearch failure surfaces as an
 // error so the caller can report it (the route answers 502; the chain
 // itself is unaffected — fail-soft).
@@ -55,7 +59,7 @@ func (s *Store) Reindex(ctx context.Context, idx *OSIndexer, batchSize int) (Rei
 		return ReindexReport{}, fmt.Errorf("opensearch indexer not configured")
 	}
 	if batchSize <= 0 {
-		batchSize = ReindexBatchSize
+		batchSize = DefaultBulkMaxDocs()
 	}
 	events, tenants, err := s.chainSnapshot(ctx)
 	if err != nil {

@@ -53,3 +53,14 @@ indices.queries.cache.size: 10%         # filter/query cache
 # ---- Security ----
 # Dev compose runs with DISABLE_SECURITY_PLUGIN=true. Prod must enable
 # the security plugin + TLS; never expose 9200 to the app network.
+
+# ---- Client-side bulk ingest (Wave 31) ----
+# The audit service batches its write-through into _bulk flushes
+# (internal/audit/bulk.go). Client-side knobs (service env, not this
+# file): AUDIT_BULK_MAX_DOCS (default 200 docs/flush — comfortably below
+# the 100MB http.max_content_length ceiling and small enough to keep the
+# crash/repair window tight) and AUDIT_BULK_FLUSH_INTERVAL (default 2s).
+# The same AUDIT_BULK_MAX_DOCS sizes the reindex repair path
+# (POST /v1/audit/reindex). If ingest pressure shows (rejected _bulk
+# writes, rising index_buffer pressure), raise index_buffer_size before
+# shrinking the client batch.

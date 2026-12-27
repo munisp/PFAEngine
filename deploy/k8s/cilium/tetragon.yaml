@@ -4,7 +4,7 @@
 # Requires the Tetragon DaemonSet (installs with the Cilium Helm chart when
 # `tetragon.enabled: true`, or standalone: helm install tetragon cilium/tetragon).
 #
-# All four policies are TracingPolicyNamespaced (cilium.io/v1alpha1), pinned to
+# All six policies are TracingPolicyNamespaced (cilium.io/v1alpha1), pinned to
 # namespace pfaengine — they cannot affect kube-system or other tenants.
 #
 #   1. block-unexpected-exec        ENFORCE (Sigkill) — Go service containers
@@ -14,6 +14,10 @@
 #      ml containers that should be serve-only.
 #   4. alert-container-escape       ALERT  — ptrace/setns/unshare (escape
 #      precursor syscalls) anywhere in the namespace.
+#   5. block-pgdata-writes          ENFORCE (Sigkill) — only the postgres
+#      binary may write the data files (base/, pg_wal/, global/).
+#   6. alert-tigerbeetle-data-open  ALERT  — open of a TigerBeetle data file
+#      by any binary other than tigerbeetle itself.
 #
 # Tetragon events land in the agent log (JSON) — ship to the SIEM alongside
 # Hubble flows (docs/CILIUM-EBPF.md, day-2 ops).
@@ -196,3 +200,102 @@ spec:
       syscall: true
     - call: sys_unshare
       syscall: true
+---
+# ===========================================================================
+# 5. Postgres data-file write enforcement (ENFORCE) — Wave 31
+#
+# Only the postgres server binary (and initdb, used by the image entrypoint
+# on first boot of an empty volume) may write the actual data files. The
+# selector is scoped to the data subtrees (base/ relation files, pg_wal/
+# write-ahead log, global/ catalog state) — NOT the PGDATA root — so the
+# stock entrypoint's chmod/chown of the mount root cannot trip the enforcer
+# and boot-loop the pod. Everything else writing these files (dropped
+# binary, webshell, tampering process) is killed at security_file_permission
+# before the write completes.
+#
+# Compose reference: postgis/postgis:16-3.4, PGDATA /var/lib/postgresql/data
+# (volume pgdata). postgres 16 binary path: /usr/lib/postgresql/16/bin/.
+# Sigkill is safe here for the same reason as policy 2's inverse: a write to
+# the WAL by a non-postgres process is never legitimate in steady state.
+# ===========================================================================
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicyNamespaced
+metadata:
+  name: block-pgdata-writes
+  namespace: pfaengine
+spec:
+  podSelector:
+    matchLabels: { app: postgres }
+  kprobes:
+    - call: security_file_permission
+      syscall: false
+      args:
+        - index: 0
+          type: file
+          resolve: path
+        - index: 1
+          type: int
+      selectors:
+        - matchBinaries:
+            - operator: NotIn
+              values:
+                - /usr/lib/postgresql/16/bin/postgres
+                - /usr/lib/postgresql/16/bin/initdb
+                - /usr/bin/postgres
+                - /usr/local/bin/postgres
+          matchArgs:
+            - index: 0
+              operator: Prefix
+              values:
+                - /var/lib/postgresql/data/base/
+                - /var/lib/postgresql/data/pg_wal/
+                - /var/lib/postgresql/data/global/
+            - index: 1
+              operator: Mask
+              values:
+                - "2" # MAY_WRITE
+          matchActions:
+            - action: Sigkill
+---
+# ===========================================================================
+# 6. TigerBeetle data-file open watch (ALERT) — Wave 31
+#
+# TigerBeetle replicas keep their entire ledger state in one append-only
+# data file per replica (/var/lib/tb<N>/<cluster>_<replica>.tigerbeetle —
+# scripts/backup-tb.sh TB_DATA_FILES). Only the tigerbeetle binary should
+# ever open it: the DR copy path reads a QUIESCED file out-of-band (stop
+# replica -> copy -> restore; deploy/tuning/tigerbeetle.md "never cp a live
+# data file"), so an open by any other binary on a running node is either
+# operator error (live copy = torn restore) or tampering with the ledger
+# store. Alert only — the file is opened read-only by legitimate backup
+# tooling on stopped replicas and a Sigkill there would fight the DR runbook.
+#
+# NOTE: assumes TigerBeetle replicas run as pods in the pfaengine namespace
+# (dedicated nodes). If they move to their own namespace, mirror this
+# policy there — TracingPolicyNamespaced cannot cross namespaces by design.
+# ===========================================================================
+apiVersion: cilium.io/v1alpha1
+kind: TracingPolicyNamespaced
+metadata:
+  name: alert-tigerbeetle-data-open
+  namespace: pfaengine
+spec:
+  kprobes:
+    - call: security_file_permission
+      syscall: false
+      args:
+        - index: 0
+          type: file
+          resolve: path
+      selectors:
+        - matchBinaries:
+            - operator: NotIn
+              values:
+                - /usr/local/bin/tigerbeetle
+                - /usr/bin/tigerbeetle
+          matchArgs:
+            - index: 0
+              operator: Postfix
+              values:
+                - .tigerbeetle
+          # No matchActions: default Post -> JSON event on the node (ALERT).

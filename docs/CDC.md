@@ -178,6 +178,35 @@ exactly-once for at-least-once-plus-convergence, same as the Kafka path
 exists to demonstrate this window in tests and live runs (the next run
 replays and must converge).
 
+**Micro-batching (Wave 31).** Each poll is bounded three ways, all
+preserving the peek-then-commit contract exactly — the slot is never
+advanced past an unflushed change, and never past an *uncommitted*
+transaction:
+
+- **max rows** (`--batch-size`, default 500): the peek window. This is
+  the primary flush-frequency knob — every flushed window rewrites the
+  compacted partition of each touched table, so larger batches amortise
+  the O(table) rewrite (measured: 2× throughput going from 100 to 2000
+  rows/batch at 20k changes — see docs/LAKEHOUSE-PERF.md §6).
+- **max bytes** (`--max-batch-bytes`, default 0 = unbounded): the
+  peeked window is clipped to the largest prefix of *complete
+  transactions* whose decoded payload fits the budget, cutting only at
+  COMMIT lines. If even the first transaction exceeds the budget it is
+  taken whole (progress beats budget; the alternative is a stuck slot).
+  Rows beyond the cut are simply not consumed — the next poll re-peeks
+  them from the slot. Durability is unchanged: flush → advance.
+- **transaction-straddle growth**: a peek that ends mid-transaction can
+  never be advanced (consuming a mid-transaction prefix would drop that
+  transaction's tail forever). When a single committed transaction has
+  more rows than the window, pgcdc doubles the peek limit
+  (100 → 200 → …, logged, loudly past 64×) until the trailing COMMIT is
+  visible, then processes the transaction whole. Peeking is
+  non-consuming, so re-peeking a larger window is free.
+- **idle backoff** (`--idle-backoff` / `--max-poll-seconds`, defaults
+  2.0 / 10×`--poll-seconds`): empty polls sleep exponentially longer
+  (1 s → 2 s → 4 s … capped), so an idle slot costs ~0 polling load
+  while a busy slot resets to `--poll-seconds` immediately.
+
 **test_decoding specifics vs pgoutput/Debezium:**
 
 - **Publications are ignored** by test_decoding — it decodes every

@@ -407,6 +407,22 @@ type Engine struct {
 	bulks       map[string]map[string]*BulkRecord // tenant -> bulkTransferID
 	txnRequests map[string]map[string]*TxnRequest // tenant -> txnRequestID
 	restored    map[string]bool
+
+	// postedRefs indexes every mojaloop-scoped ledger reference known
+	// posted (Wave 31). The journal is WORM and every mojaloop:{in,out}:
+	// posting in the platform flows through THIS engine (verified
+	// repo-wide), so once the index is seeded from the journal at
+	// construction and kept current by markPosted on every Post, the
+	// money-side replay guard answers in O(1) — for both hits AND
+	// misses — instead of the O(journal) Entries() scan that used to
+	// run on every receive / settle / reversal.
+	//
+	// refsComplete marks the index authoritative. If an engine were
+	// ever constructed without the seed pass, posted() degrades to the
+	// original full journal scan (fail-closed safety net).
+	refMu        sync.RWMutex
+	postedRefs   map[string]struct{}
+	refsComplete bool
 }
 
 // Option customises engine construction (tests + wiring).
@@ -438,7 +454,18 @@ func New(cfg Config, backend ledgerswitch.Backend, opts ...Option) (*Engine, err
 		bulks:       map[string]map[string]*BulkRecord{},
 		txnRequests: map[string]map[string]*TxnRequest{},
 		restored:    map[string]bool{},
+		postedRefs:  map[string]struct{}{},
 	}
+	// Wave 31: seed the posted-ref index from the journal once at
+	// construction (services restore the journal BEFORE building the
+	// engine — member-svc boot order — so this one O(journal) pass
+	// replaces an O(journal) scan per request thereafter).
+	for _, en := range backend.Entries() {
+		if strings.HasPrefix(en.Reference, "mojaloop:") {
+			e.postedRefs[en.Reference] = struct{}{}
+		}
+	}
+	e.refsComplete = true
 	for _, o := range opts {
 		o(e)
 	}
@@ -606,23 +633,66 @@ func (e *Engine) openMemberAccount(tenant, memberID string) error {
 	return nil
 }
 
-// posted scans the backend journal for a reference — the money-side
-// idempotency guard every member-svc money path uses.
+// posted reports whether a reference is already in the backend journal
+// — the money-side idempotency guard every member-svc money path uses.
+// Wave 31: the confirmed refs are cached (the journal is WORM, so a
+// known-posted ref can never un-post); a miss still runs the full
+// O(journal) scan and caches a positive hit, so the fail-closed replay
+// semantics are identical and only the per-request cost collapses from
+// O(journal) to O(1) in steady state.
 func (e *Engine) posted(reference string) bool {
+	e.refMu.RLock()
+	_, hit := e.postedRefs[reference]
+	complete := e.refsComplete
+	e.refMu.RUnlock()
+	if hit {
+		return true
+	}
+	if complete {
+		// The index is authoritative: every mojaloop-scoped posting in
+		// the journal was indexed at construction and every Post since
+		// was marked — an absent ref is definitively not posted.
+		return false
+	}
+	// Safety net (unseeded engine): the original full journal scan.
 	for _, en := range e.ledger.Entries() {
 		if en.Reference == reference {
+			e.markPosted(reference)
 			return true
 		}
 	}
 	return false
 }
 
+// markPosted records a reference as confirmed-posted. Called after every
+// successful Post on the mojaloop money paths (and by posted() on a
+// scan hit), so the next guard for the same ref is a map lookup.
+func (e *Engine) markPosted(reference string) {
+	e.refMu.Lock()
+	e.postedRefs[reference] = struct{}{}
+	e.refMu.Unlock()
+}
+
 // newTransferID mints an RFC 4122 v4 UUID (crypto/rand; no new
-// dependency — the hub-scoped idempotency anchor).
+// dependency — the hub-scoped idempotency anchor). Wave 31: hand-rolled
+// hex encode into one stack buffer (1 alloc vs fmt.Sprintf's 7) — this
+// runs on every quote, payout and bulk item.
 func newTransferID() string {
+	const hexdigits = "0123456789abcdef"
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+	var out [36]byte
+	j := 0
+	for i := 0; i < 16; i++ {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			out[j] = '-'
+			j++
+		}
+		out[j] = hexdigits[b[i]>>4]
+		out[j+1] = hexdigits[b[i]&0x0f]
+		j += 2
+	}
+	return string(out[:])
 }

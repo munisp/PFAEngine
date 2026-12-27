@@ -533,3 +533,65 @@ service-side idempotency keys), all balanced double-entries.
   `cmd/benefit` or `internal/workflow` beyond this pass's changes.
 - All processes (dev server, worker, services, PenCas stub) were started
   and killed by PID for this pass.
+
+---
+
+## Worker tuning knobs (Wave 31, LIVE measured) — 2026-12-27
+
+`cmd/worker` now builds its `worker.Options` from the environment via
+`internal/workflow/worker_options.go` (`WorkerOptionsFromEnv` +
+`ApplyStickyCacheSizeFromEnv`). Unset env reproduces the SDK defaults
+byte-for-byte; malformed values fail closed to the defaults with a
+logged warning.
+
+| Env knob | Maps to | Default (= SDK v1.29.1) |
+|---|---|---|
+| `TEMPORAL_TASK_QUEUE_ACTIVITIES_PER_SECOND` | `worker.Options.TaskQueueActivitiesPerSecond` (per-worker activity rate on this task queue; 0 = unlimited) | `0` (unlimited) |
+| `TEMPORAL_WORKFLOW_POLLERS` | `MaxConcurrentWorkflowTaskPollers` | `2` |
+| `TEMPORAL_ACTIVITY_POLLERS` | `MaxConcurrentActivityTaskPollers` | `2` |
+| `TEMPORAL_STICKY_CACHE_SIZE` | `worker.SetStickyWorkflowCacheSize` (process-GLOBAL — applied before the first worker starts; the cache is shared process-wide in SDK v1.29.1) | `10000` |
+
+Guidance: poller counts are the first knob for activity throughput
+(long-poll concurrency — with 2 pollers the worker fetches at most 2
+activity tasks per round-trip latency window). The rate limit is a
+SHIELD knob: set it to protect the HTTP services the activities call
+from retry storms. The sticky cache trades memory for replay avoidance;
+lower it on memory-constrained workers.
+
+### Live measurement (Temporal dev server 1.27.1, in-memory sqlite, this sandbox)
+
+`internal/workflow/live_throughput_test.go`
+(`TestLiveWorkerPollerThroughput`, gated on `TEMPORAL_LIVE_ADDR`,
+skipped hermetically): 60 workflow executions × 10 sequential no-op
+activities = 600 activity executions per phase, same server, same code
+path, only poller counts changed:
+
+| Run | Default pollers (2/2) | Tuned pollers (8/8) | Speedup |
+|---|---|---|---|
+| 1 | 92.5 activities/s | 301.9 activities/s | **3.26×** |
+| 2 | 150.5 activities/s | 368.9 activities/s | **2.45×** |
+
+Honest caveats: single-node `start-dev` with in-memory sqlite on a
+shared sandbox (run-to-run variance is large, as the two runs show);
+no-op activities measure the dispatch path, not real HTTP work — real
+activities bottleneck on the called services, where poller tuning
+matters less and `TEMPORAL_TASK_QUEUE_ACTIVITIES_PER_SECOND` matters
+more. Direction and rough magnitude are the takeaways, not the absolute
+numbers.
+
+The rate-limit knob was also verified LIVE: `cmd/worker` booted with
+`TEMPORAL_TASK_QUEUE_ACTIVITIES_PER_SECOND=500` (plus
+`TEMPORAL_WORKFLOW_POLLERS=4 TEMPORAL_ACTIVITY_POLLERS=8
+TEMPORAL_STICKY_CACHE_SIZE=2048`) against the dev server;
+`temporal task-queue describe` reported the activity poller's
+`RatePerSecond` as **500** — the env value reached the server.
+
+### Failure-mode regression (this wave)
+
+The proven Wave-22 live failure behaviours (activity retry/exhaust/
+recover, duplicate-start dedup, worker kill → durable resume) depend on
+code this wave did not touch (`activities.go` retry classification,
+`starter.go` dedup mapping, `workflows.go` selector/timer logic). Their
+unit coverage was re-run and stays green:
+`go test ./internal/workflow/...` (testsuite retry/SLA/dedup suites).
+No behaviour change beyond worker construction options.

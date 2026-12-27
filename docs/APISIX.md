@@ -341,3 +341,49 @@ per route as expected — e.g. `apisix_http_status{code="429",
 route="api-via-gateway"} 1041073`,
 `apisix_http_status{code="200",route="webhook-instant-rails"} 65`,
 `apisix_http_status{code="503",route="webhook-instant-rails"} 1`.
+
+---
+
+## 9. Wave 31 — performance review + upstream keepalive (static; not live-re-run)
+
+Route/plugin table was reviewed for wasted per-request work. Findings
+and actions:
+
+- **Upstream keepalive pools — ADDED.** Both upstreams (`api-gateway`,
+  `member-svc`) previously had no `keepalive_pool`, so every proxied
+  request paid a fresh TCP connect to the backend (connect latency +
+  TIME_WAIT churn on the hot `/api/*` path). Both now carry
+  `keepalive_pool: {size: 64, idle_timeout: 60, requests: 1000}`
+  (per worker process; recycles connections after 1000 requests to stay
+  clear of backend keep-alive limits). Static change — the latency
+  effect (one connect handshake removed per pooled request) was not
+  re-measured live this wave; §8.5's p50≈1 ms under-limit path was
+  measured WITHOUT pooling, so pooled numbers should improve modestly.
+- **Prometheus plugin — kept, low waste.** It runs once globally
+  (`global_rules`, §4) with default label set (no `prefer_name` bloat);
+  per-request cost is a shared-dict counter increment. No change.
+- **response-rewrite — kept.** It is attached to 4 routes but gated on
+  `vars: status >= 500`, so its body rewrite runs only on upstream
+  errors; the healthy path pays one status compare. No cheaper native
+  mechanism exists for the uniform error envelope. No change.
+- **Radix tree route count — fine.** 5 routes (2 exact + 3 prefix
+  families) against 88 gateway mounts; matching cost is negligible at
+  this cardinality and exact routes win over the `/api/*` catch-all by
+  longest-match as designed.
+- **Consumer count — 2** (`pencom-rails`, `payroll-partner`), both
+  key-auth with `$ENV://` keys; matches the single key-auth route
+  (`partner-payroll-webhooks`).
+
+`scripts/validate-apisix.py` gained three checks (11–13), all
+negative-tested (each one temporarily broken config fails the validator,
+restored config passes, 88-mount coverage still green):
+
+11. every upstream declares a positive `keepalive_pool`
+    (`size`/`idle_timeout`/`requests`);
+12. no duplicate YAML keys anywhere in `apisix.yaml` — catches a
+    duplicated plugin name inside one route's `plugins` map, which
+    PyYAML otherwise silently resolves last-wins (duplicate key now
+    fails with the file line);
+13. key-auth consistency — a route enabling `key-auth` with zero
+    declared consumers fails (every request would 401); consumers
+    without key-auth warn, key-auth consumers without a key fail.

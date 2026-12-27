@@ -43,7 +43,10 @@ func reindexHandler(aud *audit.Store, osIdx *audit.OSIndexer) http.HandlerFunc {
 				errors.New("OPENSEARCH_URL unset or unreachable — the durable WORM chain stays authoritative; reindex is unavailable"))
 			return
 		}
-		rep, err := aud.Reindex(r.Context(), osIdx, audit.ReindexBatchSize)
+		// batchSize 0 = the shared AUDIT_BULK_MAX_DOCS sizing
+		// (DefaultBulkMaxDocs, fallback audit.ReindexBatchSize) — the
+		// repair path and the Wave-31 hot-path bulk accumulator agree.
+		rep, err := aud.Reindex(r.Context(), osIdx, 0)
 		if err != nil {
 			appx.Err(w, http.StatusBadGateway, "REINDEX_FAILED", err)
 			return

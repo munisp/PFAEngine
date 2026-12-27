@@ -1,4 +1,4 @@
-# PRODUCTION-READINESS — final scorecard (Wave 30)
+# PRODUCTION-READINESS — final scorecard (Wave 31)
 
 This is the current, authoritative component scorecard. It supersedes the
 Wave-17 review ([docs/INFRA-TUNING.md](INFRA-TUNING.md)) and the T18
@@ -42,6 +42,36 @@ one of three tiers:
 | Geospatial | **8/10** | **PostGIS 3.3.2 live in Wave 29** — extension created for real, migration `0010` applied, KNN proven via EXPLAIN GiST index scan (not fallback); geocoding seam live-verified with a real Nominatim call (Tafawa Balewa Square → 6.4470740, 3.4015101) + backfill script; routing seam live-verified against public OSRM (Ikeja 21.95 km road vs ~18 km great-circle, `distance_source` provenance); **Apache Sedona live in Wave 29** (Spark 3.5.10 + Sedona 1.9.1 on Java 17, 4 spec bugs fixed by first execution, real **GADM 4.1** level-1 boundaries — 37 features, placeholder-vs-real deltas documented); staff map on real MapLibre+OSM tiles with WebGL→SVG fallback ([GEOSPATIAL.md](GEOSPATIAL.md)) | **GADM licence is non-commercial-only** — production swap to GRID3/NBS/OSM boundaries documented; self-hosted Nominatim + OSRM/BRouter (OpenRide) are ops-level; tile self-host (Martin/pg_tileserv) roadmap; Sedona scheduling + employer/agent layers roadmap |
 | Identity plane (eKYC / KYB / liveness) | **8.5/10** | eKYC session state machine with weighted risk scoring (AUTO_APPROVE <25 / MANUAL_REVIEW 25–59 opens case / ≥60 REJECT), fail-closed degradation (sidecar down → manual review, never auto-approve); KYB with CAC/TIN validation, 25% UBO rule, sanctions/PEP Tier-3 AML; liveness = passive MiniFASNet + active challenge-response (crypto/rand, 120 s TTL, single-use) + action-bound pairing tickets at 7 money-path enforcement points; **Wave 30: KYC/KYB event triggers live-proven** (`internal/kyctrig` — member registered → eKYC session auto-opened, employer registered → KYB review + case, first-seen device → review flag with dedup, document-expiry + KYB-rescreen sweeps, restart durability via snapshot, dapr notification; transcript in [KYC-EVENTS.md](KYC-EVENTS.md)); **device attestation seam shipped** — Play Integrity (RS256 JWKS, kid-refresh, negative cache) + Apple App Attest (pinned root CA, monotonic counter persisted, signature verified before counter bump), `ATTEST_MODE off\|report\|require` with off byte-compatible ([LIVENESS-ATTESTATION.md](LIVENESS-ATTESTATION.md)) | Attestation verified hermetically (self-signed Play chain + synthetic Apple payloads) — real Google/Apple credentials are external (GO-LIVE §B/§C); vendor biometric calls (Smile ID) remain ASSUMED-SPEC hermetic; liveness passive model trained on public datasets, not production faces |
 | Document intelligence (OCR / Docling / VLM) | **8/10** | **PaddleOCR and Docling executed live for the first time in Wave 30**, end-to-end over the real sidecar HTTP API (transcript: `ml/kyc_service/docs-live-transcript.txt`): PP-OCRv6 reads both synthetic NIN slips digit-exact (avg conf ≥0.9987, warm ~10 s/page CPU); Docling 2.159.2 converts a 2-page CAC PDF to markdown with the shareholders table intact (warm 3.3 s); `/extract` derives document number, DOB, name, expiry correctly; bearer auth 401-verified; **VLM cross-validation rule proven** — VLM digits never accepted unless corroborated by OCR (stub-server tests); one real live-found bug fixed (paddle 3.3.0 oneDNN PIR crash → `enable_mkldnn=False`); toolchain persisted (kyclib/kycmodels tarballs, restore smoke-tested) | Face pipeline honest caveat: fixtures are synthetic — SFace same-image cosine 1.0 proves the pipeline runs, not production accuracy; MiniFASNet labels all synthetic frames "spoof" (not spoof-detection proof); VLM provider (ollama) stub-verified only; real-document volume/diversity is a production-pilot activity |
+
+## Wave 31 — performance verification (all numbers measured on this sandbox unless marked)
+
+A dedicated Go/Rust/Python performance pass across the money and data paths.
+Full methodology and reproduction commands: [docs/BENCHMARKS.md](BENCHMARKS.md),
+[MOJALOOP-PERF.md](MOJALOOP-PERF.md), [LAKEHOUSE-PERF.md](LAKEHOUSE-PERF.md),
+[KAFKA-LIVE.md](KAFKA-LIVE.md) §8, [TEMPORAL-LIVE.md](TEMPORAL-LIVE.md).
+
+| Path | Before | After | How verified |
+|---|---|---|---|
+| Ledger `Balance`/`TrialBalance`/`Replay` (1k-entry journal) | 4.6 µs / 9.7 µs / 9.6 µs | **19.5 ns / 154 ns / 154 ns (~62–236×)** — incremental O(1) net-balance projection, mirrored in `ledger-core` (Rust, `cargo test` 5/5) | Go benchmarks + projection≡replay equivalence test |
+| DualBackend.Post (dual TB/PG shadow) | O(journal) scan per post (341 µs @1k) | **O(1) ref index (~2 µs, ~160–349×)** | benchmark |
+| PG journal write-through (live PG 15.18) | 2.5k entries/s (per-row) | **28k entries/s (multi-row ×100, ~10–11×)**; end-to-end Post→SaveEntry 2.3k entries/s — residual: engine mutex across the PG round-trip (documented, group-commit is future work) | live benchmark |
+| TigerBeetle 0.17.0 (live single node) | 610 t/s @batch 1 | **210,769 t/s @batch 8189** — batching curve; 1-min soak re-PASS, parity exact | live `cmd/tbsoak` |
+| Mojaloop ReceiveTransfer idempotency | O(N²) — 10 µs → 226 µs·646 KB/op as journal grows | **4.5 µs·2.4 KB/op, flat** (boot-seeded WORM ref index + scan safety net; byte layout pinned, replay hashes survive upgrade); JWS/fulfil verify now heap-free | `-benchmem` + restart-semantics tests |
+| Kafka (live KRaft 3.8.1, 2 vCPU) | hardcoded producer | env-tunable compression; **~3,010 msg/s produce (32 callers), ~6,500 msg/s consume** — single-goroutine producer is ~88 msg/s by design (documented) | live integration + throughput probe |
+| Temporal (live dev server) | 92–150 act/s | **302–369 act/s (2.4–3.3×)** with env poller tuning (2/2→8/8); sandbox variance high, direction robust; failure-mode suites re-green | live |
+| Permify decision cache | 30 s TTL | **10 s default, disable=0, hit/miss metrics**; live matrix re-PASS vs real Permify 1.7.2; revocation worst-case ≤10 s documented | live |
+| OpenSearch audit write-through | per-event index | **bulk accumulator** (200 docs / 2 s / shutdown flush, fail-soft, WORM chain stays source of truth, reindex repairs ≤2 s window) — hermetic (no live OS run this wave) | httptest |
+| APISIX upstreams | no keepalive pool | keepalive_pool 64/60 s/1000 on both upstreams; validator +3 checks, 88 mounts green | static |
+| Lakehouse parquet | snappy | **zstd: −51% size at identical 281 MB/s write; −66% on bench lake** | measured |
+| Partition pruning | full scan 26.4 ms | **2.6 ms (~10×), EXPLAIN `Scanning Files: 1/30`** | measured |
+| CDC (live test_decoding) | 6,251 ch/s @batch 100 | **12,486 ch/s @batch 2000 (2×)**; micro-batch windows cut only at COMMIT boundaries — fixes a latent tail-loss bug for oversized transactions; compaction job: 3.1× query, −62% bytes | live + 14 new tests |
+
+**Scale narrative, honestly:** single-sandbox numbers are 2-vCPU measurements, not
+production SLAs. The architecture that carries the 1M-transaction target is
+TigerBeetle on the ledger hot path (measured 210k t/s here on one sandbox node;
+upstream publishes ~1M t/s on production hardware) + batched PG write-through +
+Kafka partitioning + Temporal horizontal workers. What this wave removed are the
+O(N²)/per-row pathologies that would have capped every vertical box.
 
 ## Tier 2 — SIMULATOR / HERMETIC-VERIFIED
 
@@ -135,3 +165,10 @@ adoption, synchronous-standby decision, multi-AZ).
     stub-proven, but a real VLM endpoint (ollama) has never been called;
     run a production document pilot before relying on auto-approve
     thresholds. → [T22-EKYC-KYB.md](T22-EKYC-KYB.md) Wave 30 appendix
+16. **eBPF program live load** — the Wave 31 first-party programs
+    (`internal/ebpf` XDP service guard + kprobe TCP-connect observer,
+    `cmd/ebpfd`) compile and are spec-verified hermetically; nothing was
+    ever loaded on a live kernel in the sandbox (no capabilities, no
+    clang). Cilium policy set + Tetragon policies are statically
+    validated (`scripts/validate-cilium.py`) but never enforced on a
+    live cluster. → GO-LIVE §F (CI live-stack / first EKS bring-up)

@@ -150,10 +150,78 @@ direct path; the durable chain stays authoritative regardless.
   `cmd/audit/reindex_test.go` (staff gate, 503 fail-soft, auth chain).
 - **No ISM/rollover**: one `audit-events` index; the tuning file's
   ISM/force-merge guidance for daily `audit-*` indices is not implemented.
-- **Write-through is synchronous** on the audit hot path (bounded by a 5s
-  client timeout; failures degrade via `OnError`, never fail the append).
+- ~~**Write-through is synchronous**~~ **SUPERSEDED (Wave 31)**: the
+  write-through is now batched (`BulkAccumulator`, see the Wave-31
+  section below) — appends buffer in-process and flush via `_bulk` on
+  size/time/shutdown triggers. The 5s client timeout still bounds each
+  flush; failures degrade via `OnError`, never fail the append.
 - **`top_queries-*` system index** (query-insights plugin) booted with 1
   replica on a single node → yellow until `number_of_replicas: 0` was set
   live. Not our tuning, but it is the only yellow-health surprise.
 - Search is `multi_match` over five fields; no date filters/pagination
   beyond `limit` yet.
+
+---
+
+## Wave 31 — batched write-through (`_bulk` accumulator), HERMETIC
+
+**Live status: hermetic this wave.** The OpenSearch 2.19.1 binary was
+not persisted in the sandbox (`/tmp` wipe); re-download was checked and
+skipped — the 2.19.1 linux-x64 tarball is 964 MB, not "fast" by the
+track's bar. Everything below is verified against an `httptest` fake
+`_bulk` server (`internal/audit/bulk_test.go`). The wire format (`_bulk` NDJSON,
+action+doc pairs, per-item error decoding) is UNCHANGED from the Wave-26
+`BulkIndex` that was verified live in the reindex run — the accumulator
+only changes WHEN bulk calls happen, not their shape.
+
+### What changed
+
+Before Wave 31 the write-through issued one HTTP `PUT
+/{index}/_doc/{id}` per audit event (synchronous on the Append hot
+path). `cmd/audit` now wraps the `OSIndexer` in a `BulkAccumulator`
+(`internal/audit/bulk.go`) that batches into `POST /_bulk` flushes:
+
+| Trigger | Default | Env |
+|---|---|---|
+| size: flush when N docs buffered | 200 | `AUDIT_BULK_MAX_DOCS` |
+| time: flush interval while anything is pending | 2s | `AUDIT_BULK_FLUSH_INTERVAL` |
+| shutdown: `Close` drains the buffer after the HTTP server stops | bounded 10s | — |
+
+The reindex repair path now shares the same sizing: `Reindex(..., 0)`
+resolves `AUDIT_BULK_MAX_DOCS` (fallback `ReindexBatchSize` = 200), and
+`cmd/audit/reindex.go` passes 0 so hot path and repair path always agree
+on bulk size.
+
+### Durability / fail-soft (unchanged guarantees, honestly restated)
+
+- The **WORM chain stays the source of truth**. Batching adds at most
+  `AUDIT_BULK_FLUSH_INTERVAL` (default 2s) of extra index lag: events
+  sitting in the buffer when the process crashes are durable in the
+  chain and are re-picked by `POST /v1/audit/reindex` (idempotent by
+  document id `tenant-seq`). Crash window = buffered, unflushed docs.
+- Flush failures are fail-soft exactly like the old per-event path:
+  errors go to `OnError` (logged by `cmd/audit`), never fail the
+  Append. A failed flush re-queues its docs once for the next trigger
+  (capped; the chain + reindex bound the worst case regardless).
+- During the shutdown drain, post-`Close` `Index` calls degrade to the
+  direct per-event path so nothing is silently dropped.
+
+### Expected effect
+
+OpenSearch charges near-constant overhead per HTTP request; batching
+200 docs per `_bulk` removes ~99% of write-path round-trips on a busy
+audit chain (measured shape verified hermetically: 3 appended events →
+exactly 1 `_bulk` call; `Stats()` exposes docs/round-trips for live
+confirmation). The Wave-26 live throughput sample (single node, 1 GB
+heap) was dominated by per-request cost, so the live write-throughput
+ceiling should rise roughly proportionally — **not re-measured live
+this wave; treat as expected, not measured.**
+
+### Tests
+
+`internal/audit/bulk_test.go` (all hermetic against `httptest`):
+size trigger (one `_bulk` for N=maxDocs), timer trigger, failure
+re-queue + recovery, `Close` drains then degrades to direct, Store-level
+fail-soft while the fake is down, shared reindex sizing via
+`AUDIT_BULK_MAX_DOCS`, malformed-env fail-closed parsing. All Wave-26
+reindex/search tests stay green.

@@ -110,6 +110,13 @@ caching, front with Caddy. Keep realms in IaC.
 ### Fluvio — DO NOT ADOPT
 **Evidence:** redundant with the existing Kafka backbone (AR-01 already
 satisfied end-to-end: producers, consumers, CDC, retention).
+**Re-validated Wave 31 (docs/FLUVIO.md):** verdict confirmed — no
+production-grade Go client (first-party clients are Rust/Python/Node),
+deliberately Kafka-wire-incompatible, vendor-published benchmarks only,
+and SmartModules duplicate work our Go consumers already do. The one
+honest niche (edge/agent offline buffering on ARM devices) is out of
+scope for the current architecture and is NOT adopted; re-check
+triggers are listed in docs/FLUVIO.md.
 **Verdict:** not present, do not adopt. A second streaming system would
 split ordering semantics, operational knowledge, and audit retention
 policy for zero capability gain.

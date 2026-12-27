@@ -33,6 +33,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/events"
@@ -87,15 +89,37 @@ type PayoutRequest struct {
 	CounterpartyMSISDN string     `json:"counterparty_msisdn"`
 }
 
+// fingerprintPool recycles the scratch buffers the content-hash
+// builders append through (Wave 31): appending strings into one
+// reused []byte avoids a per-field []byte(string) conversion alloc —
+// the whole batch hashes with ~3 allocs regardless of item count
+// (was ~5 per item with fmt.Fprintf).
+var fingerprintPool = sync.Pool{New: func() any { b := make([]byte, 0, 4096); return &b }}
+
 // bulkFingerprint derives the deterministic content hash for a receive
 // batch: the ordered per-item fingerprint. Replays with identical
-// content re-derive the same hash.
+// content re-derive the same hash. The byte layout is unchanged from
+// the Wave-20 format ("%s|%s|%s|%d|%s;" per item) so stored replay
+// hashes still match across the upgrade.
 func bulkFingerprint(items []IncomingTransfer) string {
-	h := sha256.New()
+	scratch := fingerprintPool.Get().(*[]byte)
+	buf := (*scratch)[:0]
 	for _, in := range items {
-		fmt.Fprintf(h, "%s|%s|%s|%d|%s;", in.TransferID, in.PayeeRSA, in.PayerMSISDN, int64(in.Amount), in.Currency)
+		buf = append(buf, in.TransferID...)
+		buf = append(buf, '|')
+		buf = append(buf, in.PayeeRSA...)
+		buf = append(buf, '|')
+		buf = append(buf, in.PayerMSISDN...)
+		buf = append(buf, '|')
+		buf = strconv.AppendInt(buf, int64(in.Amount), 10)
+		buf = append(buf, '|')
+		buf = append(buf, in.Currency...)
+		buf = append(buf, ';')
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	sum := sha256.Sum256(buf)
+	*scratch = buf
+	fingerprintPool.Put(scratch)
+	return hex.EncodeToString(sum[:])
 }
 
 // ReceiveBulkTransfer is the payee-side batch money path (POST
@@ -254,6 +278,7 @@ func (e *Engine) BulkPayout(ctx context.Context, tenant string, items []PayoutRe
 		}); err != nil {
 			return BulkRecord{}, nil, fmt.Errorf("mojaloop: bulk reserve post %s: %w", id, err)
 		}
+		e.markPosted(ref)
 		t, _, _ := e.upsert(tenant, id, func(tr *Transfer) {
 			*tr = Transfer{
 				TenantID: tenant, TransferID: id,

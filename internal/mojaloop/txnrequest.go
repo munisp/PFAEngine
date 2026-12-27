@@ -23,6 +23,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/munisp/pfaengine/internal/events"
@@ -74,10 +75,24 @@ type TxnRequestInput struct {
 }
 
 // txnFingerprint derives the deterministic replay hash for a request.
+// Wave 31: append through the pooled scratch (same byte layout as the
+// Wave-20 fmt.Fprintf format) — ~3 allocs instead of 9.
 func txnFingerprint(in TxnRequestInput) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "%s|%s|%s|%d|%s", in.TxnRequestID, in.PayerRSA, in.PayeeMSISDN, int64(in.Amount), in.Currency)
-	return hex.EncodeToString(h.Sum(nil))
+	scratch := fingerprintPool.Get().(*[]byte)
+	buf := (*scratch)[:0]
+	buf = append(buf, in.TxnRequestID...)
+	buf = append(buf, '|')
+	buf = append(buf, in.PayerRSA...)
+	buf = append(buf, '|')
+	buf = append(buf, in.PayeeMSISDN...)
+	buf = append(buf, '|')
+	buf = strconv.AppendInt(buf, int64(in.Amount), 10)
+	buf = append(buf, '|')
+	buf = append(buf, in.Currency...)
+	sum := sha256.Sum256(buf)
+	*scratch = buf
+	fingerprintPool.Put(scratch)
+	return hex.EncodeToString(sum[:])
 }
 
 // TransactionRequest records an inbound request-to-pay. Validates the

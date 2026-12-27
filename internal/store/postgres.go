@@ -8,7 +8,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"time"
 
 	_ "github.com/lib/pq"
 
@@ -27,9 +26,11 @@ func Open(ctx context.Context, dsn string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(5)
-	db.SetConnMaxLifetime(5 * time.Minute)
+	// Pool bounds are env-tunable (Wave 31); defaults are exactly the
+	// historical 25/5/5m, invalid overrides are a hard error (fail-closed).
+	if err := ApplyPoolFromEnv(db); err != nil {
+		return nil, err
+	}
 	if err := db.PingContext(ctx); err != nil {
 		return nil, fmt.Errorf("store: ping: %w", err)
 	}

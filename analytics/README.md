@@ -34,6 +34,8 @@ Postgres schema `analytics`  ──►  Grafana (provisioned dashboards)
 | `run.py` | Orchestrator: extract → silver → gold → export gold to Postgres `analytics` schema (full refresh, one transaction per table — readers never see an empty window). |
 | `lakeio.py` | Lake I/O adapter: when `LAKE_URI` is set (e.g. `s3://bucket/lake`, `fs:///lake`, `memory://`, `gcs://…`, `azblob://…`) all bronze reads/writes go through Apache OpenDAL (`opendal` pip package); otherwise plain local FS — unchanged behaviour. Silver/gold DuckDB builds read parquet from a local path, so remote lakes need `fs://` for model builds. See docs/OPENDAL.md. |
 | `lakes3.py` | Optional S3 write-through mirror for local lakes (`LAKE_S3_BUCKET/ENDPOINT/ACCESS_KEY/SECRET_KEY`, stdlib-only SigV4 — no boto3): every write lands locally (tmp+rename) and is mirrored as one atomic PUT; fail-soft unless `LAKE_S3_REQUIRED=true`; reads stay local. See docs/ANALYTICS.md §5#6. |
+| `compact.py` | Small-file compaction: merges each bronze partition's per-run extract files into one `part-compacted.parquet` (staged swap, `--dry-run`, `lineage.json` entry). See docs/LAKEHOUSE-PERF.md §7. |
+| `bench_perf.py` | Benchmark harness producing the measured numbers in docs/LAKEHOUSE-PERF.md (`parquet` / `build` / `prune` / `extract` / `cdc` / `compact` subcommands). |
 | `dbt/` | Optional dbt-duckdb adoption of the canonical models (docs/ANALYTICS.md §7): `prepare_models.py` regenerates `dbt/models/` from `models/**`; drift-guarded by `lineage_test.py`. |
 | `tenant_test.py` | Two-tenant fixture lake proving every gold model is tenant-scoped with no cross-tenant leak (`test_tenant.py` shim). |
 | `lineage_test.py` | `lake/lineage.json` structure + dependency-map drift guards (`test_lineage.py` shim). |
@@ -41,6 +43,7 @@ Postgres schema `analytics`  ──►  Grafana (provisioned dashboards)
 | `lakes3_test.py` | S3 mirror tests with an injected fake transport (no real S3) plus a live smoke against an in-process path-style fake (`test_lakes3.py` shim). |
 | `lakehouse_test.py` | Unit tests: fixture parquet lake → all silver+gold SQL in in-memory DuckDB; Postgres export guarded by `TEST_DATABASE_URL`. (`test_lakehouse.py` is only a discovery shim — unittest's default pattern is `test*.py`.) |
 | `lakeio_test.py` | lakeio tests: memory:// and fs:// round-trips, CDC applier against an OpenDAL lake, local fallback unchanged. (`test_lakeio.py` shim.) |
+| `compact_test.py` | Compaction tests: merge correctness, row-group targets, dry-run, CDC-partition exclusion, lineage entry. (`test_compact.py` shim.) |
 | `requirements.txt` | duckdb, psycopg2-binary, pyarrow, pandas, kafka-python, opendal (optional — only used when `LAKE_URI` is set). |
 
 ## Conventions

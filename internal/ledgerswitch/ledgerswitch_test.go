@@ -303,3 +303,32 @@ func TestDualOpenAccountIdempotent(t *testing.T) {
 		t.Fatalf("status: %+v", st)
 	}
 }
+
+// TestShadowDedupeSeesRestoredRefs proves the shadow-mirror dedupe
+// (Wave 31: O(1) reference index) still dedupes refs that entered the
+// shadow journal OUTSIDE the switch — e.g. a cross-engine Restore merge
+// — not just refs the switch itself mirrored. A retry after such a merge
+// must not double-post the backup journal.
+func TestShadowDedupeSeesRestoredRefs(t *testing.T) {
+	primary := ledger.New()
+	shadow := ledger.New()
+	testAccounts(t, primary)
+	testAccounts(t, shadow)
+	// Simulate a Restore-merged entry: appended directly to the shadow
+	// (the switch never saw it).
+	if _, err := shadow.Post("t1", "merged", "RESTORED-1", contribPostings()); err != nil {
+		t.Fatal(err)
+	}
+	before := len(shadow.Entries())
+	b := NewDualBackend(ModeTigerBeetle, primary, shadow)
+	if _, err := b.Post("t1", "merged", "RESTORED-1", contribPostings()); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(shadow.Entries()); got != before {
+		t.Fatalf("restored ref double-posted the shadow: entries %d -> %d", before, got)
+	}
+	// The primary still applied it (fail-closed primary-first semantics).
+	if got := len(primary.Entries()); got != 1 {
+		t.Fatalf("primary entries = %d, want 1", got)
+	}
+}

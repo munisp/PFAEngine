@@ -190,3 +190,48 @@ redelivered.
   ordering is asserted but not exercised against distinct partitions.
 - The webhook dispatcher registry is in-memory: gateway restart loses
   registrations (observed live — re-registration required after restart).
+
+---
+
+## 8. Wave 31 appendix — throughput probe + compression tunable
+
+**Status: LIVE.** Same topology as §1 (single-node KRaft 3.8.1, OpenJDK
+17, `127.0.0.1:9092`, broker config per §2; the sandbox is 2 vCPU and
+the JVM shares it with the test binary — treat absolute numbers as a
+floor, not a ceiling). Tarball re-fetched from archive.apache.org and
+persisted to `/mnt/agents/toolchains/kafka_2.13-3.8.1.tgz`.
+
+**Harness:** `internal/stream/kafka_live_bench_test.go`
+(`TestKafkaLiveThroughput`, gated on `TEST_KAFKA_BROKERS`, skipped by
+default — unit runs stay hermetic). Payload: a ~1KB JSON
+`events.Envelope` (1,024 bytes on the wire) in a
+mojaloop-transfer-committed shape; produced through the PRODUCTION
+`Publisher` with the default profile (batch 100, linger 10ms, lz4,
+acks=-1). Measured 2026-12-27, three consistent runs:
+
+| Measurement | Value | Notes |
+|---|---|---|
+| Produce, 1 caller (synchronous BusAdapter path) | **~88 msg/s** | 500 msgs in 5.68 s. Each `Publish` is its own batch + 10 ms linger — this is the per-call cost of the sync design, not a regression. |
+| Produce, 32 concurrent callers | **~3,010 msg/s (≈3.1 MB/s payload)** | 20,000 msgs in 6.6 s. How real services fill batches: many engine goroutines share the per-topic writer. |
+| Consume, fresh group, drain | **~6,500 msg/s** | 20,500 msgs in 3.15 s (`CommitMessages` every 1000). |
+| Steady-state e2e latency (16 concurrent producers, 2,993 samples) | **p50 ≈ 2.05 s, p99 ≈ 3.0 s** | ARTIFACT-DOMINATED, recorded honestly: the fresh consumer group's JOIN takes ~1–3 s on this tiny broker while all 3k messages accumulate; latency ≈ time-behind-the-join, not per-message path cost. Per-message path is linger-scale (10 ms) on a warm group — consistent with the integration test observing delivery within seconds end-to-end including group setup. |
+
+**Keyed ordering + payload integrity re-verified live:**
+`TestKafkaKeyedOrderingIntegration` PASS (18.8 s, incl. group join).
+
+**Tunables:** batch size / linger / acks were already env-driven
+(W17/W26). Wave 31 adds `KAFKA_PRODUCER_COMPRESSION`
+(lz4|snappy|gzip|zstd|none, default **lz4**, fail-closed to lz4 with a
+logged warning — `compressionFromEnv`), closing the "lz4 is hardcoded"
+gap noted in §6 item 4. Codec choice matters mostly on broker/consumer
+CPU and network; lz4 remains the right default for JSON envelopes.
+
+**Reading the numbers honestly:** ~3k msg/s at 32 callers is
+sandbox-bound (2 vCPU shared JVM+test, single partition, default
+broker auto-created topics). Published single-node Kafka numbers on
+dedicated hardware are 50k–500k msg/s depending on payload/acks; the
+platform's measured event rate (webhooks + engine fan-out) is orders
+of magnitude below even our sandbox floor, so the backbone is not the
+bottleneck. The actionable finding is the **synchronous single-caller
+cost (~88 msg/s)**: any future hot engine path that publishes from ONE
+goroutine must either batch events itself or accept ~10 ms per event.

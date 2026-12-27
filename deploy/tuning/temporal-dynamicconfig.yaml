@@ -53,3 +53,16 @@ history.persistenceGlobalMaxQPS:
 # bounded so the visibility store (Postgres/OpenSearch) stays lean.
 history.maxWorkflowRetention:
   - value: "720h"       # 30 days; align with audit topic retention
+
+# ---- Worker-side knobs (Wave 31 — cmd/worker env, NOT this file) ----
+# Server-side dynamic config above is complemented by per-worker env
+# knobs (internal/workflow/worker_options.go, docs/TEMPORAL-LIVE.md
+# "Worker tuning knobs"):
+#   TEMPORAL_TASK_QUEUE_ACTIVITIES_PER_SECOND  default 0 (unlimited)
+#   TEMPORAL_WORKFLOW_POLLERS                  default 2
+#   TEMPORAL_ACTIVITY_POLLERS                  default 2
+#   TEMPORAL_STICKY_CACHE_SIZE                 default 10000 (process-global)
+# Live dev-server measurement: 2/2 -> 8/8 pollers lifted no-op activity
+# throughput ~2.5-3.3x; raise pollers before touching matching
+# partitions, and use the rate limit to shield the HTTP services the
+# activities call.

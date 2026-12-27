@@ -106,7 +106,10 @@ columns), so hourly runs stay cheap; full-refresh dimensions are small.
    consumer now exists — see docs/CDC.md — but the Debezium source
    connector is the remaining piece.)
 2. **Gold is full-refresh.** Fine at current volumes; at ~10⁸ ledger rows
-   move gold to incremental merges or a columnar store.
+   move gold to incremental merges or a columnar store. (`run.py
+   --incremental` already rebuilds only models whose upstream bronze
+   tables have new CDC events — see docs/CDC.md — but each rebuilt model
+   is still a full pass over its inputs.)
 3. ~~No dbt.~~ **Built (Wave 29).** A ready-to-use dbt-duckdb profile
    ships in `analytics/dbt/` (see §7). The canonical models stay in
    `analytics/models/**` (run.py remains the production path); the dbt
@@ -178,7 +181,11 @@ columns), so hourly runs stay cheap; full-refresh dimensions are small.
     transport (no real S3 in unit tests) plus a live smoke against an
     in-process path-style fake;
   - `lakehouse_test.py` — `data_quality` flag on `gold_fund_aum_daily`
-    (snapshot vs approx_current_units).
+    (snapshot vs approx_current_units);
+  - `compact_test.py` — small-file compaction (merge correctness,
+    row-group targets, dry-run, CDC-partition exclusion, lineage entry);
+  - `pgcdc_test.py` — micro-batch window: byte-budget clipping at COMMIT
+    boundaries, transaction-straddle peek growth, idle backoff.
 - `go build ./cmd/analytics-svc/ && go test ./cmd/analytics-svc/` —
   handler tests with an in-memory fake querier (fail-closed 503, unknown
   metric 400, `?tenant=` validation/passthrough), plus a live
@@ -187,6 +194,30 @@ columns), so hourly runs stay cheap; full-refresh dimensions are small.
   snapshot hook (fake sink + failure-can't-break-NAV) and the Postgres
   first-write-wins repo test (guarded by `TEST_DATABASE_URL`).
 - All dashboard JSON parses; compose + provisioning YAML parses.
+
+## 6.1 Performance (Wave 31)
+
+Measured numbers, reproduction commands and the full knob list live in
+**docs/LAKEHOUSE-PERF.md**. Summary of what changed:
+
+- **Parquet writes** (`lakeio.write_parquet`, used by extract, CDC and
+  compaction): default compression is now **zstd** (~2× smaller lake at
+  equal write speed), env-overridable via `LAKE_PARQUET_COMPRESSION` /
+  `LAKE_PARQUET_ROW_GROUP_SIZE`.
+- **DuckDB execution** (`run.py`): `preserve_insertion_order=false` by
+  default (safe here — measured −5% build time at 500k contribution
+  rows), `ANALYTICS_DUCKDB_THREADS` / `ANALYTICS_DUCKDB_MEMORY` knobs.
+  Partition pruning is verified (`EXPLAIN` reports `Scanning Files:
+  1/30` on a dt-filtered scan; ~10× vs full scan at 3M rows).
+- **Small-file compaction** (`analytics/compact.py`): merges the
+  per-run incremental extract files of each bronze partition into one
+  file with a target row-group size (staged swap, `--dry-run`,
+  `lineage.json` entry). Measured: 60 files → 1, −62% bytes, 3.1×
+  faster partition scan.
+- **CDC micro-batching** (`pgcdc.py`): `--batch-size` /
+  `--max-batch-bytes` / idle backoff with exact peek-then-commit
+  durability (docs/CDC.md "Micro-batching"). Measured 2× throughput
+  going from 100 → 2,000 rows/batch at 20k live changes.
 
 ## 7. dbt (optional adoption path — gap #3)
 

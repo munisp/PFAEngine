@@ -33,6 +33,16 @@ see docs/APISIX.md "Live verification"):
      false — APISIX forces it off and any deployment.admin block is inert.
  10. Every /api/* mount prefix in cmd/api-gateway/main.go is covered by
      an apisix route (exact/prefix) or by the catch-all.
+ 11. Every upstream declares a keepalive_pool (Wave 31 — without it each
+     proxied request pays a fresh TCP connect) with positive
+     size/idle_timeout/requests.
+ 12. No duplicate YAML keys anywhere in apisix.yaml — PyYAML silently
+     keeps the last, so a duplicated plugin name inside one route's
+     `plugins` map (or a duplicated route field) would load a config
+     different from what the file appears to say.
+ 13. key-auth consistency: a route enabling key-auth requires at least
+     one declared consumer, and every consumer must carry key-auth with
+     a key (count is reported).
 """
 from __future__ import annotations
 
@@ -67,6 +77,39 @@ def warn(msg: str) -> None:
     warnings.append(msg)
 
 
+# 12. Duplicate-key detection. yaml.SafeLoader silently keeps the LAST
+# occurrence of a repeated mapping key — a duplicated plugin name inside
+# one route's `plugins` map would load differently from what the file
+# appears to say. This loader records every duplicate instead.
+class DupCheckLoader(yaml.SafeLoader):
+    """SafeLoader that records duplicate mapping keys."""
+
+
+duplicates: list[str] = []
+
+
+def _construct_mapping_dupcheck(loader: DupCheckLoader,
+                                node: "yaml.MappingNode",
+                                deep: bool = False) -> dict:
+    loader.flatten_mapping(node)
+    mapping: dict = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=True)
+        if key in mapping:
+            duplicates.append(
+                f"duplicate key {key!r} at apisix.yaml line "
+                f"{key_node.start_mark.line + 1}"
+            )
+        mapping[key] = loader.construct_object(value_node, deep=True)
+    return mapping
+
+
+DupCheckLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping_dupcheck,
+)
+
+
 def uri_matches(pattern: str, path: str) -> bool:
     """APISIX radixtree semantics: trailing /* is a prefix match."""
     if pattern.endswith("*"):
@@ -94,13 +137,18 @@ def main() -> int:
     if last_line.strip() != "#END":
         fail(f"apisix.yaml must end with #END (found {last_line!r})")
 
-    doc = yaml.safe_load(re.sub(r"(?m)^#END\s*$", "", raw))
+    # 12. Parse with the duplicate-key loader (SafeLoader semantics plus
+    # duplicate recording).
+    doc = yaml.load(re.sub(r"(?m)^#END\s*$", "", raw), Loader=DupCheckLoader)
+    for d in duplicates:
+        fail(d)
     if not isinstance(doc, dict):
         fail("apisix.yaml did not parse to a mapping")
         print_report()
         return 1
 
-    upstreams = {u.get("id") for u in doc.get("upstreams") or []}
+    upstream_list = doc.get("upstreams") or []
+    upstreams = {u.get("id") for u in upstream_list}
     routes = doc.get("routes") or []
     consumers = doc.get("consumers") or []
 
@@ -108,6 +156,24 @@ def main() -> int:
         fail("no upstreams declared")
     if not routes:
         fail("no routes declared")
+
+    # 11. Upstream keepalive pools (Wave 31): every upstream must reuse
+    # backend connections; a missing pool means a fresh TCP connect per
+    # proxied request.
+    for u in upstream_list:
+        uid = u.get("id", "<no id>")
+        pool = u.get("keepalive_pool")
+        if pool is None:
+            fail(
+                f"upstream {uid}: no keepalive_pool — every proxied request "
+                "pays a fresh TCP connect (add keepalive_pool: "
+                "{size: 64, idle_timeout: 60, requests: 1000})"
+            )
+            continue
+        for field in ("size", "idle_timeout", "requests"):
+            v = pool.get(field)
+            if not isinstance(v, (int, float)) or v <= 0:
+                fail(f"upstream {uid}: keepalive_pool.{field} must be a positive number (found {v!r})")
 
     seen: dict[str, tuple[str, set]] = {}  # uri -> (route_id, methods)
     catch_all = None
@@ -166,13 +232,29 @@ def main() -> int:
                     f"({body!r}); APISIX interpolates headers only"
                 )
 
-    # 7. consumers
+    # 7/13. consumers + key-auth consistency
+    key_auth_routes = [
+        r.get("id", "<no id>")
+        for r in routes
+        if "key-auth" in (r.get("plugins") or {})
+    ]
+    if key_auth_routes and not consumers:
+        fail(
+            f"routes {key_auth_routes} enable key-auth but no consumers "
+            "are declared — every request would 401"
+        )
     for c in consumers:
         name = c.get("username", "<no name>")
         ka = ((c.get("plugins") or {}).get("key-auth") or {})
         key = ka.get("key")
         if key is not None and not str(key).startswith("$ENV://"):
             fail(f"consumer {name}: key-auth key must use $ENV:// reference")
+        # 13. A consumer that authenticates nothing is dead config; a
+        # key-auth consumer without a key would reject everything.
+        if not ka:
+            warn(f"consumer {name}: no key-auth plugin (unused consumer?)")
+        elif key is None:
+            fail(f"consumer {name}: key-auth without a key")
 
     # 8. catch-all presence
     if catch_all is None:

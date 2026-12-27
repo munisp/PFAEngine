@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/munisp/pfaengine/internal/appx"
 	"github.com/munisp/pfaengine/internal/audit"
@@ -83,8 +84,17 @@ func main() {
 	// parallel (fail-soft — chain append never blocks on it) and
 	// GET /v1/audit/search prefers it. Without it the endpoint searches the
 	// in-memory projection. The WORM chain stays authoritative either way.
+	//
+	// Wave 31: the write-through is batched — the BulkAccumulator
+	// (internal/audit/bulk.go) flushes _bulk requests on size/time
+	// triggers (AUDIT_BULK_MAX_DOCS default 200, AUDIT_BULK_FLUSH_INTERVAL
+	// default 2s) instead of one HTTP PUT per event, and is flushed once
+	// more on shutdown. Durability is unchanged: the WORM chain is the
+	// source of truth and the reindex repair path (POST /v1/audit/reindex)
+	// closes any crash window (≤ flush interval of pending docs).
 	var indexer audit.Indexer
 	var osIndexer *audit.OSIndexer // concrete handle for the Wave 26 reindex route
+	var bulk *audit.BulkAccumulator
 	if url := appx.Env("OPENSEARCH_URL", ""); url != "" {
 		osIdx := audit.NewOSIndexer(url)
 		if err := osIdx.EnsureIndex(context.Background()); err != nil {
@@ -92,10 +102,11 @@ func main() {
 			// falls back to the in-memory projection.
 			log.Printf("audit: OPENSEARCH_URL set but EnsureIndex failed: %v (search falls back to projection)", err)
 		} else {
-			aud.AttachIndexer(osIdx)
-			indexer = osIdx
+			bulk = audit.NewBulkAccumulatorFromEnv(osIdx)
+			aud.AttachIndexer(bulk)
+			indexer = bulk
 			osIndexer = osIdx
-			log.Printf("audit: opensearch: write-through to %s index %s", url, osIdx.IndexName)
+			log.Printf("audit: opensearch: batched write-through to %s index %s (bulk max_docs=%d)", url, osIdx.IndexName, audit.DefaultBulkMaxDocs())
 		}
 	}
 
@@ -189,4 +200,17 @@ func main() {
 	})
 
 	appx.Serve("audit", appx.Env("PORT", "8090"), appx.TenantMiddleware(mux))
+
+	// Flush-on-shutdown: drain any buffered audit events into OpenSearch
+	// after the HTTP server stops (bounded window). Anything still
+	// unindexed is durable in the WORM chain and re-picked by reindex.
+	if bulk != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := bulk.Close(ctx); err != nil {
+			log.Printf("audit: bulk flush on shutdown failed (chain durable, reindex will repair): %v", err)
+		} else if docs, calls := bulk.Stats(); calls > 0 {
+			log.Printf("audit: bulk accumulator drained on shutdown (lifetime: %d docs in %d _bulk calls)", docs, calls)
+		}
+	}
 }

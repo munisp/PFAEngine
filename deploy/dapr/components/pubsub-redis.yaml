@@ -22,14 +22,47 @@ spec:
     # matching the Kafka consumer contract in internal/stream.
     - name: consumerID
       value: "{appID}"
+    # processingTimeout bounds one app handler call before the sidecar
+    # treats the delivery as failed; redeliverInterval is how long a
+    # pending (unacked) entry idles before Dapr re-claims it. Keep
+    # redeliverInterval >= the p99 handler time or slow-but-alive
+    # handlers get duplicated (at-least-once either way). The
+    # notification handlers answer in ms; 15s is already generous.
     - name: processingTimeout
       value: 30s
     - name: redeliverInterval
       value: 15s
+    # queueDepth is the in-memory read-ahead buffer per consumer;
+    # concurrency caps parallel handler invocations. Dev values are
+    # deliberately modest — the handlers do templated vendor sends
+    # (Termii/Meta) so real parallelism is bound by the vendor gateway,
+    # not Redis. Production guidance (Wave 31, docs/DAPR.md): raise
+    # concurrency toward 32 only after measuring handler latency, and
+    # size queueDepth >= concurrency x expected in-flight batch.
     - name: queueDepth
       value: "500"
     - name: concurrency
       value: "10"
+    # REDIS SERVER TUNING (production, redis:7-alpine base — set on the
+    # redis container, NOT here; documented here because this component
+    # is what makes Redis a durability boundary):
+    #   * appendonly everysec — the right tradeoff for a pub/sub plane:
+    #     <=1s of acknowledged-but-unconsumed events lost on a crash.
+    #     AOF-off loses EVERY pending stream entry on restart; that is
+    #     acceptable ONLY if the event log is treated as fully
+    #     replayable upstream (it is not — engines publish after the
+    #     money fact commits, and Dapr redelivery is the only replay).
+    #   * maxmemory-policy noeviction — NEVER allkeys-lru/-random for a
+    #     streams-backed consumer group: eviction silently drops
+    #     unacked entries and the at-least-once contract breaks
+    #     fail-open. OOM-with-backpressure is the correct failure mode;
+    #     publishers (internal/dapr BusAdapter) already log-and-continue.
+    #   * maxmemory sized to (expected stream backlog x ~1KB/event) with
+    #     headroom; monitor dapr_component_pubsub_ingress_count and
+    #     redis evicted_keys (must stay 0) in Grafana.
+    #   * Consider maxLenApprox on this component (Dapr redis pubsub
+    #     metadata key) to trim consumed stream length in very high
+    #     volume clusters; leave unset here so dev loses nothing.
 scopes:
   # Only the services that publish/consume events get the component;
   # every other app-id sees "component not found" (fail-closed scope).

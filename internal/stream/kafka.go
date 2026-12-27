@@ -1,11 +1,13 @@
 // Package stream binds the event backbone to Kafka (AR-01). Falls back to
 // the in-process bus when KAFKA_BROKERS is unset (dev/tests).
 //
-// Producer tuning (Wave 17): each per-topic kafka.Writer batches up to
-// KAFKA_PRODUCER_BATCH_SIZE messages (default 100) or KAFKA_PRODUCER_BATCH_TIMEOUT_MS
-// (default 10ms), compresses batches with lz4, and requires acks from all
-// in-sync replicas (KAFKA_PRODUCER_REQUIRED_ACKS, default -1 = all). Broker-
-// side knobs live in deploy/tuning/kafka.properties.
+// Producer tuning (Wave 17, codec tunable Wave 31): each per-topic
+// kafka.Writer batches up to KAFKA_PRODUCER_BATCH_SIZE messages
+// (default 100) or KAFKA_PRODUCER_BATCH_TIMEOUT_MS (default 10ms),
+// compresses batches with KAFKA_PRODUCER_COMPRESSION (lz4|snappy|gzip|
+// zstd|none, default lz4), and requires acks from all in-sync replicas
+// (KAFKA_PRODUCER_REQUIRED_ACKS, default -1 = all). Broker-side knobs
+// live in deploy/tuning/kafka.properties.
 package stream
 
 import (
@@ -40,6 +42,11 @@ const (
 	// 0 = none. Lower durability should only ever be set for
 	// replayable, non-ledger topics.
 	envRequiredAcks = "KAFKA_PRODUCER_REQUIRED_ACKS"
+	// envCompression (KAFKA_PRODUCER_COMPRESSION) selects the batch
+	// codec: lz4 (default; cheap CPU, big win on JSON envelopes),
+	// snappy, gzip, zstd, or none (CPU-bound producers / tiny batches).
+	// Unknown values are fail-closed to lz4 with a logged warning.
+	envCompression = "KAFKA_PRODUCER_COMPRESSION"
 )
 
 // Producer defaults. RequiredAcks=-1 pairs with broker-side
@@ -50,6 +57,28 @@ const (
 	defaultBatchTimeoutMS = 10
 	defaultRequiredAcks   = int(kafka.RequireAll) // -1
 )
+
+// compressionFromEnv parses KAFKA_PRODUCER_COMPRESSION (Wave 31).
+// Fail-closed to lz4 (the Wave 17 default) on any unknown value, with
+// a loud log — never panic on operator typos.
+func compressionFromEnv() kafka.Compression {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(envCompression))) {
+	case "", "lz4":
+		return kafka.Lz4
+	case "snappy":
+		return kafka.Snappy
+	case "gzip":
+		return kafka.Gzip
+	case "zstd":
+		return kafka.Zstd
+	case "none", "off", "0":
+		return 0
+	default:
+		raw := os.Getenv(envCompression)
+		log.Printf("[stream] %s=%q invalid (want lz4|snappy|gzip|zstd|none); using lz4", envCompression, raw)
+		return kafka.Lz4
+	}
+}
 
 // envIntOr returns the env var parsed as an int, or def when the var
 // is unset, malformed, or outside [min, max] — fail-closed with a
@@ -74,6 +103,7 @@ type Publisher struct {
 	batchSize    int
 	batchTimeout time.Duration
 	requiredAcks kafka.RequiredAcks
+	compression  kafka.Compression
 }
 
 func NewPublisher(brokersCSV string) *Publisher {
@@ -83,6 +113,7 @@ func NewPublisher(brokersCSV string) *Publisher {
 		batchSize:    envIntOr(envBatchSize, defaultBatchSize, 1, 100000),
 		batchTimeout: time.Duration(envIntOr(envBatchTimeoutMS, defaultBatchTimeoutMS, 1, 60000)) * time.Millisecond,
 		requiredAcks: kafka.RequiredAcks(envIntOr(envRequiredAcks, defaultRequiredAcks, -1, 1)),
+		compression:  compressionFromEnv(),
 	}
 }
 
@@ -96,7 +127,7 @@ func (p *Publisher) writerFor(topic string) *kafka.Writer {
 		Balancer:     &kafka.Hash{}, // key-partitioned: per-aggregate ordering
 		BatchSize:    p.batchSize,
 		BatchTimeout: p.batchTimeout,
-		Compression:  kafka.Lz4, // cheap CPU, big win on JSON envelopes
+		Compression:  p.compression, // KAFKA_PRODUCER_COMPRESSION, default lz4
 		RequiredAcks: p.requiredAcks,
 		// kafka-go defaults AllowAutoTopicCreation=false, which made every
 		// first publish to a not-yet-existing topic fail with

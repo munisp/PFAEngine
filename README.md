@@ -24,7 +24,7 @@ rules/               versioned rule packs (NFR-19, SCM-15, REG-08)
 docs/                traceability matrix, scorecard, runbooks, live-verification transcripts
 ```
 
-## Current status (Wave 30)
+## Current status (Wave 31)
 
 The platform is **production-shaped and production-honest**: every
 component is scored in [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md)
@@ -58,6 +58,19 @@ Highlights:
   live end-to-end (NIN slips digit-exact, CAC PDF tables intact,
   transcript in-repo); VLM cross-validation rule — VLM output never
   accepted unless corroborated by OCR.
+- **Performance (Wave 31)**: measured pass across the money and data
+  paths — O(1) ledger projections (~62–236×), O(1) dual-backend posts,
+  28k entries/s batched PG write-through (live), 210k t/s TigerBeetle
+  batch curve (live), O(N²)→O(1) Mojaloop idempotency, ~3k msg/s Kafka
+  (live, 2 vCPU), 2.4–3.3× Temporal activity throughput (live), zstd
+  lakehouse (−51% size, same speed), 10× partition pruning, 2× CDC
+  micro-batching. Fluvio re-validated: DO-NOT-ADOPT (Kafka stays).
+- **Cilium/eBPF (Wave 31)**: first-party eBPF programs in Go — XDP
+  service guard + kprobe TCP-connect flow observer (`internal/ebpf`,
+  `cmd/ebpfd`), compile- and spec-verified (load needs a privileged
+  kernel — CI/EKS); network policies code-audited and hardened
+  (postgres/kafka allow-lists verified against real code paths, Tetragon
+  +2 money-path policies); `scripts/validate-cilium.py` static gate.
 - **Member surface**: PWA (store-ready for TWA), Flutter app, WhatsApp /
   USSD / SMS channels, staff portal; device_id capture feeding the
   fraud stack (champion v4, five honest challenger gate rejections).

@@ -266,7 +266,7 @@ class S3MirrorLake(lakeio.LocalLake):
                         "is intact): %s", op, exc)
 
     # -- LakeIO contract (write-through) --------------------------------------
-    def write_parquet(self, tbl, rel: str) -> None:
+    def write_parquet(self, tbl, rel: str, **write_opts) -> None:
         # LocalLake overrides write_parquet with a direct-to-path write
         # that would bypass the mirror; the mirrored path buffers through
         # write_bytes (the base LakeIO behaviour) so the mirror sees every
@@ -274,7 +274,7 @@ class S3MirrorLake(lakeio.LocalLake):
         import io
         import pyarrow.parquet as pq
         buf = io.BytesIO()
-        pq.write_table(tbl, buf)
+        pq.write_table(tbl, buf, **lakeio.parquet_write_options(**write_opts))
         self.write_bytes(rel, buf.getvalue())
 
     def write_bytes(self, rel: str, data: bytes) -> None:

@@ -11,9 +11,10 @@
 //     fallback in internal/stream. BUT money-moving/approval endpoint
 //     classes are fail-CLOSED: when Permify IS configured and
 //     unreachable, ApprovalGate decisions deny (see authorizer.go).
-//   - Checks are cached in-memory with a TTL (default 30s, env
-//     PERMIFY_CACHE_TTL) bounding revocation latency; relationship
-//     writes/deletes Invalidate the cache immediately.
+//   - Checks are cached in-process with a short TTL (default 10s, env
+//     PERMIFY_CACHE_TTL; "0" disables the cache) bounding revocation
+//     latency; relationship writes/deletes Invalidate the cache
+//     immediately. Cache hits/misses are counted (Client.CacheStats).
 //   - Every request honors the caller's context; a 500ms default client
 //     timeout (env PERMIFY_TIMEOUT) is the backstop so a wedged Permify
 //     can never hang a request path.
@@ -41,10 +42,13 @@ import (
 var ErrNotConfigured = errors.New("permify: PERMIFY_URL not configured")
 
 // Defaults (env-tunable; malformed values fail closed to these with a
-// logged warning — never panic on operator typos).
+// logged warning — never panic on operator typos). The 10s cache default
+// (Wave 31, down from 30s) tightens the revocation SLA while still
+// absorbing the per-request check amplification on hot staff routes; the
+// documented worst-case envelope stays ≤30s when operators raise it.
 const (
 	defaultTimeout  = 500 * time.Millisecond // PERMIFY_TIMEOUT
-	defaultCacheTTL = 30 * time.Second       // PERMIFY_CACHE_TTL
+	defaultCacheTTL = 10 * time.Second       // PERMIFY_CACHE_TTL ("0" disables)
 )
 
 // EntityRef identifies a Permify entity ("benefit_claim:clm-123").
@@ -109,7 +113,7 @@ func New(baseURL string, opts ...Option) *Client {
 	c := &Client{
 		base:    strings.TrimRight(baseURL, "/"),
 		timeout: envDuration("PERMIFY_TIMEOUT", defaultTimeout),
-		cache:   newTTLCache(envDuration("PERMIFY_CACHE_TTL", defaultCacheTTL)),
+		cache:   newTTLCache(envTTL("PERMIFY_CACHE_TTL", defaultCacheTTL)),
 		hc:      &http.Client{},
 	}
 	for _, o := range opts {
@@ -143,6 +147,29 @@ func envDuration(name string, def time.Duration) time.Duration {
 		return time.Duration(ms) * time.Millisecond
 	}
 	log.Printf("[permify] %s=%q invalid (want duration e.g. 500ms); using default %s", name, raw, def)
+	return def
+}
+
+// envTTL parses a TTL env var like envDuration but additionally honours
+// an explicit zero ("0", "0s") as DISABLE the cache — the documented
+// PERMIFY_CACHE_TTL=0 escape hatch for revocation-sensitive rollouts.
+// Negatives and malformed values still fail closed to def.
+func envTTL(name string, def time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return def
+	}
+	if d, err := time.ParseDuration(raw); err == nil {
+		if d < 0 {
+			log.Printf("[permify] %s=%q invalid (negative); using default %s", name, raw, def)
+			return def
+		}
+		return d // zero allowed: cache disabled
+	}
+	if ms, err := strconv.Atoi(raw); err == nil && ms >= 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	log.Printf("[permify] %s=%q invalid (want duration e.g. 10s, or 0 to disable); using default %s", name, raw, def)
 	return def
 }
 
@@ -294,10 +321,16 @@ func (c *Client) post(ctx context.Context, path string, body, out any) error {
 
 // --- TTL decision cache ------------------------------------------------------
 
+// ttlCache is the short-TTL in-process decision cache. Only allows are
+// stored (denials never cached — a fresh grant must take effect on the
+// very next check). A zero ttl disables the cache: get always misses and
+// set is a no-op. Hits and misses are counted for Client.CacheStats.
 type ttlCache struct {
 	mu     sync.Mutex
 	ttl    time.Duration
 	allows map[string]time.Time // cacheKey -> expiry (only allows cached)
+	hits   int64
+	misses int64
 }
 
 func newTTLCache(ttl time.Duration) *ttlCache {
@@ -306,7 +339,9 @@ func newTTLCache(ttl time.Duration) *ttlCache {
 
 func cacheKey(r CheckRequest) string {
 	// Context attributes participate in the key: two requests differing
-	// only in ABAC context must never share a cache entry.
+	// only in ABAC context must never share a cache entry. (The client
+	// never sends Permify snap tokens — checks run at "latest" — so no
+	// snap token participates in the key; the TTL bounds staleness.)
 	var b strings.Builder
 	b.WriteString(r.Tenant)
 	b.WriteByte('|')
@@ -328,26 +363,52 @@ func cacheKey(r CheckRequest) string {
 }
 
 func (c *ttlCache) get(key string) (bool, bool) {
+	if c.ttl <= 0 {
+		return false, false // disabled: every check reaches Permify
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	exp, ok := c.allows[key]
 	if !ok {
+		c.misses++
 		return false, false
 	}
 	if time.Now().After(exp) {
 		delete(c.allows, key)
+		c.misses++
 		return false, false
 	}
+	c.hits++
 	return true, true
 }
 
 func (c *ttlCache) set(key string, allowed bool) {
-	if !allowed {
+	if !allowed || c.ttl <= 0 {
 		return // denials never cached: a new grant must take effect next check
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.allows[key] = time.Now().Add(c.ttl)
+}
+
+// stats returns cumulative cache hits/misses (monotonic since process
+// start). Only lookups on an enabled cache are counted — a disabled
+// cache reports (0, 0), honestly "no caching in effect".
+func (c *ttlCache) stats() (hits, misses int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.misses
+}
+
+// CacheStats returns cumulative allow-cache hits/misses since process
+// start — the cheapest health signal for the decision cache (a healthy
+// deployment on hot staff routes should show a high hit ratio; a sudden
+// drop to zero hits with climbing misses means the cache was disabled,
+// the TTL collapsed, or invalidations are churning). Counters are
+// process-local like the cache itself; surface them via your metrics
+// scraping of the host service.
+func (c *Client) CacheStats() (hits, misses int64) {
+	return c.cache.stats()
 }
 
 // invalidate flushes all cached decisions (grants and revocations

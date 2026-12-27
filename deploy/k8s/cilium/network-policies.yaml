@@ -113,15 +113,16 @@ spec:
 ---
 # api-gateway -> backends (route table in cmd/api-gateway/main.go: member-svc,
 # kyc, benefit, transfer; employer-portal + remaining services are mounted
-# per-tenant rollout, so all Go HTTP services are allowed). Plus its declared
-# data dependencies: postgres, kafka.
+# per-tenant rollout, so all Go HTTP services are allowed). Plus kafka:9092
+# (webhook event consumer). Wave-31 audit: postgres:5432 egress REMOVED —
+# cmd/api-gateway has no DB code path.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
   name: api-gateway-egress
   namespace: pfaengine
 spec:
-  description: "api-gateway -> Go backends (8081-8097), postgres:5432, kafka:9092."
+  description: "api-gateway -> Go backends (8081-8097), kafka:9092."
   endpointSelector:
     matchLabels: { app: api-gateway }
   egress:
@@ -164,11 +165,6 @@ spec:
             - { port: "8094", protocol: TCP }
             - { port: "8096", protocol: TCP }
             - { port: "8097", protocol: TCP }
-    - toEndpoints:
-        - matchLabels: { app: postgres }
-      toPorts:
-        - ports:
-            - { port: "5432", protocol: TCP }
     - toEndpoints:
         - matchLabels: { app: kafka }
       toPorts:
@@ -235,6 +231,11 @@ spec:
 
 # Every Go service (incl. worker) persists to postgres — DATABASE_URL is the
 # shared boot dependency (see deploy/docker-compose.yml depends_on).
+# Wave-31 audit: api-gateway was REMOVED — cmd/api-gateway has no DB code
+# path (no DATABASE_URL in compose, no sql usage in cmd/api-gateway/*.go);
+# its compose depends_on postgres exists only for startup ordering. Every
+# other Go service verified to hold DATABASE_URL in compose AND open a DB
+# handle in its cmd main.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -247,7 +248,6 @@ spec:
       - key: app
         operator: In
         values:
-          - api-gateway
           - identity
           - kyc
           - member
@@ -272,27 +272,36 @@ spec:
         - ports:
             - { port: "5432", protocol: TCP }
 ---
-# Kafka producers/consumers: services with a compose depends_on kafka plus
-# member-svc (event fan-out) and worker (workflow activity results).
+# Kafka producers/consumers — code-verified set (Wave-31 audit):
+#   api-gateway  cmd/api-gateway/main.go: KAFKA_BROKERS -> stream consumer
+#                driving tenant webhook dispatch.
+#   benefit      cmd/benefit/main.go: KAFKA_BROKERS -> stream.NewPublisher
+#                (claim lifecycle events).
+#   member-svc   cmd/member-svc/main.go: KAFKA_BROKERS -> producer AND
+#                consumer (event fan-out, onboarding/kyctrig/mojaloop).
+#   notification deploy/dapr/components/pubsub-kafka.yaml scopes the kafka
+#                pub/sub component to member-svc/benefit/notification —
+#                notification's daprd sidecar is a kafka consumer.
+# contribution/reconciliation/audit carry a compose depends_on kafka but no
+# code path touches the broker (no KAFKA_BROKERS wiring in their mains) —
+# they were REMOVED from this list in Wave 31; re-add when their mains wire
+# the event backbone. worker's daprd sidecar is redis-pubsub only.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
   name: kafka-clients-egress
   namespace: pfaengine
 spec:
-  description: "Kafka producers/consumers -> kafka:9092 (PLAINTEXT listener)."
+  description: "Kafka producers/consumers (code-verified) -> kafka:9092."
   endpointSelector:
     matchExpressions:
       - key: app
         operator: In
         values:
           - api-gateway
-          - contribution
-          - reconciliation
-          - notification
-          - audit
+          - benefit
           - member-svc
-          - worker
+          - notification
   egress:
     - toEndpoints:
         - matchLabels: { app: kafka }
@@ -530,15 +539,18 @@ spec:
 # 5. Data tier ingress (the crown jewels)
 # ===========================================================================
 
-# postgres:5432 — only the Go services + worker. NOT reachable from
-# kyc-service/ml-serve/ollama/falkordb (PII blast-radius control).
+# postgres:5432 — only the services that actually hold a DB handle:
+# the Go services (verified: compose DATABASE_URL + DB code in each cmd
+# main), worker, and the backup CronJob (pg_dump). api-gateway was REMOVED
+# in Wave 31 — no DB code path. NOT reachable from kyc-service/ml-serve/
+# ollama/falkordb (PII blast-radius control).
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
   name: postgres-ingress
   namespace: pfaengine
 spec:
-  description: "postgres:5432 accepts Go services + worker only."
+  description: "postgres:5432 accepts DB-using services + worker + backup only."
   endpointSelector:
     matchLabels: { app: postgres }
   ingress:
@@ -547,7 +559,6 @@ spec:
             - key: app
               operator: In
               values:
-                - api-gateway
                 - identity
                 - kyc
                 - member
@@ -570,14 +581,17 @@ spec:
         - ports:
             - { port: "5432", protocol: TCP }
 ---
-# kafka:9092 — only declared producers/consumers.
+# kafka:9092 — only declared producers/consumers (mirrors
+# kafka-clients-egress; code-verified Wave-31 set: api-gateway webhook
+# consumer, benefit/member-svc direct producer+consumer, notification via
+# its daprd sidecar per pubsub-kafka.yaml scopes).
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
   name: kafka-ingress
   namespace: pfaengine
 spec:
-  description: "kafka:9092 accepts api-gateway/contribution/reconciliation/notification/audit/member-svc/worker."
+  description: "kafka:9092 accepts api-gateway/benefit/member-svc/notification only."
   endpointSelector:
     matchLabels: { app: kafka }
   ingress:
@@ -587,12 +601,9 @@ spec:
               operator: In
               values:
                 - api-gateway
-                - contribution
-                - reconciliation
-                - notification
-                - audit
+                - benefit
                 - member-svc
-                - worker
+                - notification
       toPorts:
         - ports:
             - { port: "9092", protocol: TCP }

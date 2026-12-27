@@ -55,6 +55,14 @@ var (
 // never silent in production — main wires this to the logger.
 var OnError = func(error) {}
 
+// MaxBatchTransfers bounds one CreateTransfers request: 8189 events is
+// the most that fit one TigerBeetle request message against v0.17.0 —
+// the same wire limit as AccountFilter.Limit (live-found: 8192+ is
+// rejected with TooMuchData). A journal entry whose debit→credit pairing
+// would exceed it is rejected client-side with a clear error instead of
+// burning a cluster round-trip on an unprocessable request.
+const MaxBatchTransfers = 8189
+
 // MappingStore persists account mappings (internal/store.TBAccountMapRepo).
 // Nil-safe: a nil MappingStore disables the registry write-through and
 // reverse lookups that need the registry.
@@ -160,6 +168,13 @@ func (e *Engine) Post(ctx context.Context, tenantID, memo, reference string, pos
 	transfers, err := e.buildTransfers(tenantID, reference, postings)
 	if err != nil {
 		return ledger.Entry{}, err
+	}
+	if len(transfers) > MaxBatchTransfers {
+		// The linked chain must commit as ONE request to stay atomic, so
+		// it cannot be chunked across requests — reject loudly and tell
+		// the caller to split the journal entry.
+		return ledger.Entry{}, fmt.Errorf("tbledger: ref %s: %d transfer legs exceed the %d-event request limit (v0.17.0 wire bound); split the journal entry",
+			reference, len(transfers), MaxBatchTransfers)
 	}
 	results, err := client.CreateTransfers(transfers)
 	if err != nil {
@@ -373,7 +388,7 @@ func (e *Engine) Journal(ctx context.Context, tenantID, accountID string) ([]tbg
 		AccountID: AccountID(tenantID, accountID),
 		// 8189 is the most transfers that fit one reply message; 8192+
 		// is rejected with TooMuchData (live-found against 0.17.0).
-		Limit: 8189,
+		Limit: MaxBatchTransfers,
 		Flags: tb.AccountFilterFlags{Debits: true, Credits: true}.ToUint32(),
 	})
 	if err != nil {

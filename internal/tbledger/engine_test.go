@@ -3,6 +3,7 @@ package tbledger
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	tb "github.com/tigerbeetle/tigerbeetle-go"
@@ -336,5 +337,41 @@ func TestMappingWriteThroughNeverFatal(t *testing.T) {
 	}
 	if len(fc.Accounts) != 1 {
 		t.Fatal("account must exist in the cluster despite registry failure")
+	}
+}
+
+// Wave 31: a journal entry whose pairing exceeds the v0.17.0 per-request
+// event bound (8189) is rejected client-side before touching the cluster
+// — the linked chain must stay one atomic request, so chunking is
+// impossible and the caller must split the entry.
+func TestPostRejectsOversizedBatch(t *testing.T) {
+	fc := NewFakeClient()
+	e := New(fc)
+	openPair(t, e, "t1")
+	ctx := context.Background()
+
+	over := []ledger.Posting{{AccountID: "cash", Debit: money.Kobo(MaxBatchTransfers + 1)}}
+	for i := 0; i < MaxBatchTransfers+1; i++ {
+		over = append(over, ledger.Posting{AccountID: "rsa", Credit: 1})
+	}
+	if _, err := e.Post(ctx, "t1", "m", "too-big", over); err == nil ||
+		!strings.Contains(err.Error(), "request limit") {
+		t.Fatalf("oversized batch = %v, want request-limit rejection", err)
+	}
+	if len(fc.CreateTransfersCalls) != 0 {
+		t.Fatalf("oversized batch must never reach the cluster, got %d CreateTransfers calls",
+			len(fc.CreateTransfersCalls))
+	}
+
+	// Exactly at the bound is accepted: one linked request.
+	atLimit := []ledger.Posting{{AccountID: "cash", Debit: money.Kobo(MaxBatchTransfers)}}
+	for i := 0; i < MaxBatchTransfers; i++ {
+		atLimit = append(atLimit, ledger.Posting{AccountID: "rsa", Credit: 1})
+	}
+	if _, err := e.Post(ctx, "t1", "m", "at-limit", atLimit); err != nil {
+		t.Fatalf("at-limit batch = %v, want success", err)
+	}
+	if got := len(fc.CreateTransfersCalls[len(fc.CreateTransfersCalls)-1]); got != MaxBatchTransfers {
+		t.Fatalf("at-limit chain = %d transfers, want %d", got, MaxBatchTransfers)
 	}
 }

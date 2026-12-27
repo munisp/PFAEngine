@@ -37,6 +37,27 @@ import pyarrow.parquet as pq
 
 log = logging.getLogger("analytics.lakeio")
 
+# Parquet write tuning (measured in docs/LAKEHOUSE-PERF.md). zstd beats
+# the pyarrow default (snappy) on file size at comparable write speed on
+# this platform's string-heavy bronze tables. Row groups default to
+# pyarrow's single-group-per-write (right for the many small CDC/extract
+# files); compaction (analytics/compact.py) rewrites merged partitions
+# with an explicit row_group_size. Both are env-overridable:
+#   LAKE_PARQUET_COMPRESSION=zstd|snappy|none   (default zstd)
+#   LAKE_PARQUET_ROW_GROUP_SIZE=<rows>          (default: one group)
+DEFAULT_PARQUET_COMPRESSION = "zstd"
+
+
+def parquet_write_options(**overrides):
+    """Effective pyarrow.parquet.write_table kwargs for lake writes."""
+    opts = {"compression": os.environ.get(
+        "LAKE_PARQUET_COMPRESSION", DEFAULT_PARQUET_COMPRESSION)}
+    rg = os.environ.get("LAKE_PARQUET_ROW_GROUP_SIZE", "").strip()
+    if rg:
+        opts["row_group_size"] = int(rg)
+    opts.update({k: v for k, v in overrides.items() if v is not None})
+    return opts
+
 
 def open_lake(lake) -> "LakeIO":
     """Resolve `lake` (str | Path | LakeIO) to a LakeIO.
@@ -111,9 +132,10 @@ class LakeIO:
     def read_text(self, rel: str) -> str:
         return self.read_bytes(rel).decode("utf-8")
 
-    def write_parquet(self, tbl: "pa.Table", rel: str) -> None:
+    def write_parquet(self, tbl: "pa.Table", rel: str,
+                      **write_opts) -> None:
         buf = io.BytesIO()
-        pq.write_table(tbl, buf)
+        pq.write_table(tbl, buf, **parquet_write_options(**write_opts))
         self.write_bytes(rel, buf.getvalue())
 
     def read_parquet(self, rel: str) -> "pa.Table":
@@ -176,10 +198,11 @@ class LocalLake(LakeIO):
         dst.parent.mkdir(parents=True, exist_ok=True)
         os.replace(self._p(src_rel), dst)
 
-    def write_parquet(self, tbl: "pa.Table", rel: str) -> None:
+    def write_parquet(self, tbl: "pa.Table", rel: str,
+                      **write_opts) -> None:
         p = self._p(rel)
         p.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(tbl, p)
+        pq.write_table(tbl, p, **parquet_write_options(**write_opts))
 
     def read_parquet(self, rel: str) -> "pa.Table":
         return pq.read_table(self._p(rel))

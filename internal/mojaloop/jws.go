@@ -6,6 +6,7 @@ package mojaloop
 // package doc and docs/MOJALOOP.md — security model).
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // JWSVerifier verifies the compact JWS carried in the FSPIOP-Signature
@@ -55,33 +57,63 @@ func NewJWSVerifier(keyMaterial string) (JWSVerifier, error) {
 // the request body's signing input (header.payload); the detached
 // payload must match the request body when present. Fail-closed on any
 // malformation.
+//
+// Wave 31 hot path: strings.Cut instead of Split (no slice alloc), the
+// tiny header and the 64-byte signature decode into stack buffers, and
+// the payload match re-encodes the body into a pooled scratch buffer
+// instead of allocating a decoded copy — one pooled alloc on the
+// attached-payload path, zero on the detached path.
 func (v edJWSVerifier) Verify(body []byte, signatureHeader string) error {
-	parts := strings.Split(signatureHeader, ".")
-	if len(parts) != 3 {
+	headerEnc, rest, ok := strings.Cut(signatureHeader, ".")
+	if !ok {
 		return fmt.Errorf("%w: FSPIOP-Signature is not a compact JWS", ErrJWSVerification)
 	}
-	header, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil || !strings.Contains(string(header), `"alg":"EdDSA"`) {
+	payloadEnc, sigEnc, ok := strings.Cut(rest, ".")
+	if !ok || strings.Contains(sigEnc, ".") {
+		return fmt.Errorf("%w: FSPIOP-Signature is not a compact JWS", ErrJWSVerification)
+	}
+	// JWS headers are a few dozen bytes of JSON; decode onto the stack
+	// (fail closed if it somehow exceeds the buffer).
+	var hdrBuf [128]byte
+	if base64.RawURLEncoding.DecodedLen(len(headerEnc)) > len(hdrBuf) {
+		return fmt.Errorf("%w: JWS header too large", ErrJWSVerification)
+	}
+	n, err := base64.RawURLEncoding.Decode(hdrBuf[:], []byte(headerEnc))
+	if err != nil || !strings.Contains(string(hdrBuf[:n]), `"alg":"EdDSA"`) {
 		return fmt.Errorf("%w: JWS header must be EdDSA", ErrJWSVerification)
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
+	var sig [ed25519.SignatureSize]byte
+	if n, err := base64.RawURLEncoding.Decode(sig[:], []byte(sigEnc)); err != nil || n != ed25519.SignatureSize {
 		return fmt.Errorf("%w: JWS signature undecodable", ErrJWSVerification)
 	}
-	signingInput := parts[0] + "." + parts[1]
-	if !ed25519.Verify(v.pub, []byte(signingInput), sig) {
+	signingInput := signatureHeader[:len(headerEnc)+1+len(payloadEnc)]
+	if !ed25519.Verify(v.pub, []byte(signingInput), sig[:]) {
 		return fmt.Errorf("%w: Ed25519 signature mismatch", ErrJWSVerification)
 	}
 	// When a payload is attached it must match the request body exactly
-	// (a signed-but-swapped body must never pass).
-	if parts[1] != "" && len(body) > 0 {
-		payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-		if err != nil || string(payload) != string(body) {
+	// (a signed-but-swapped body must never pass). Compare on the
+	// ENCODED side: re-encode the body and string-compare — base64url
+	// encoding is canonical, so equal bodies encode identically.
+	if payloadEnc != "" && len(body) > 0 {
+		scratch := jwsScratchPool.Get().(*[]byte)
+		defer jwsScratchPool.Put(scratch)
+		need := base64.RawURLEncoding.EncodedLen(len(body))
+		buf := *scratch
+		if cap(buf) < need {
+			buf = make([]byte, need)
+		}
+		buf = buf[:need]
+		base64.RawURLEncoding.Encode(buf, body)
+		if string(buf) != payloadEnc {
 			return fmt.Errorf("%w: JWS payload does not match the request body", ErrJWSVerification)
 		}
 	}
 	return nil
 }
+
+// jwsScratchPool recycles the base64 re-encode scratch used by the
+// attached-payload check (Verify).
+var jwsScratchPool = sync.Pool{New: func() any { b := make([]byte, 0, 2048); return &b }}
 
 // BypassJWSVerifier is the simulator-mode verifier: checks are bypassed
 // (the construction-time loud log is the operator signal; New logs it).
@@ -102,7 +134,9 @@ type FulfilVerifier interface {
 type HashFulfilVerifier struct{}
 
 // Verify checks sha256(base64url-decode(fulfil)) == base64url-decode(
-// condition).
+// condition). Wave 31: both sides decode into stack buffers (ILP
+// conditions/fulfilments are 32-byte sha256 preimages, i.e. 43 chars of
+// base64url) — zero heap allocs on the hot path.
 func (HashFulfilVerifier) Verify(ctx context.Context, condition, fulfil string) error {
 	if condition == "" {
 		return fmt.Errorf("%w: no ILP condition on record (fail-closed)", ErrFulfilInvalid)
@@ -110,16 +144,20 @@ func (HashFulfilVerifier) Verify(ctx context.Context, condition, fulfil string) 
 	if fulfil == "" {
 		return fmt.Errorf("%w: empty fulfilment", ErrFulfilInvalid)
 	}
-	pre, err := base64.RawURLEncoding.DecodeString(fulfil)
+	if len(fulfil) > 128 || len(condition) > 128 {
+		return fmt.Errorf("%w: fulfilment/condition too large", ErrFulfilInvalid)
+	}
+	var preBuf, wantBuf [96]byte
+	nPre, err := base64.RawURLEncoding.Decode(preBuf[:], []byte(fulfil))
 	if err != nil {
 		return fmt.Errorf("%w: fulfilment not base64url", ErrFulfilInvalid)
 	}
-	want, err := base64.RawURLEncoding.DecodeString(condition)
+	nWant, err := base64.RawURLEncoding.Decode(wantBuf[:], []byte(condition))
 	if err != nil {
 		return fmt.Errorf("%w: condition not base64url", ErrFulfilInvalid)
 	}
-	sum := sha256.Sum256(pre)
-	if string(sum[:]) != string(want) {
+	sum := sha256.Sum256(preBuf[:nPre])
+	if !bytes.Equal(sum[:], wantBuf[:nWant]) {
 		return fmt.Errorf("%w: fulfilment does not satisfy the condition", ErrFulfilInvalid)
 	}
 	return nil

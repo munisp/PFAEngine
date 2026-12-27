@@ -7,7 +7,6 @@ package ledger
 import (
 	"errors"
 	"fmt"
-	"sort"
 	"sync"
 	"time"
 
@@ -70,12 +69,24 @@ type Ledger struct {
 	accounts map[string]Account
 	entries  []Entry
 	seq      int
+	// net is the running debit-normal movement per account (debit minus
+	// credit, kobo), maintained incrementally on every journal append
+	// (Post and Restore). It makes Balance O(1) and TrialBalance
+	// O(accounts) instead of rescanning the journal per query — the
+	// values are exactly what a full replay computes (Wave 31 perf).
+	net map[string]int64
+	// refs indexes the non-empty entry references in the journal for
+	// O(1) idempotency ref-scans (HasReference); maintained alongside
+	// net on every append.
+	refs     map[string]struct{}
 	repo     Repo
 	recorder AccountRecorder  // nil = no-op (AttachAccountRecorder)
 	bus      events.Publisher // nil = no-op (SetBus)
 }
 
-func New() *Ledger { return &Ledger{accounts: map[string]Account{}} }
+func New() *Ledger {
+	return &Ledger{accounts: map[string]Account{}, net: map[string]int64{}, refs: map[string]struct{}{}}
+}
 
 // SetBus attaches the event backbone (nil-safe: publishing becomes a
 // no-op). Post emits ledger.entry.posted after the entry is durably
@@ -161,8 +172,28 @@ func (l *Ledger) postLocked(tenantID, memo, reference string, postings []Posting
 	if l.repo != nil {
 		_ = l.persistLocked(&e) // failure reported via OnError; hot path holds
 	}
-	l.entries = append(l.entries, e)
+	l.appendLocked(e)
 	return e, nil
+}
+
+// appendLocked appends a validated entry to the journal and maintains
+// the incremental projections (net balances + reference index). It is
+// the single mutation point for l.entries — Replay-equivalent reads are
+// therefore always consistent with the journal. Callers hold l.mu.
+func (l *Ledger) appendLocked(e Entry) {
+	l.entries = append(l.entries, e)
+	if l.net == nil { // defensive: a zero-value Ledger never skips the index
+		l.net = map[string]int64{}
+	}
+	if l.refs == nil {
+		l.refs = map[string]struct{}{}
+	}
+	for _, p := range e.Postings {
+		l.net[p.AccountID] += int64(p.Debit) - int64(p.Credit)
+	}
+	if e.Reference != "" {
+		l.refs[e.Reference] = struct{}{}
+	}
 }
 
 // Reverse posts a compensating entry (the only way to "undo", ErrImmutable semantics).
@@ -188,7 +219,9 @@ func (l *Ledger) Reverse(entryID, actorMemo string) (Entry, error) {
 	return l.post(orig.TenantID, actorMemo, "REV:"+orig.Reference, rev, entryID)
 }
 
-// Balance computes the signed balance of an account (debit-normal positive).
+// Balance returns the signed balance of an account (debit-normal
+// positive) from the incremental net-movement projection — O(1),
+// exactly what a full journal replay computes. Unknown accounts are 0.
 func (l *Ledger) Balance(accountID string) money.Kobo {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -196,35 +229,39 @@ func (l *Ledger) Balance(accountID string) money.Kobo {
 	if !ok {
 		return 0
 	}
-	var bal int64
-	for _, e := range l.entries {
-		for _, p := range e.Postings {
-			if p.AccountID != accountID {
-				continue
-			}
-			if a.Type.NormalDebit() {
-				bal += int64(p.Debit) - int64(p.Credit)
-			} else {
-				bal += int64(p.Credit) - int64(p.Debit)
-			}
-		}
+	n := l.net[accountID]
+	if a.Type.NormalDebit() {
+		return money.Kobo(n)
 	}
-	return money.Kobo(bal)
+	return money.Kobo(-n)
+}
+
+// HasReference reports whether the journal already holds an entry with
+// this reference — the O(1) idempotency ref-scan (member upload retries,
+// shadow-mirror dedupe). An empty reference never matches.
+func (l *Ledger) HasReference(reference string) bool {
+	if reference == "" {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.refs[reference]
+	return ok
 }
 
 // TrialBalance returns all account balances; sum of debit-normal equals
 // sum of credit-normal (zero-unexplained-difference rule, §4 ledger).
+// Served from the incremental projection in O(accounts).
 func (l *Ledger) TrialBalance() map[string]money.Kobo {
 	l.mu.Lock()
-	ids := make([]string, 0, len(l.accounts))
-	for id := range l.accounts {
-		ids = append(ids, id)
-	}
-	l.mu.Unlock()
-	sort.Strings(ids)
-	out := map[string]money.Kobo{}
-	for _, id := range ids {
-		out[id] = l.Balance(id)
+	defer l.mu.Unlock()
+	out := make(map[string]money.Kobo, len(l.accounts))
+	for id, a := range l.accounts {
+		if a.Type.NormalDebit() {
+			out[id] = money.Kobo(l.net[id])
+		} else {
+			out[id] = money.Kobo(-l.net[id])
+		}
 	}
 	return out
 }

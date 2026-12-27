@@ -95,7 +95,7 @@ func (l *Ledger) Restore(ctx context.Context, tenantID string) (int, error) {
 		if have[e.ID] {
 			continue
 		}
-		l.entries = append(l.entries, e)
+		l.appendLocked(e) // keeps net-balance + reference projections current
 		have[e.ID] = true
 		applied++
 		if n, ok := entrySeq(e.ID); ok && n > maxSeq {
