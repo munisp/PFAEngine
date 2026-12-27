@@ -98,6 +98,7 @@ func (r *Register) RecordLiveness(rsaID string, at time.Time) bool {
 		r.mu.Unlock()
 		return false
 	}
+	prior := rt.Status
 	rt.LastLivenessAt = at
 	rt.NextLivenessDue = at.AddDate(1, 0, 0)
 	rt.Status = "ACTIVE"
@@ -106,8 +107,11 @@ func (r *Register) RecordLiveness(rsaID string, at time.Time) bool {
 	bus := r.bus
 	r.mu.Unlock()
 	if bus != nil {
+		// prior_status lets the Wave-30 KYC trigger framework recognise a
+		// dormant→active reactivation (GRACE/SUSPENDED → ACTIVE) and open
+		// a re-verification trigger; payloads stay ID/status-only.
 		bus.Publish(events.New(events.TopicLivenessCompleted, tenantID, rsaID, "retiree", map[string]any{
-			"rsa_id": rsaID, "status": "ACTIVE",
+			"rsa_id": rsaID, "status": "ACTIVE", "prior_status": prior,
 		}))
 	}
 	return true

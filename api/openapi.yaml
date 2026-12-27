@@ -2163,6 +2163,47 @@ paths:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses: { '200': { description: "{export_request}" }, '403': { description: Staff role required }, '404': { description: Request not found }, '503': { description: TB_EXPORT_UNCONFIGURED } }
   # --- end Wave 27: TigerBeetle dual-control evidence export (AC-05) ---
+  # --- Wave 30 Track B: KYC/KYB event-trigger framework ---
+  /v1/members/{id}/verification/status:
+    get:
+      summary: "Member self-service (staff or OwnsRSA): consolidated verification view — eKYC sessions (state/decision/risk), KYB business states for the member's current employers, pending verification triggers (re-verification due / device review), and the liveness-pairing requirements summary (required-above kobo + pairing configured)"
+      tags: [Members]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{member_id, ekyc{sessions, active_session_id}, kyb{businesses}, triggers{open, acked, re_verification_due}, liveness{pairing_required_above_kobo, pairing_configured}}" }, '403': { description: Not the member's own record }, '404': { description: Member not found } }
+  /v1/ops/verification/triggers:
+    get:
+      summary: "Staff: paginated KYC/KYB verification-trigger queue (durable kyctrig.trigger records). Filters: ?state=OPEN|ACKED|RESOLVED, ?subject=<member/employer id>; ?page / ?page_size (default 50, max 200). Triggers are opened automatically by platform events (member/employer registered, new device first-seen, reactivation, employment change, document expiry, KYB re-screen deltas) and resolved on verification completion"
+      tags: [Ops]
+      parameters:
+        - { name: state, in: query, schema: { type: string, enum: [OPEN, ACKED, RESOLVED] } }
+        - { name: subject, in: query, schema: { type: string } }
+        - { name: page, in: query, schema: { type: integer, default: 1 } }
+        - { name: page_size, in: query, schema: { type: integer, default: 50, maximum: 200 } }
+      responses: { '200': { description: "{triggers[], page, page_size, total}" }, '403': { description: Staff role required }, '503': { description: KYCTRIG_UNCONFIGURED } }
+  /v1/ops/verification/triggers/{id}/ack:
+    post:
+      summary: "Staff: acknowledge an OPEN verification trigger (queue triage marker — dual control not required; acknowledgement is WORM-audited as verification.trigger.acked). Re-acking an ACKED trigger is an idempotent no-op; a RESOLVED trigger is 409"
+      tags: [Ops]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object, properties: { note: { type: string } } }
+      responses: { '200': { description: "{trigger} with state ACKED {acked_by, acked_at}" }, '400': { description: BAD_REQUEST }, '403': { description: Staff role required }, '404': { description: Trigger not found }, '409': { description: BAD_TRANSITION — already RESOLVED }, '503': { description: KYCTRIG_UNCONFIGURED } }
+  /v1/jobs/verification-doc-expiry:
+    post:
+      summary: "Scheduler job: daily document-expiry sweep (cron SCHED_VERIFICATION_DOC_EXPIRY, 01:53) — eKYC sessions whose extracted identity-document expiry date has passed open a re-verification trigger (level=refresh eKYC session when none is active). Idempotent per (member, session, expiry date); durable watermark under snapshot kind kyctrig.sweep"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary{sweep, scanned, opened, trigger_ids}}" }, '403': { description: Staff role required }, '503': { description: KYCTRIG_UNCONFIGURED } }
+  /v1/jobs/kyb-rescreen:
+    post:
+      summary: "Scheduler job: daily KYB re-screen sweep (cron SCHED_KYB_RESCREEN, 05:47) — re-runs AML Tier-3 screening over every registered director+UBO of every non-rejected business; a changed verdict (new sanction hit) flags the business REJECTED (fail-closed, matching KYB submit semantics), opens an AML_ALERT case + verification trigger and emits aml.screening.flagged; unchanged verdicts are a strict no-op; durable watermark under snapshot kind kyctrig.sweep"
+      tags: [Jobs]
+      responses: { '200': { description: "{job, started_at, summary{sweep, scanned, opened, deltas, trigger_ids}}" }, '403': { description: Staff role required }, '503': { description: KYCTRIG_UNCONFIGURED } }
+  # --- end Wave 30 Track B: KYC/KYB event-trigger framework ---
   # --- Wave 18: Mojaloop DFSP connector (docs/MOJALOOP.md) ---
   /v1/mojaloop/parties/{idType}/{id}:
     get:

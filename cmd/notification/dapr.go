@@ -52,6 +52,11 @@ var daprSubscriptions = []struct {
 	// today, so the handler decodes tolerantly and skips incomplete
 	// payloads (documented in docs/DAPR.md).
 	{events.TopicContributionPosted, "contrib-received"},
+	// verification.trigger.opened (Wave-30 internal/kyctrig: trigger_id,
+	// subject_id, event/action) → generic member notice keyed on the
+	// trigger reference. Payloads carry capture facts only — never raw
+	// device ids or document material.
+	{events.TopicVerificationTrigger, "member-notification"},
 }
 
 // daprSubscription is one entry of the discovery document Dapr's sidecar
@@ -154,6 +159,15 @@ func notificationForEvent(topic, templateID string, env events.Envelope) (to str
 			return "", nil, false
 		}
 		return to, map[string]string{"name": name, "amount": amount, "period": period}, true
+	case events.TopicVerificationTrigger:
+		// Wave 30: verification workflow opened for the subject (re-KYC,
+		// device review, KYB review). Recipient token is the subject id
+		// (member/employer ref); the channel gateway resolves the address.
+		subject, ref := str("subject_id"), str("trigger_id")
+		if subject == "" || ref == "" {
+			return "", nil, false
+		}
+		return subject, map[string]string{"ref": ref}, true
 	default:
 		return "", nil, false
 	}

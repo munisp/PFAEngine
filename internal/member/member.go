@@ -399,8 +399,16 @@ func (r *Registry) AddEmployment(rsaID string, e Employment) error {
 	}
 	rsa.Employment = append(rsa.Employment, e)
 	tenant := rsa.TenantID
+	personID := rsa.PersonID
 	r.mu.Unlock()
 	r.saveEmployment(tenant, rsaID, e) // write-through (no-op in-memory mode)
+	// Wave 30: employment.changed feeds the KYC/KYB trigger framework
+	// (employment verification refresh). Boot restore merges history rows
+	// directly into the registry, so only live transitions publish.
+	r.publish(events.New(events.TopicEmploymentChanged, tenant, rsaID, "member", map[string]any{
+		"rsa_id": rsaID, "person_id": personID, "employer_id": e.EmployerID,
+		"employment_id": e.ID,
+	}))
 	return nil
 }
 

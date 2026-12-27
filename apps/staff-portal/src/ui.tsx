@@ -55,10 +55,10 @@ const TONES: Record<string, Tone> = {
   ACTIVE: 'ok', APPROVED: 'ok', AUTO_APPROVE: 'ok', BOOKED: 'ok', CLEAR: 'ok',
   CLEARED: 'ok', CLOSED: 'ok', CONFIRMED: 'ok', COVERED: 'ok', DONE: 'ok',
   EXECUTED: 'ok', HEALTHY: 'ok', RESOLVED: 'ok', SUBMITTED: 'ok', VALID: 'ok',
-  VERIFIED: 'ok', YES: 'ok', PUBLISHED: 'ok',
+  VERIFIED: 'ok', YES: 'ok', PUBLISHED: 'ok', ACKED: 'ok',
   // warn (in-flight, needs a human)
   CHECKED_IN: 'warn', COMPUTED: 'warn', DRAFT: 'warn', EVIDENCE_READY: 'warn',
-  EXPECTED: 'warn', IN_PROGRESS: 'warn', MANUAL_REVIEW: 'warn',
+  EXPECTED: 'warn', IN_PROGRESS: 'warn', MANUAL_REVIEW: 'warn', OPEN: 'warn',
   PENDING: 'warn', PENDING_MEMBER: 'warn', REVIEWED: 'warn', UNDER_REVIEW: 'warn',
   WATCH: 'warn',
   // err (breached / rejected / failing)

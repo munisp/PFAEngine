@@ -33,22 +33,44 @@ func (f *fakeConsumer) deliver(topic string, e events.Envelope) {
 }
 
 // TestKafkaBridgeWiring proves the Wave-5 consumer wiring: with a
-// broker-backed consumer the bridge subscribes to exactly the shared
-// onboardingBridgeTopics under the per-service group "member-svc".
+// broker-backed consumer the bridge subscribes under the per-service
+// group "member-svc" to the shared bridge topics — the onboarding topics
+// plus, since Wave 30, the kyctrig bridge topics (kyc.verified feeds BOTH
+// bridges, so it is subscribed twice: onboarding handler + trigger-queue
+// drain).
 func TestKafkaBridgeWiring(t *testing.T) {
 	d := newTestDeps()
 	fc := &fakeConsumer{}
 	d.subscribeKafkaEvents(context.Background(), fc)
-	if len(fc.subs) != len(onboardingBridgeTopics) {
-		t.Fatalf("subscriptions = %d, want %d (one per bridge topic)", len(fc.subs), len(onboardingBridgeTopics))
+	want := len(onboardingBridgeTopics) + len(kyctrigBridgeTopics)
+	if len(fc.subs) != want {
+		t.Fatalf("subscriptions = %d, want %d (one per bridge handler)", len(fc.subs), want)
 	}
-	for i, topic := range onboardingBridgeTopics {
-		if fc.subs[i].topic != topic {
-			t.Fatalf("subscription %d topic = %s, want %s", i, fc.subs[i].topic, topic)
+	topics := bridgeTopics()
+	for _, s := range fc.subs {
+		if s.group != "member-svc" {
+			t.Fatalf("subscription group = %s, want member-svc", s.group)
 		}
-		if fc.subs[i].group != "member-svc" {
-			t.Fatalf("subscription %d group = %s, want member-svc", i, fc.subs[i].group)
+		found := false
+		for _, topic := range topics {
+			if s.topic == topic {
+				found = true
+				break
+			}
 		}
+		if !found {
+			t.Fatalf("subscription to non-bridge topic %s", s.topic)
+		}
+	}
+	// kyc.verified must carry both the onboarding and the kyctrig handler.
+	kv := 0
+	for _, s := range fc.subs {
+		if s.topic == events.TopicKYCVerified {
+			kv++
+		}
+	}
+	if kv != 2 {
+		t.Fatalf("kyc.verified subscriptions = %d, want 2 (onboarding + kyctrig)", kv)
 	}
 }
 

@@ -68,6 +68,10 @@ func main() {
 	}
 	onb = onboarding.NewPersistentStore(onboarding.NewStore(aud), onbRepo)
 
+	// Wave 30 (Track B): KYC/KYB trigger stack — employer.registered opens
+	// a KYB business review via internal/kyctrig (see kyctrig.go).
+	wireKYCTrig()
+
 	mux := http.NewServeMux()
 	appx.Health(mux, "employer-portal")
 
@@ -103,6 +107,10 @@ func main() {
 		mu.Unlock()
 		_ = onb.LinkRef(r.Context(), tenant, c.ID, e.ID)
 		aud.Append(audit.Record{TenantID: e.TenantID, Actor: "employer-portal", Action: "employer.registered", EntityType: "employer", EntityID: e.ID, After: map[string]any{"employer": e, "case_id": c.ID}})
+		// Wave 30: employer.registered auto-opens the KYB business review
+		// (registry entry → compliance review queue; idempotent, never
+		// blocks registration).
+		triggerEmployerRegistered(tenant, e)
 		appx.JSON(w, 201, map[string]any{"employer": e, "case_id": c.ID, "onboarding_status": c.Status})
 	})
 

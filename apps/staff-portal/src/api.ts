@@ -211,6 +211,30 @@ export class Api {
     return this.req<KybBiz>('POST', `/api/v1/kyb/businesses/${id}/review`, { approve, note });
   }
 
+  // ---- Wave 30: verification event-trigger framework (Track B contract;
+  // endpoints land with the member-svc trigger work). The ops queue lists
+  // open verification triggers; ack records that an officer has seen and
+  // actioned one. The member summary reuses the consolidated member read.
+  verificationTriggers(state?: string) {
+    return this.req<{ triggers: VerificationTrigger[] }>(
+      'GET',
+      '/api/v1/ops/verification/triggers' + (state ? `?state=${encodeURIComponent(state)}` : ''),
+    );
+  }
+  verificationTriggerAck(id: string, note: string) {
+    return this.req<VerificationTrigger>(
+      'POST',
+      `/api/v1/ops/verification/triggers/${encodeURIComponent(id)}/ack`,
+      { note },
+    );
+  }
+  verificationMemberStatus(memberId: string) {
+    return this.req<VerificationStatus>(
+      'GET',
+      `/api/v1/members/${encodeURIComponent(memberId)}/verification/status`,
+    );
+  }
+
   // ---- Wave 13 Track G: employer compliance (employer-portal via the
   // gateway; the staff identity goes in the X-Actor header) ----
   private async reqActor<T>(method: string, path: string, actor: string, body?: unknown): Promise<T> {
@@ -471,6 +495,30 @@ export interface EkycSession {
   history: EkycEvent[];
 }
 export interface EkycHealth { ok: boolean; models_present?: Record<string, boolean>; error?: string }
+
+// ---- Wave 30: verification event-trigger contract (Track B) ----
+// One durable trigger record from the verification framework
+// (internal/kyctrig JSON shape): re-verification due (action
+// open_ekyc_session at refresh level), new-device review
+// (flag_device_review), KYB re-screen, … `action`/`state` stay open so the
+// queue degrades gracefully on trigger kinds the portal does not know yet.
+export interface VerificationTrigger {
+  id: string; event: string; action: string;
+  subject_kind: string; subject_id: string; level?: string;
+  state: 'OPEN' | 'ACKED' | 'RESOLVED' | string;
+  detail?: string;
+  session_id?: string; business_id?: string; case_id?: string;
+  created_at: string; acked_by?: string; acked_at?: string;
+}
+export interface VerificationKyb { employer_id: string; name: string; status: string }
+export interface LivenessRequirement { pairing_required: boolean; actions: string[] | null }
+export interface VerificationStatus {
+  member_id: string;
+  kyc: { session_id?: string; state: string; decision?: string; case_id?: string } | null;
+  kyb: VerificationKyb[] | null;
+  triggers: VerificationTrigger[] | null;
+  liveness: LivenessRequirement | null;
+}
 export interface KybPrincipal { name: string; dob: string; role?: string; ownership_pct?: number }
 export interface KybScreening { person_id: string; pep: boolean; sanction_hit: boolean }
 export interface KybBiz {

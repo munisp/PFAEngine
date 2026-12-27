@@ -330,7 +330,11 @@ def export_gold(con, dsn: str, gold_tables: list[str]) -> dict:
             with conn.cursor() as cur:
                 cur.execute("CREATE SCHEMA IF NOT EXISTS analytics")
         for tbl in gold_tables:
-            arrow = con.execute(f"SELECT * FROM {tbl}").fetch_arrow_table()
+            res = con.execute(f"SELECT * FROM {tbl}")
+            # duckdb 2.0 renamed fetch_arrow_table -> to_arrow_table;
+            # requirements pin duckdb>=1.1, so support both spellings.
+            arrow = (res.fetch_arrow_table() if hasattr(res, "fetch_arrow_table")
+                     else res.to_arrow_table())
             cols = []
             for f in arrow.schema:
                 base = str(f.type).upper()

@@ -63,6 +63,7 @@ import (
 	// --- end Wave 15 Track C: ISPO ---
 	"github.com/munisp/pfaengine/internal/kyb"
 	"github.com/munisp/pfaengine/internal/kyc"
+	"github.com/munisp/pfaengine/internal/kyctrig"
 	"github.com/munisp/pfaengine/internal/ledger"
 	// --- Wave 16 Track B: ledger backend switch + TB gate (AC-05) ---
 	"github.com/munisp/pfaengine/internal/ledgerparity"
@@ -275,6 +276,10 @@ type deps struct {
 	ekycIntel ekyc.DocIntel
 	kyb       *kyb.Engine
 	aml       *aml.Service
+	// Wave 30 (Track B): KYC/KYB event-trigger framework (internal/kyctrig,
+	// docs/KYC-EVENTS.md). Business events auto-open the right verification
+	// workflow; durable via snapRepo like the sibling engines.
+	kyctrig *kyctrig.Engine
 	// Gap 3/4: payroll + PenCom rails (nil when env not configured — the
 	// handlers fail closed with 503 RAIL_UNCONFIGURED).
 	erpnext      *payroll.ERPNextClient
@@ -601,6 +606,9 @@ func main() {
 	d.aml = aml.NewService()
 	d.ekyc = ekyc.New(d.ekycIntel, d.kyc, caseEngine)
 	d.kyb = kyb.New(d.aml, caseEngine)
+	// Wave 30 (Track B): trigger engine drives eKYC/KYB/casemgmt from
+	// platform events (direct hooks + bus bridge; see kyctrig.go).
+	d.kyctrig = kyctrig.New(d.ekyc, d.kyb, caseEngine, d.aml)
 
 	// Gap 9: challenge-response (active) liveness. EKYC_REQUIRE_CHALLENGE
 	// closes the passive biometric path fail-closed; LIVENESS_THRESHOLD tunes
@@ -622,6 +630,25 @@ func main() {
 	d.livenessRequiredAboveKobo = liveness.RequiredAboveKoboFromEnv()
 	if len(liveness.PairingKeyFromEnv()) == 0 {
 		log.Printf("member-svc: liveness: LIVENESS_PAIRING_KEY unset — pairing-enforced flows fail closed (503) until configured")
+	}
+
+	// Wave 30 (Track C): device-attestation seam (docs/LIVENESS-ATTESTATION.md).
+	// ATTEST_MODE=off (default) leaves the engine untouched. report records
+	// coarse verdicts and flags failures on the eKYC session; require fails
+	// closed (403/503) on paired challenge verification. Provider knobs:
+	// PLAY_INTEGRITY_PACKAGE / PLAY_INTEGRITY_JWKS_URL and APP_ATTEST_APP_ID
+	// (+ test-only APP_ATTEST_ROOT_CA_PEM override). With no provider
+	// configured, require mode answers 503 ATTESTATION_UNCONFIGURED.
+	if acfg := liveness.AttestConfigFromEnv(); acfg.Mode != liveness.AttestOff {
+		av := liveness.NewAttestVerifier(acfg)
+		d.liveness.SetAttestation(av)
+		if av.Configured() {
+			log.Printf("member-svc: liveness: device attestation enabled (mode=%d providers configured)", acfg.Mode)
+		} else {
+			log.Printf("member-svc: liveness: device attestation mode=%d but NO provider configured (set PLAY_INTEGRITY_PACKAGE / APP_ATTEST_APP_ID) — require-mode flows fail closed (503)", acfg.Mode)
+		}
+	} else {
+		log.Printf("member-svc: liveness: device attestation disabled (ATTEST_MODE unset/off)")
 	}
 
 	// Wave 10 (Track C): PenCom photo validation for the "I Am Alive"
@@ -1046,6 +1073,7 @@ func main() {
 		d.onb.SetBus(bus)
 		d.docupload.SetBus(bus)
 		d.ekyc.SetBus(bus)
+		d.kyctrig.SetBus(bus) // Wave 30: verification.trigger.opened fanout
 		d.members.SetBus(bus)
 		// Wave 18: mojaloop.transfer.committed/settled/reversed.
 		d.mojaloop.SetBus(bus)
@@ -1065,6 +1093,7 @@ func main() {
 		d.tenants.AttachSink(snapRepo)
 		d.ekyc.AttachSink(snapRepo)
 		d.kyb.AttachSink(snapRepo)
+		d.kyctrig.AttachSink(snapRepo) // Wave 30: durable trigger records + sweep watermarks
 		d.pricing.AttachSink(snapRepo)
 		d.partners.AttachSink(snapRepo)
 		// Tranche-17 innovation engines (gap-5: no in-memory-only state).
@@ -1079,6 +1108,10 @@ func main() {
 		d.fcy.AttachSink(snapRepo)
 		d.regfile.AttachSink(snapRepo)
 		d.esg.AttachSink(snapRepo)
+		// Wave 30 (Track C): App Attest counter registry (replay
+		// protection) survives restarts via the snapshot store; nil-safe
+		// when the attestation seam is off.
+		d.liveness.AttachAttestationSink(snapRepo)
 		// Wave 4: retiree engine (liveness campaigns, suspension, payroll
 		// runs) survives restarts via the snapshot store.
 		d.retirees.AttachSink(snapRepo)
@@ -1103,6 +1136,7 @@ func main() {
 				"branch": d.branch.Restore, "disclosure": d.disclosure.Restore,
 				"news": d.news.Restore, "funds": d.funds.Restore,
 				"tenancy": d.tenants.Restore, "ekyc": d.ekyc.Restore, "kyb": d.kyb.Restore,
+				"kyctrig": d.kyctrig.Restore, // Wave 30: trigger records survive restarts
 				"roundup": d.roundup.Restore, "glidepath": d.glidepath.Restore,
 				"literacy": d.literacy.Restore, "claimsfast": d.claimsfast.Restore,
 				"tbexport":  d.tbexport.Restore,
@@ -1111,6 +1145,8 @@ func main() {
 				"regfile": d.regfile.Restore, "esg": d.esg.Restore,
 				"pricing": d.pricing.Restore, "partners": d.partners.Restore,
 				"retiree": d.retirees.Restore,
+				// Wave 30 (Track C): App Attest counter registry.
+				"liveness_attest": d.liveness.RestoreAttestation,
 			} {
 				if err := restore(snaps); err != nil {
 					log.Printf("member-svc: restore %s/%s: %v", name, t, err)
@@ -1658,6 +1694,16 @@ var apiRoutes = []routeEntry{
 	// Wave 14 Track B block in jobs.go and SCHED_ESIGN_EXPIRE in
 	// cmd/scheduler — daily 07:17).
 	{"POST", "/api/v1/jobs/esign-expire", func(d *deps) http.HandlerFunc { return d.jobESignExpire }},
+	// Wave 30 (Track B): KYC/KYB event-trigger framework — consolidated
+	// member verification status, the staff trigger queue, and the two
+	// scheduled sweeps (registered in cmd/scheduler as
+	// verification-doc-expiry / kyb-rescreen).
+	{"GET", "/api/v1/members/{id}/verification/status", func(d *deps) http.HandlerFunc { return d.verificationStatus }},
+	{"GET", "/api/v1/ops/verification/triggers", func(d *deps) http.HandlerFunc { return d.opsTriggersList }},
+	{"POST", "/api/v1/ops/verification/triggers/{id}/ack", func(d *deps) http.HandlerFunc { return d.opsTriggerAck }},
+	{"POST", "/api/v1/jobs/verification-doc-expiry", func(d *deps) http.HandlerFunc { return d.jobVerificationDocExpiry }},
+	{"POST", "/api/v1/jobs/kyb-rescreen", func(d *deps) http.HandlerFunc { return d.jobKYBRescreen }},
+	// --- end Wave 30 (Track B) ---
 	{"POST", "/api/v1/jobs/tb-parity", func(d *deps) http.HandlerFunc { return d.jobTBParity }},
 	// --- Wave 27: TigerBeetle dual-control evidence export (AC-05) ---
 	{"POST", "/api/v1/jobs/tb-evidence-export/request", func(d *deps) http.HandlerFunc { return d.jobTBEvidenceExportRequest }},
@@ -2006,6 +2052,10 @@ func (d *deps) createMember(w http.ResponseWriter, r *http.Request) {
 	d.openMemberAccounts(tenant, p.ID)
 
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "member.onboarded", EntityType: "person", EntityID: p.ID, After: map[string]any{"nin_token": ninRec.Token != "", "bvn": bvnVerified}})
+	// Wave 30: member.registered auto-opens the basic eKYC verification
+	// session (no active session ⇒ new session; trigger engine is
+	// idempotent and never blocks onboarding).
+	d.triggerMemberRegistered(tenant, p.ID)
 	out := map[string]any{
 		"member_id":    p.ID,
 		"full_name":    p.FullName,

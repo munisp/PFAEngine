@@ -10,6 +10,7 @@ import Compliance from './views/Compliance';
 import Cases from './views/Cases';
 import CRM from './views/CRM';
 import KycOps from './views/KycOps';
+import VerificationOps from './views/VerificationOps';
 import DocReview from './views/DocReview';
 import Content from './views/Content';
 import Branches from './views/Branches';
@@ -21,12 +22,13 @@ import EmployerCompliance from './views/EmployerCompliance';
 import AccruedRights from './views/AccruedRights';
 import IspoAdmin from './views/IspoAdmin';
 
-type View = 'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap' | 'legingest' | 'empcomp' | 'accrued' | 'ispo';
+type View = 'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'verification' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap' | 'legingest' | 'empcomp' | 'accrued' | 'ispo';
 
 const NAV: { id: View; label: string }[] = [
   { id: 'cases', label: 'Cases' },
   { id: 'crm', label: 'CRM' },
   { id: 'kycops', label: 'KYC/KYB' },
+  { id: 'verification', label: 'Verification' },
   { id: 'docreview', label: 'Documents' },
   { id: 'content', label: 'Content' },
   { id: 'branches', label: 'Branches' },
@@ -128,6 +130,7 @@ export default function App() {
       {view === 'cases' && <Cases api={api} />}
       {view === 'crm' && <CRM api={api} />}
       {view === 'kycops' && <KycOps api={api} />}
+      {view === 'verification' && <VerificationOps api={api} />}
       {view === 'docreview' && <DocReview api={api} />}
       {view === 'content' && <Content api={api} />}
       {view === 'branches' && <Branches api={api} />}

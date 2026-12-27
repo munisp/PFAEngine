@@ -146,6 +146,31 @@ documents for financial-app declarations).
 Unblocks: member PWA→TWA Play listing and the Flutter Android/iOS
 releases — the store-presence parity gap vs incumbent PFAs.
 
+### C.1 Device attestation credentials (Wave 30)
+
+The liveness device-attestation seam (`internal/liveness/attest*.go`,
+`ATTEST_MODE off|report|require`) is code-complete and hermetically
+verified; turning it on for production needs real provider credentials:
+
+1. **Play Integrity (Android)** — a Google Cloud project with the Play
+   Integrity API enabled, linked to the Play Console app (org account
+   from §C); the app must be uploaded to Play at least once for
+   package/signature registration. Server side needs nothing but
+   outbound HTTPS (verdict JWT verified against Google's public JWKS).
+2. **Apple App Attest (iOS)** — an Apple Developer org membership (§C
+   step 3) and the App ID with the **DCAppAttestService** entitlement;
+   `rp_id` is `<team_id>.<bundle_id>`. No server credentials needed —
+   the attestation object chains to the pinned Apple App Attestation
+   root CA shipped in `internal/liveness/attest_apple.go`.
+3. **Rollout path** — ship with `ATTEST_MODE=report` (observe the
+   attestation-fail rate in the eKYC risk score; weight 40), then
+   `ATTEST_MODE=require` once real-device telemetry is clean. `off`
+   (default) is byte-compatible with pre-Wave-30 clients.
+
+Unblocks: emulator/farm-resistant liveness evidence on the eKYC money
+path; until then the platform relies on challenge-response + device
+registry + risk scoring (all live).
+
 ---
 
 ## D. Real Mojaloop hub onboarding

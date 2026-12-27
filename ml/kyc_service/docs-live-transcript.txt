@@ -1,0 +1,534 @@
+==============================================================================
+kyc_service WAVE 30 LIVE RUN — 2026-12-27T00:58:04Z
+sidecar=/mnt/agents/output/PFAEngine/ml/kyc_service  port=8105
+PYTHONPATH=/tmp/kyclib:/mnt/agents/toolchains/pylib/lib/python3.12/site-packages
+==============================================================================
+[driver] sidecar pid=7827
+
+>>> healthz (public, per-model status)
+    GET /healthz  
+    HTTP 200 in 30 ms
+    {
+     "ok": true,
+     "models_dir": "/mnt/agents/output/PFAEngine/ml/kyc_service/weights",
+     "models_present": {
+      "yunet": true,
+      "sface": true,
+      "minifasnet_v2": true,
+      "minifasnet_v1se": true
+     }
+    }
+
+>>> auth check WITHOUT token -> HTTP 401 (expected 401)
+
+>>> OCR nin_slip_a.png — COLD (includes model load)
+    POST /ocr  nin_slip_a.png
+    HTTP 200 in 17287 ms
+    {
+     "texts": [
+      "NATIONAL IDENTITY MANAGEMENT COMMISSION",
+      "FEDERAL REPUBLIC OF NIGERIA",
+      "Surname / First Name",
+      "AMARA CHINWE OKAFOR",
+      "NIN",
+      "PHOTO",
+      "12345678901",
+      "Date of Birth",
+      "05/01/1992",
+      "Date of Expiry",
+      "17/11/2032",
+      "Tracking ID",
+      "TRK-2024-88031"
+     ],
+     "boxes": [
+      [
+       88,
+       16,
+       912,
+       43
+      ],
+      [
+       232,
+       60,
+       767,
+       87
+      ],
+      [
+       47,
+       172,
+       288,
+       193
+      ],
+      [
+       49,
+       202,
+       471,
+       229
+      ],
+      [
+       44,
+       261,
+       93,
+       287
+      ],
+      [
+       795,
+       270,
+       880,
+       294
+      ],
+      [
+       48,
+       293,
+       236,
+       320
+      ],
+      [
+       48,
+       355,
+       193,
+       376
+      ],
+      [
+       48,
+       386,
+       239,
+       414
+      ],
+      [
+       46,
+       446,
+       209,
+       473
+      ],
+      [
+       49,
+       479,
+       239,
+       507
+      ],
+      [
+       46,
+       537,
+       174,
+       564
+      ],
+      [
+       48,
+       571,
+       284,
+       595
+      ]
+     ],
+     "scores": [
+      0.9998597502708435,
+      0.9997230768203735,
+      0.9908808469772339,
+      0.9990115165710449,
+      0.9988999366760254,
+      0.999988853931427,
+      0.9999988079071045,
+      0.9995750784873962,
+      0.9999979138374329,
+      0.9999780654907227,
+      0.9999984502792358,
+      0.9998862743377686,
+      0.9999927878379822
+     ],
+     "avg_confidence": 0.9990608738018916,
+     "ok": true,
+     "elapsed_ms": 17285
+    }
+
+>>> OCR nin_slip_a.png — WARM
+    POST /ocr  nin_slip_a.png
+    HTTP 200 in 9981 ms
+    {
+     "texts": [
+      "NATIONAL IDENTITY MANAGEMENT COMMISSION",
+      "FEDERAL REPUBLIC OF NIGERIA",
+      "Surname / First Name",
+      "AMARA CHINWE OKAFOR",
+      "NIN",
+      "PHOTO",
+      "12345678901",
+      "Date of Birth",
+      "05/01/1992",
+      "Date of Expiry",
+      "17/11/2032",
+      "Tracking ID",
+      "TRK-2024-88031"
+     ],
+     "boxes": [
+      [
+       88,
+       16,
+       912,
+       43
+      ],
+      [
+       232,
+       60,
+       767,
+       87
+      ],
+      [
+       47,
+       172,
+       288,
+       193
+      ],
+      [
+       49,
+       202,
+       471,
+       229
+      ],
+      [
+       44,
+       261,
+       93,
+       287
+      ],
+      [
+       795,
+       270,
+       880,
+       294
+      ],
+      [
+       48,
+       293,
+       236,
+       320
+      ],
+      [
+       48,
+       355,
+       193,
+       376
+      ],
+      [
+       48,
+       386,
+       239,
+       414
+      ],
+      [
+       46,
+       446,
+       209,
+       473
+      ],
+      [
+       49,
+       479,
+       239,
+       507
+      ],
+      [
+       46,
+       537,
+       174,
+       564
+      ],
+      [
+       48,
+       571,
+       284,
+       595
+      ]
+     ],
+     "scores": [
+      0.9998597502708435,
+      0.9997230768203735,
+      0.9908808469772339,
+      0.9990115165710449,
+      0.9988999366760254,
+      0.999988853931427,
+      0.9999988079071045,
+      0.9995750784873962,
+      0.9999979138374329,
+      0.9999780654907227,
+      0.9999984502792358,
+      0.9998862743377686,
+      0.9999927878379822
+     ],
+     "avg_confidence": 0.9990608738018916,
+     "ok": true,
+     "elapsed_ms": 9977
+    }
+
+[assert] NIN 12345678901 present in OCR text: True
+[perf] PaddleOCR cold=17287 ms  warm=9981 ms  avg_conf=0.9991  lines=13
+
+>>> OCR nin_slip_b.png (different data)
+    POST /ocr  nin_slip_b.png
+    HTTP 200 in 10417 ms
+    {
+     "texts": [
+      "NATIONAL IDENTITY MANAGEMENT COMMISSION",
+      "FEDERAL REPUBLIC OF NIGERIA",
+      "Surname / First Name",
+      "EMEKA TUNDE ADEYEMI",
+      "NIN",
+      "PHOTO",
+      "80912746352",
+      "Date of Birth",
+      "23/07/1988",
+      "Date of Expiry",
+      "02/03/2031",
+      "Tracking ID",
+      "TRK-2025-11490"
+     ],
+     "boxes": [
+      [
+       88,
+       16,
+       912,
+       43
+      ],
+      [
+       232,
+       60,
+       767,
+       87
+      ],
+      [
+       48,
+       172,
+       288,
+       193
+      ],
+      [
+       49,
+       202,
+       456,
+       229
+      ],
+      [
+       44,
+       261,
+       93,
+       287
+      ],
+      [
+       795,
+       270,
+       880,
+       294
+      ],
+      [
+       47,
+       293,
+       237,
+       320
+      ],
+      [
+       48,
+       355,
+       193,
+       376
+      ],
+      [
+       48,
+       386,
+       240,
+       414
+      ],
+      [
+       46,
+       446,
+       208,
+       473
+      ],
+      [
+       48,
+       479,
+       239,
+       507
+      ],
+      [
+       46,
+       537,
+       174,
+       564
+      ],
+      [
+       48,
+       571,
+       285,
+       595
+      ]
+     ],
+     "scores": [
+      0.9998597502708435,
+      0.9997230768203735,
+      0.9897629618644714,
+      0.9954172372817993,
+      0.9987011551856995,
+      0.9999843835830688,
+      0.9999992251396179,
+      0.9995750784873962,
+      0.9999971389770508,
+      0.9999769926071167,
+      0.9999986886978149,
+      0.9999038577079773,
+      0.9999942779541016
+     ],
+     "avg_confidence": 0.9986841403521024,
+     "ok": true,
+     "elapsed_ms": 10415
+    }
+[assert] NIN 80912746352 present: True
+
+>>> Docling /parse cac_doc.pdf — COLD (first convert)
+    POST /parse  cac_doc.pdf
+    HTTP 200 in 98549 ms
+    {
+     "markdown": "## CORPORATE AFFAIRS COMMISSION FEDERAL REPUBLIC OF NIGERIA\n\n## CERTIFICATE OF INCORPORATION\n\nRC Number: RC 1782345 Company Name: ADULAWO AGRO ALLIED SERVICES LIMITED Date of Incorporation: 14/03/2019\n\n## Registered Shareholders\n\n|   S/N | Shareholder Name       |   Shares Held |   % Holding |\n|-------|------------------------|---------------|-------------|\n|     1 | ADULAWO KIKELOMO GRACE |       400,000 |        40.0 |\n|     2 | ADULAWO OLUFEMI JOHN   |       350,000 |        35.0 |\n|     3 | BALOGUN RASHEED TUNDE  |       250,000 |        25.0 |\n\n## Status Report - Page 2\n\nCompany Status: ACTIVE Registered Address: 12 Marina Road, Lagos Island, Lagos Date of Last Annual Return: 22/06/2025",
+     "blocks": [
+      {
+       "type": "SectionHeaderItem",
+       "text": "CORPORATE AFFAIRS COMMISSION FEDERAL REPUBLIC OF NIGERIA"
+      },
+      {
+       "type": "SectionHeaderItem",
+       "text": "CERTIFICATE OF INCORPORATION"
+      },
+      {
+       "type": "TextItem",
+       "text": "RC Number: RC 1782345 Company Name: ADULAWO AGRO ALLIED SERVICES LIMITED Date of Incorporation: 14/03/2019"
+      },
+      {
+       "type": "SectionHeaderItem",
+       "text": "Registered Shareholders"
+      },
+      {
+       "type": "SectionHeaderItem",
+       "text": "Status Report - Page 2"
+      },
+      {
+       "type": "TextItem",
+       "text": "Company Status: ACTIVE Registered Address: 12 Marina Road, Lagos Island, Lagos Date of Last Annual Return: 22/06/2025"
+      }
+     ],
+     "ok": true,
+     "elapsed_ms": 98548
+    }
+[assert] markdown contains 'RC 1782345': True
+[assert] markdown contains 'ADULAWO KIKELOMO GRACE': True
+[assert] markdown contains 'ADULAWO OLUFEMI JOHN': True
+[assert] markdown contains 'BALOGUN RASHEED TUNDE': True
+[assert] markdown contains 'Company Status: ACTIVE': True
+[assert] markdown contains '12 Marina Road': True
+[perf] Docling convert cold=98549 ms warm=3260 ms
+
+>>> extract nin_slip_a (regex fields over live OCR)
+    POST /extract  nin_slip_a.png
+    HTTP 200 in 10164 ms
+    {
+     "fields": {
+      "full_name": "Amara Chinwe Okafor",
+      "date_of_birth": "1992-01-05",
+      "document_number": "12345678901",
+      "expiry_date": "2032-11-17",
+      "rc_number": null,
+      "nin": "12345678901"
+     },
+     "missing_fields": [],
+     "ocr_confidence": 0.9990608738018916,
+     "vlm_used": false,
+     "ocr_lines": 13,
+     "ok": true,
+     "elapsed_ms": 10162
+    }
+[assert] document_number == 12345678901: True
+[assert] date_of_birth == 1992-01-05: True
+
+>>> face/compare texture vs itself (honest: YuNet on synthetic)
+    POST /face/compare  face_texture.png x2
+    HTTP 200 in 7788 ms
+    {
+     "matched": false,
+     "similarity": 0.0,
+     "reason": "face not detected in ID",
+     "ok": true,
+     "elapsed_ms": 7783
+    }
+
+>>> liveness face_texture.png (endpoint path — needs a detected face)
+    POST /liveness  face_texture.png
+    HTTP 200 in 524 ms
+    {
+     "live": false,
+     "score": 0.0,
+     "reason": "no face detected",
+     "ok": true,
+     "elapsed_ms": 523
+    }
+
+>>> liveness face_noise.png
+    POST /liveness  face_noise.png
+    HTTP 200 in 7 ms
+    {
+     "live": false,
+     "score": 0.0,
+     "reason": "no face detected",
+     "ok": true,
+     "elapsed_ms": 6
+    }
+
+==============================================================================
+ALL LIVE ASSERTIONS PASSED
+==============================================================================
+
+----- sidecar log -----
+    kyc_service: bearer auth ENABLED (KYC_SERVICE_TOKEN set)
+    kyc_service listening on :8105 (models: /mnt/agents/output/PFAEngine/ml/kyc_service/weights)
+    /tmp/kyclib/paddle/utils/cpp_extension/extension_utils.py:712: UserWarning: No ccache found. Please be aware that recompiling all source files may be required. You can download and install ccache from: https://github.com/ccache/ccache/blob/master/doc/INSTALL.md
+      warnings.warn(warning_message)
+    [32mCreating model: ('PP-OCRv6_medium_det', None, None)[0m
+    [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `/home/kimi/.paddlex/official_models/PP-OCRv6_medium_det`.[0m
+    [32mCreating model: ('PP-OCRv6_medium_rec', None, None)[0m
+    [32mModel files already exist. Using cached files. To redownload, please delete the directory manually: `/home/kimi/.paddlex/official_models/PP-OCRv6_medium_rec`.[0m
+    
+    Loading weights:   0%|          | 0/770 [00:00<?, ?it/s]
+    Loading weights: 100%|██████████| 770/770 [00:00<00:00, 22058.40it/s]
+    
+    
+    --------------------------------------
+    C++ Traceback (most recent call last):
+    --------------------------------------
+    No stack trace in paddle, may be caused by external reasons.
+    
+    ----------------------
+    Error Message Summary:
+    ----------------------
+    FatalError: `Termination signal` is detected by the operating system.
+      [TimeInfo: *** Aborted at 1798333243 (unix time) try "date -d @1798333243" if you are using GNU date ***]
+      [SignalInfo: *** SIGTERM (@0x3e700001e8f) received by PID 7827 (TID 0x7f3e15c53b80) from PID 7823 ***]
+    
+[driver] sidecar exit=-15
+
+==============================================================================
+DIRECT FACE-MODEL SEMANTICS — 2026-12-27T01:03:21Z
+(synthetic fixtures: numbers reported honestly; no spoof/match claims)
+==============================================================================
+[yunet] nin_slip_a: 0 face(s) detected scores=[] detect_ms=38.3
+[yunet] nin_slip_b: 0 face(s) detected scores=[] detect_ms=37.9
+[yunet] face_blank: 0 face(s) detected scores=[] detect_ms=9.7
+[yunet] face_noise: 0 face(s) detected scores=[] detect_ms=4.6
+[yunet] face_texture: 0 face(s) detected scores=[] detect_ms=4.5
+[sface] same-image cosine = 1.000000 (assert ~1.0)
+[sface] vs horizontal flip = 0.918180  (reported as-is)
+[sface] vs noise frame     = 0.035478  (reported as-is)
+[sface] vs blank frame     = 0.708213  (reported as-is)
+[sface] feature_ms = 40.7 / 12.4
+[minifasnet] face_blank: probs[spoof1,real,spoof2]=[0.0329,0.0132,0.9539] label=spoof infer_ms=8.4
+[minifasnet] face_noise: probs[spoof1,real,spoof2]=[0.0314,0.0156,0.9529] label=spoof infer_ms=16.5
+[minifasnet] face_texture: probs[spoof1,real,spoof2]=[0.0313,0.0151,0.9536] label=spoof infer_ms=3.5
+
+NOTE: synthetic frames are not faces; these numbers characterise model
+behaviour on out-of-distribution input only. Spoof detection itself
+must be validated on real attack media (ops acceptance test).

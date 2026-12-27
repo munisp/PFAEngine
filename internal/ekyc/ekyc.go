@@ -333,6 +333,7 @@ const (
 	wFaceClearMismatch   = 100 // hard reject
 	wChallengeFail       = 60  // active-liveness failure: reject w/ negative evidence
 	wChallengeIncomplete = 40  // required challenge never passed: manual review
+	wAttestationFail     = 40  // device attestation failed in report mode: manual review
 
 	threshManualReview = 25
 	threshReject       = 60
@@ -497,6 +498,48 @@ func (e *Engine) List(tenantID string, state string) []Session {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out
+}
+
+// ActiveForMember returns the member's newest in-flight (non-DECIDED)
+// session, if any. The KYC/KYB event-trigger framework (internal/kyctrig)
+// uses it to honour "open a session only when none is active" and to
+// attach device-review risk flags to the live verification.
+func (e *Engine) ActiveForMember(tenantID, memberID string) (Session, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var best *Session
+	for _, s := range e.sessions {
+		if s.TenantID != tenantID || s.MemberID != memberID || s.State == StateDecided {
+			continue
+		}
+		if best == nil || s.CreatedAt.After(best.CreatedAt) {
+			best = s
+		}
+	}
+	if best == nil {
+		return Session{}, false
+	}
+	return *best, true
+}
+
+// FlagSession adds a risk flag (with weight) to a live session — e.g. the
+// kyctrig device_review flag raised when a new device is first-seen for
+// the member mid-verification. Deduped per flag; rejected on decided
+// sessions (a verdict must never be silently re-scored).
+func (e *Engine) FlagSession(tenantID, id, flag string, weight int, actor string) (sess Session, err error) {
+	defer func() { e.persistAfter(&sess, &err) }()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s, err := e.get(tenantID, id)
+	if err != nil {
+		return Session{}, err
+	}
+	if s.State == StateDecided {
+		return Session{}, ErrBadTransition
+	}
+	e.flagLocked(s, flag, weight)
+	e.logLocked(s, actor, "RISK_FLAG", fmt.Sprintf("flag=%s weight=%d", flag, weight))
+	return *s, nil
 }
 
 func (e *Engine) get(tenantID, id string) (*Session, error) {
@@ -783,6 +826,18 @@ func (e *Engine) IssueChallenge(tenantID, id, actor string) (view ChallengeView,
 // single-use and expiry errors (nonce mismatch, replay, expired) are
 // returned to the caller and leave the session untouched.
 func (e *Engine) SubmitChallengeResponse(tenantID, id, challengeID, nonce string, results []liveness.ActionResult, actor string) (sess Session, err error) {
+	return e.SubmitChallengeResponseAttested(context.Background(), tenantID, id, challengeID, nonce, results, nil, actor)
+}
+
+// SubmitChallengeResponseAttested is SubmitChallengeResponse plus the
+// optional device attestation (Wave 30 Track C). att may be nil; behaviour
+// is then identical to SubmitChallengeResponse unless the liveness engine's
+// attestation policy (ATTEST_MODE) requires one, in which case the call
+// fails closed (ErrAttestationRequired/Failed/Unconfigured — handlers map
+// to 403/403/503). In report mode a FAILED attestation adds the
+// attestation_failed risk flag (weight 40 → manual review) on the session;
+// only the coarse verdict is recorded, never raw attestation material.
+func (e *Engine) SubmitChallengeResponseAttested(ctx context.Context, tenantID, id, challengeID, nonce string, results []liveness.ActionResult, att *liveness.Attestation, actor string) (sess Session, err error) {
 	defer func() { e.persistAfter(&sess, &err) }()
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -796,7 +851,7 @@ func (e *Engine) SubmitChallengeResponse(tenantID, id, challengeID, nonce string
 	if s.State != StateBiometric {
 		return Session{}, ErrBadTransition
 	}
-	v, err := e.liveness.Respond(challengeID, nonce, results)
+	v, ch, err := e.liveness.RespondDetailedAttested(ctx, challengeID, nonce, results, att)
 	if err != nil {
 		return Session{}, err
 	}
@@ -814,6 +869,14 @@ func (e *Engine) SubmitChallengeResponse(tenantID, id, challengeID, nonce string
 	} else {
 		e.flagLocked(s, "challenge_failed", wChallengeFail)
 		e.logLocked(s, actor, "CHALLENGE_FAILED", fmt.Sprintf("challenge_score=%.3f actions=%d", v.Score, len(v.Actions)))
+	}
+	// Wave 30 (Track C): a FAILED device attestation in report mode is a
+	// risk signal on the session (manual review); require-mode failures
+	// already returned an error above and never reach here.
+	if ch.Attestation != nil && ch.Attestation.Outcome == liveness.AttestOutcomeFailed {
+		e.flagLocked(s, "attestation_failed", wAttestationFail)
+		e.logLocked(s, actor, "ATTESTATION_FAILED",
+			fmt.Sprintf("provider=%s reason=%s", ch.Attestation.Provider, ch.Attestation.Reason))
 	}
 	return *s, nil
 }

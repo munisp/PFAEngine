@@ -107,7 +107,7 @@ interface StateProps {
 }
 
 /** EmptyState: a friendly "nothing here yet" with an optional next step. */
-export function EmptyState({ locale, icon = '○', title, body, actionLabel, onAction }: StateProps) {
+export function EmptyState({ icon = '○', title, body, actionLabel, onAction }: StateProps) {
   return (
     <div className="state" role="status">
       <span className="state-icon" aria-hidden="true">{icon}</span>

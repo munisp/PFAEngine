@@ -18,13 +18,13 @@ cmd/                 service binaries + ops tooling (§4 of the Architecture Rep
 internal/            domain packages — all business logic, unit-tested
 ledger-core/         Rust hot path: deterministic double-entry (AR-11)
 api/openapi.yaml     API contract (§6 API inventory)
-db/migrations/       PostgreSQL schema — tenant-scoped, no floats (§5, DA-01..07; 0042 latest)
+db/migrations/       PostgreSQL schema — tenant-scoped, no floats (§5, DA-01..07; 0043 latest)
 deploy/              docker-compose full stack + k8s base (§3.2, NFR-11)
 rules/               versioned rule packs (NFR-19, SCM-15, REG-08)
 docs/                traceability matrix, scorecard, runbooks, live-verification transcripts
 ```
 
-## Current status (Wave 29)
+## Current status (Wave 30)
 
 The platform is **production-shaped and production-honest**: every
 component is scored in [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md)
@@ -48,6 +48,16 @@ Highlights:
   geocoding seam (real Nominatim call), routing seam (real OSRM,
   provenance-marked), Apache Sedona executed live against real GADM
   boundaries, staff map on MapLibre+OSM with WebGL→SVG fallback.
+- **Identity (Wave 30)**: platform-wide KYC/KYB event triggers —
+  registration, device-change, reactivation, employment, document-expiry
+  and rescreen events open verification sessions/cases automatically,
+  durable across restarts, staff ack flow + member/staff verification UX;
+  device attestation seam (Play Integrity + Apple App Attest) with
+  off/report/require rollout.
+- **Document intelligence (Wave 30)**: PaddleOCR and Docling executed
+  live end-to-end (NIN slips digit-exact, CAC PDF tables intact,
+  transcript in-repo); VLM cross-validation rule — VLM output never
+  accepted unless corroborated by OCR.
 - **Member surface**: PWA (store-ready for TWA), Flutter app, WhatsApp /
   USSD / SMS channels, staff portal; device_id capture feeding the
   fraud stack (champion v4, five honest challenger gate rejections).

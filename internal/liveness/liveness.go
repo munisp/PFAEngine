@@ -91,6 +91,11 @@ type Challenge struct {
 	ActionType  string `json:"action_type,omitempty"`
 	ActionRef   string `json:"action_ref,omitempty"`
 	BindingHash string `json:"binding_hash,omitempty"`
+	// Attestation is the COARSE device-attestation verdict recorded on the
+	// challenge (Wave 30 Track C) — provider/outcome/reason/key reference
+	// only, never raw tokens or attestation material. Nil when the
+	// attestation seam is off.
+	Attestation *AttestVerdict `json:"attestation,omitempty"`
 }
 
 // ActionResult is the client-observed outcome of one challenged action.
@@ -125,6 +130,9 @@ type Engine struct {
 	// photoValidator validates live photos against PenCom's database
 	// (I-Am-Alive 2026); defaults to fail-closed (photovalidator.go).
 	photoValidator PhotoValidator
+	// attest is the optional device-attestation verifier (Wave 30 Track C,
+	// attest.go); nil = seam disabled (default, zero behaviour change).
+	attest *Verifier
 }
 
 // New builds an engine. A threshold <= 0 or > 1 falls back to

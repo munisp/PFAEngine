@@ -98,9 +98,14 @@ def _load_ocr():
     global _ocr
     if _ocr is None:
         from paddleocr import PaddleOCR
+        # enable_mkldnn=False is required: paddle 3.3.0's oneDNN PIR
+        # instruction converter crashes on these models
+        # (ConvertPirAttribute2RuntimeAttribute ... ArrayAttribute<Double>,
+        # proven live in Wave 30); plain CPU kernels are correct and fast.
         _ocr = PaddleOCR(use_doc_orientation_classify=False,
                          use_doc_unwarping=False,
-                         use_textline_orientation=False)
+                         use_textline_orientation=False,
+                         enable_mkldnn=False)
     return _ocr
 
 

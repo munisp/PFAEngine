@@ -95,19 +95,33 @@ const (
 // Engine verifies businesses and routes manual-review outcomes into the
 // case management engine.
 type Engine struct {
-	mu    sync.Mutex
-	aml   *aml.Service
-	cases *casemgmt.Engine
-	biz   map[string]*Business
-	seq   int
-	now   func() time.Time
-	sink  persist.Sink // nil in pure in-memory mode
+	mu     sync.Mutex
+	aml    *aml.Service
+	cases  *casemgmt.Engine
+	biz    map[string]*Business
+	seq    int
+	prefix string // business-ID prefix ("kb-" default)
+	now    func() time.Time
+	sink   persist.Sink // nil in pure in-memory mode
 }
 
 func New(a *aml.Service, ce *casemgmt.Engine) *Engine {
 	return &Engine{
-		aml: a, cases: ce, biz: map[string]*Business{},
+		aml: a, cases: ce, biz: map[string]*Business{}, prefix: "kb-",
 		now: func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// SetIDPrefix overrides the business-ID prefix. Two services sharing one
+// snapshot store (member-svc and employer-portal both driving KYB reviews
+// via the Wave-30 kyctrig framework) must use distinct prefixes so their
+// independently sequenced IDs can never collide in the shared
+// state_snapshot table. Restore honours the same prefix.
+func (e *Engine) SetIDPrefix(p string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if p != "" {
+		e.prefix = p
 	}
 }
 
@@ -125,7 +139,7 @@ func (e *Engine) Restore(snaps []persist.Snapshot) error {
 		}
 		bc := b
 		e.biz[b.ID] = &bc
-		if n, err := strconv.Atoi(strings.TrimPrefix(b.ID, "kb-")); err == nil && n > e.seq {
+		if n, err := strconv.Atoi(strings.TrimPrefix(b.ID, e.prefix)); err == nil && n > e.seq {
 			e.seq = n
 		}
 	}
@@ -162,7 +176,7 @@ func (e *Engine) Submit(tenantID, employerID, name, rc, tin string, directors []
 	defer e.mu.Unlock()
 	e.seq++
 	b := &Business{
-		ID:       fmt.Sprintf("kb-%06d", e.seq),
+		ID:       fmt.Sprintf("%s%06d", e.prefix, e.seq),
 		TenantID: tenantID, EmployerID: employerID,
 		Name: name, RCNumber: rc, TIN: tin,
 		Directors: directors, UBOs: ubos, DocRefs: docRefs,
@@ -284,6 +298,42 @@ func (e *Engine) List(tenantID string, status string) []Business {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out
+}
+
+// FlagSanctionHit applies a re-screen delta (Wave-30 kyctrig sweep): a
+// principal who screened clean at registration is now sanction-listed.
+// Fail-closed, matching Submit semantics: the business drops to REJECTED
+// and carries the sanction flag so a second sweep of the same verdict is
+// a strict no-op (idempotent). The trigger engine opens the AML_ALERT
+// case; this method only mutates the business record.
+func (e *Engine) FlagSanctionHit(tenantID, id, personName, actor string) (biz Business, err error) {
+	defer func() {
+		if err == nil && biz.ID != "" {
+			persist.Save(e.sink, "kyb.business", biz.TenantID, biz.ID, biz)
+		}
+	}()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	b, ok := e.biz[id]
+	if !ok || b.TenantID != tenantID {
+		return Business{}, ErrBusinessNotFound
+	}
+	flag := "sanction_hit:" + personName
+	already := false
+	for _, f := range b.RiskFlags {
+		if f == flag {
+			already = true
+			break
+		}
+	}
+	if !already {
+		e.flagLocked(b, flag, 100)
+	}
+	if b.Status != StatusRejected {
+		b.Status = StatusRejected
+		b.DecidedAt = e.now()
+	}
+	return *b, nil
 }
 
 // Review lets staff approve or reject a MANUAL_REVIEW business, resolving

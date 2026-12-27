@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
-import type { Api, DocKind, EkycSession, MemberDoc } from '../api'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { Api, DocKind, EkycSession, MemberDoc, VerificationStatus } from '../api'
+import { readSnapshot, writeSnapshot } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
-import { Celebrate, EmptyState, ErrorState, OfflineBanner, SkeletonLines, haptic, useOnline } from '../ui'
+import { Celebrate, EmptyState, ErrorState, OfflineBanner, SkeletonLines, haptic, useOnline, useReducedMotion } from '../ui'
 
 interface Props { api: Api; session: Session; locale: Locale }
 
@@ -144,6 +145,134 @@ function FilePreview({ locale, file, dataUrl, onClear }: {
   )
 }
 
+/** verifySnapKey scopes the SWR snapshot to the member. */
+function verifySnapKey(memberId: string): string {
+  return `pfa.verification.${memberId}`
+}
+
+/** verifyChipStyle pairs the soft status tint with an AA-readable ink —
+    terminal-good states go green, anything needing a human goes amber,
+    everything else stays accent. */
+function verifyChipStyle(state: string): React.CSSProperties {
+  if (['AUTO_APPROVE', 'APPROVED', 'VERIFIED', 'DECIDED'].includes(state)) {
+    return { background: 'var(--ok-soft)', color: 'var(--ok)' }
+  }
+  if (['REJECT', 'REJECTED', 'OPEN'].includes(state)) {
+    return { background: 'var(--warn-soft)', color: 'var(--warn)' }
+  }
+  return { background: 'var(--accent-soft)', color: 'var(--accent)' }
+}
+
+/** ekycStateLabel prefers translated words for known decisions; unfamiliar
+    machine states fall back to a humanised label, never a raw enum dump. */
+function ekycStateLabel(locale: Locale, kyc: NonNullable<VerificationStatus['kyc']>): string {
+  switch (kyc.decision) {
+    case 'AUTO_APPROVE': return t(locale, 'kyc.result.approved')
+    case 'MANUAL_REVIEW': return t(locale, 'kyc.result.review')
+    case 'REJECT': return t(locale, 'kyc.result.rejected')
+    default: return humaniseFlag(kyc.state)
+  }
+}
+
+/** VerificationPanel: the consolidated "what does verification want from
+    me right now" card (Wave 30 event-trigger framework). It revalidates on
+    mount over a stale-while-revalidate snapshot, so returning members see
+    last-known status instantly — and every open trigger carries a human
+    next step, never just a machine state. */
+function VerificationPanel({ api, session, locale, onRenew }: Props & { onRenew: () => void }) {
+  const snapKey = verifySnapKey(session.memberId)
+  const [status, setStatus] = useState<VerificationStatus | null>(
+    () => readSnapshot<VerificationStatus>(snapKey),
+  )
+  const [loading, setLoading] = useState(status === null)
+  const [err, setErr] = useState('')
+
+  const refresh = useCallback(async (): Promise<void> => {
+    try {
+      const r = await api.verificationStatus(session.memberId)
+      setStatus(r.data)
+      writeSnapshot(snapKey, r.data)
+      setErr('')
+    } catch {
+      setErr(t(locale, 'state.error.body'))
+    } finally {
+      setLoading(false)
+    }
+  }, [api, locale, session.memberId, snapKey])
+
+  useEffect(() => { void refresh() }, [refresh])
+
+  const openTriggers = (status?.triggers ?? []).filter((tg) => tg.state === 'OPEN')
+  const pairing = status?.liveness?.pairing_required === true
+
+  return (
+    <section className="card" aria-live="polite" aria-labelledby="kyc-verify-title">
+      <h3 id="kyc-verify-title">{t(locale, 'kyc.verify.title')}</h3>
+      {loading && (
+        <div aria-busy="true" aria-label={t(locale, 'kyc.verify.loading')}>
+          <SkeletonLines lines={2} />
+        </div>
+      )}
+      {!loading && err && !status && (
+        <ErrorState locale={locale} body={err} onRetry={() => void refresh()} />
+      )}
+      {status && (
+        <>
+          {status.kyc && (
+            <p style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', margin: '4px 0' }}>
+              <span className="muted">{t(locale, 'kyc.verify.state')}:</span>
+              <span className="badge" style={verifyChipStyle(status.kyc.decision || status.kyc.state)}>
+                {ekycStateLabel(locale, status.kyc)}
+              </span>
+            </p>
+          )}
+          {(status.kyb ?? []).map((b) => (
+            <p key={b.employer_id || b.name} style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', margin: '4px 0' }}>
+              <span className="muted">{t(locale, 'kyc.verify.kyb')}:</span>
+              <b>{b.name}</b>
+              <span className="badge" style={verifyChipStyle(b.status)}>{humaniseFlag(b.status)}</span>
+            </p>
+          ))}
+          {openTriggers.map((tg) => {
+            // Re-verification due: the engine re-opens a refresh-level eKYC
+            // session when a document expires or a dormant member returns.
+            if (tg.action === 'open_ekyc_session' && (tg.level === 'refresh' || tg.event === 'document.expiring')) {
+              return (
+                <div key={tg.id} className="banner" role="status"
+                  style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
+                  <b>{t(locale, 'kyc.verify.reverify.title')}</b>
+                  <span>{t(locale, 'kyc.verify.reverify.body')}</span>
+                  <button type="button" className="primary" onClick={() => { haptic(); onRenew() }}>
+                    {t(locale, 'kyc.verify.reverify.cta')}
+                  </button>
+                </div>
+              )
+            }
+            if (tg.action === 'flag_device_review') {
+              return (
+                <div key={tg.id} className="banner" role="status">
+                  <b>{t(locale, 'kyc.verify.device_review.title')}</b>
+                  <span style={{ display: 'block', marginTop: 4 }}>{t(locale, 'kyc.verify.device_review.body')}</span>
+                </div>
+              )
+            }
+            // Unknown trigger kind: show a calm humanised label, never the raw enum.
+            return (
+              <div key={tg.id} className="banner" role="status">{humaniseFlag(tg.action)}</div>
+            )
+          })}
+          {pairing && (
+            <p className="muted" role="status">{t(locale, 'kyc.verify.liveness_hint')}</p>
+          )}
+          {openTriggers.length === 0 && !pairing && (
+            <EmptyState locale={locale} icon="✓" title={t(locale, 'kyc.verify.all_clear')} />
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
 // KYC Center: the flagship eKYC stepper — document, identity, selfie
 // (liveness + face match) and the final decision — plus the member's
 // document wallet. This is a person's identity, so the copy stays
@@ -155,6 +284,8 @@ export default function Kyc({ api, session, locale }: Props) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const online = useOnline()
+  const reduced = useReducedMotion()
+  const stepRef = useRef<HTMLDivElement>(null)
 
   // Step 1 — document
   const [docKind, setDocKind] = useState<DocKind>('NIN_SLIP')
@@ -304,6 +435,19 @@ export default function Kyc({ api, session, locale }: Props) {
     haptic()
   }
 
+  /** renewFromTrigger is the deep link from the verification panel's
+      re-verification banner: it resets the stepper to step 1 and brings it
+      into view (instantly under reduced-motion). */
+  function renewFromTrigger(): void {
+    restart()
+    window.setTimeout(() => {
+      stepRef.current?.scrollIntoView?.({
+        behavior: reduced ? 'auto' : 'smooth',
+        block: 'start',
+      })
+    }, 50)
+  }
+
   async function submitExtraDoc(): Promise<void> {
     if (!upFile) return
     setDocBusy(true); setDocErr(''); setDocMsg('')
@@ -336,6 +480,9 @@ export default function Kyc({ api, session, locale }: Props) {
       <h2 className="page-title">{t(locale, 'kyc.title')}</h2>
       <p className="muted">{t(locale, 'kyc.intro')}</p>
 
+      <VerificationPanel api={api} session={session} locale={locale} onRenew={renewFromTrigger} />
+
+      <div ref={stepRef}>
       <StepRail locale={locale} step={step} />
 
       {step === 1 && (
@@ -527,6 +674,7 @@ export default function Kyc({ api, session, locale }: Props) {
           )}
         </section>
       )}
+      </div>
 
       {ekyc && (
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', fontSize: 12 }}>

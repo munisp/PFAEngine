@@ -62,6 +62,17 @@ const (
 	TopicMojaloopTxnRequestReceived = "mojaloop.txn_request.received"
 	TopicMojaloopTxnRequestApproved = "mojaloop.txn_request.approved"
 	TopicMojaloopTxnRequestDeclined = "mojaloop.txn_request.declined"
+	// TopicEmploymentChanged fires when an RSA's employment history gains
+	// a record (employer change / transfer flows, internal/member
+	// AddEmployment). Payload carries the RSA/employer IDs only.
+	TopicEmploymentChanged = "employment.changed"
+	// TopicVerificationTrigger fires when the Wave-30 KYC/KYB trigger
+	// framework (internal/kyctrig) opens a verification trigger (eKYC
+	// session, KYB review, device/employment review flag). Payloads carry
+	// trigger/subject IDs and privacy-safe capture facts only — never raw
+	// device ids or document material. Notification-svc consumes it via
+	// its existing Dapr subscription pattern.
+	TopicVerificationTrigger = "verification.trigger.opened"
 )
 
 // Publisher is the minimal publish surface engines take via their SetBus

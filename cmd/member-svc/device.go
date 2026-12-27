@@ -53,11 +53,34 @@ func deviceIDFrom(r *http.Request, bodyDeviceID string) string {
 // durable member_device registry (best-effort, mirroring the other
 // write-throughs: a persistence failure is logged, never fatal to the
 // member flow). Empty ids and a nil repo are no-ops (fail-open).
+//
+// Wave 30: a NEW device (no member_device row before this observation)
+// fires member.device.changed into the KYC trigger framework — the
+// first_seen semantics of the registry are the source of truth, so a
+// replayed touch of a known device never re-fires. The trigger carries
+// only the hashed device id + capture facts (Wave 27 privacy stance).
 func (d *deps) registerDevice(ctx context.Context, tenant, memberID, deviceID string) {
 	if d.deviceRepo == nil || memberID == "" || deviceID == "" {
 		return
 	}
+	// First-seen check BEFORE the touch: a device with no existing row is
+	// new to this member. A read failure is treated as "unknown" (no
+	// trigger) rather than a guessed duplicate alert.
+	known, knownCount := false, 0
+	if rows, err := d.deviceRepo.LoadMember(ctx, tenant, memberID); err == nil {
+		knownCount = len(rows)
+		for _, row := range rows {
+			if row.DeviceID == deviceID {
+				known = true
+				break
+			}
+		}
+	}
 	if err := d.deviceRepo.Touch(ctx, tenant, memberID, deviceID, time.Now().UTC()); err != nil {
 		log.Printf("member-svc: member_device %s/%s write-through: %v", memberID, deviceID, err)
+		return
+	}
+	if !known {
+		d.triggerDeviceChanged(tenant, memberID, deviceID, knownCount+1)
 	}
 }

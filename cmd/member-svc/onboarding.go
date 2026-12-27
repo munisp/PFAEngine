@@ -345,6 +345,34 @@ func (d *deps) payload(caseID string) onboardPayload {
 // subscription paths iterate this list so they can never drift apart.
 var onboardingBridgeTopics = []string{events.TopicKYCVerified}
 
+// bridgeTopics is the deduped union of the onboarding and Wave-30 kyctrig
+// bridge topics; both subscription paths iterate this one list so the
+// in-process bus and the Kafka consumer can never drift apart.
+func bridgeTopics() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, t := range append(append([]string{}, onboardingBridgeTopics...), kyctrigBridgeTopics...) {
+		if !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// bridgeHandlers resolves a bridge topic to ALL its handlers across the
+// onboarding and Wave-30 kyctrig bridges (kyc.verified feeds both).
+func (d *deps) bridgeHandlers(topic string) []func(events.Envelope) {
+	var out []func(events.Envelope)
+	if h, ok := d.onboardingBridgeHandler(topic); ok {
+		out = append(out, h)
+	}
+	if h, ok := d.kyctrigBridgeHandler(topic); ok {
+		out = append(out, h)
+	}
+	return out
+}
+
 // onboardingBridgeHandler maps a bridge topic to the shared handler.
 // Keeping the mapping in one place guarantees the in-process bus and the
 // Kafka consumer run identical logic.
@@ -371,8 +399,8 @@ func (d *deps) subscribeEvents(bus events.Publisher) {
 	if !ok {
 		return
 	}
-	for _, topic := range onboardingBridgeTopics {
-		if h, ok := d.onboardingBridgeHandler(topic); ok {
+	for _, topic := range bridgeTopics() {
+		for _, h := range d.bridgeHandlers(topic) {
 			sb.Subscribe(topic, h)
 		}
 	}
@@ -389,8 +417,8 @@ func (d *deps) subscribeEvents(bus events.Publisher) {
 // exactly once. The consumer retries with backoff until ctx is cancelled,
 // so it starts and stops with the server.
 func (d *deps) subscribeKafkaEvents(ctx context.Context, consumer stream.Consumer) {
-	for _, topic := range onboardingBridgeTopics {
-		if h, ok := d.onboardingBridgeHandler(topic); ok {
+	for _, topic := range bridgeTopics() {
+		for _, h := range d.bridgeHandlers(topic) {
 			consumer.Subscribe(ctx, topic, "member-svc", h)
 		}
 	}

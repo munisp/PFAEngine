@@ -271,13 +271,18 @@ responses are errors (never a pass); non-success result codes yield
   Smile ID v2 adapter conventions, NOT from official SmartSelfie docs.
   Reconcile with Smile Identity's documentation before production use;
   only the signature scheme is known-good (mirrors `internal/vendors`).
-- **Client-side capture integrity is out of scope server-side.** Action
+- **Client-side capture integrity is mitigated, not solved.** Action
   detection happens on the client (or vendor SDK); a fully compromised
   client can lie about `passed`/`score`. Server-side we mitigate with
-  randomization, nonce binding, single-use and TTL, but true device
-  attestation (Play Integrity / App Attest) and vendor-side active
-  verification (Smile ID SmartSelfie enrollment) are the production-grade
-  answers.
+  randomization, nonce binding, single-use and TTL. **Wave 30 (Track C)
+  adds the device-attestation seam** — Google Play Integrity and Apple
+  App Attest verification with `off`/`report`/`require` policy modes on
+  the challenge verify path; see
+  [docs/LIVENESS-ATTESTATION.md](LIVENESS-ATTESTATION.md). It is
+  **off by default**, and rooted/emulator detection remains probabilistic
+  rather than absolute — vendor-side active verification (Smile ID
+  SmartSelfie enrollment) plus attestation together are the
+  production-grade answer.
 - A failed challenge flags `challenge_failed` (weight 60) and that flag is
   sticky within the session — a later pass does not clear it (consistent
   with the existing risk-flag model). Recovery is ops override on the

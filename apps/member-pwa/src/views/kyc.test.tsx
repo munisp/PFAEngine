@@ -37,6 +37,10 @@ function fakeApi(over: Partial<Record<keyof Api, unknown>> = {}): Api {
     ekycSubmitBiometric: vi.fn(async () => ({ fromCache: false, data: s })),
     ekycDecide: vi.fn(async () => ({ fromCache: false, data: ekycSession({ decision: 'AUTO_APPROVE' }) })),
     submitDocument: vi.fn(async () => ({ fromCache: false, data: {} })),
+    verificationStatus: vi.fn(async () => ({
+      fromCache: false,
+      data: { member_id: 'm-1', kyc: null, kyb: [], triggers: [], liveness: { pairing_required: false, actions: [] } },
+    })),
     ...over,
   } as unknown as Api
 }

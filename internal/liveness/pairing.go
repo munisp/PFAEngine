@@ -193,6 +193,18 @@ func NewPairing(key []byte, ttl time.Duration) *Pairing {
 // SetClock overrides the clock (tests / expiry injection).
 func (p *Pairing) SetClock(f func() time.Time) { p.mu.Lock(); p.now = f; p.mu.Unlock() }
 
+// Configured reports whether a pairing key is set (without exposing it).
+// When false every Issue/Verify fails closed — the verification-status
+// surfaces report this state honestly instead of implying pairing works.
+func (p *Pairing) Configured() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.key) > 0
+}
+
 // SetRand overrides the entropy source (tests). Must remain crypto/rand in
 // production.
 func (p *Pairing) SetRand(r io.Reader) { p.mu.Lock(); p.rand = r; p.mu.Unlock() }

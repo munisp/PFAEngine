@@ -301,6 +301,17 @@ export class Api {
   ekycDecide(id: string) {
     return this.req<EkycSession>('POST', `/api/v1/ekyc/sessions/${encodeURIComponent(id)}/decide`);
   }
+
+  // ---- Wave 30: consolidated verification status (Track B event-trigger
+  // framework; coded against the agreed contract — endpoint lands with the
+  // member-svc event-trigger work). One read: eKYC session state, KYB
+  // business states, open triggers and liveness pairing requirements.
+  verificationStatus(memberId: string) {
+    return this.req<VerificationStatus>(
+      'GET',
+      `/api/v1/members/${encodeURIComponent(memberId)}/verification/status`,
+    );
+  }
 }
 
 export interface MemberCase {
@@ -663,4 +674,55 @@ export interface EkycIdentityVerification {
   name: string;
   dob: string;
   phone: string;
+}
+
+// ---- Wave 30 types (verification event-trigger contract, Track B) ----
+
+/** VerificationTrigger is one durable event-trigger record from the
+    verification framework (internal/kyctrig JSON shape): a document that
+    expired (event document.expiring → action open_ekyc_session at refresh
+    level), a new-device review (member.device.changed → flag_device_review),
+    and so on. `action`/`state` stay open so the UI degrades gracefully on
+    trigger kinds the client does not know yet. */
+export interface VerificationTrigger {
+  id: string;
+  event: string;
+  action: string;
+  subject_kind: string; // MEMBER | EMPLOYER | BUSINESS | RSA
+  subject_id: string;
+  level?: string; // basic | refresh (eKYC session level)
+  state: 'OPEN' | 'ACKED' | 'RESOLVED' | string;
+  detail?: string;
+  session_id?: string;
+  business_id?: string;
+  case_id?: string;
+  created_at: string;
+  acked_by?: string;
+  acked_at?: string;
+}
+
+/** VerificationKyb is the KYB half of the consolidated status: the member's
+    businesses and their review states. */
+export interface VerificationKyb {
+  employer_id: string;
+  name: string;
+  status: string;
+}
+
+/** LivenessRequirement flags that a high-value action (large withdrawal,
+    RSA transfer) needs a challenge-response liveness pairing first
+    (docs/LIVENESS.md). */
+export interface LivenessRequirement {
+  pairing_required: boolean;
+  actions: string[] | null;
+}
+
+/** VerificationStatus is the consolidated read behind
+    GET /api/v1/members/{id}/verification/status. */
+export interface VerificationStatus {
+  member_id: string;
+  kyc: { session_id?: string; state: string; decision?: string; case_id?: string } | null;
+  kyb: VerificationKyb[] | null;
+  triggers: VerificationTrigger[] | null;
+  liveness: LivenessRequirement | null;
 }

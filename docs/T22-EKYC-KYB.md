@@ -75,5 +75,61 @@ sidecar gets optional `OLLAMA_URL` for the VLM pass).
 ## Honest caveats
 - Passive liveness (MiniFASNet) defeats print/replay attacks but is **weak against 3D masks and deepfakes** — for high-assurance flows (large withdrawals) pair with the existing challenge-response liveness in `internal/kyc`.
 - OCR quality on laminated NIN slips under poor lighting varies; low confidence routes to manual review by design.
-- Sessions are in-memory; add a Postgres write-through repo (pattern from T20 `store.CaseRepo`) before production.
+- Session snapshots persist via `AttachSink` write-through persistence, with restore covered by `internal/ekyc/persist_test.go` / `internal/kyb/persist_test.go` (incl. sequence continuation after restore); challenge-response state remains deliberately in-memory per docs/LIVENESS.md.
 - VLM pass requires an operator to pull the model into ollama (`ollama pull minicpm-v`); without `OLLAMA_URL` the sidecar runs regex-only, which is the supported baseline.
+
+## Wave 30 live evidence (sidecar actually executed end-to-end)
+
+Date: 2026-12-27. Environment: Python 3.12, CPU-only, 4 GB RAM, no GPU, no
+docker. Full request/response/timing transcript:
+`ml/kyc_service/docs-live-transcript.txt`. Repro:
+`ml/kyc_service/scripts/live_run.py` + `scripts/face_semantics.py`;
+fixtures: `ml/kyc_service/tests/fixtures/gen_fixtures.py` (deterministic).
+
+What ran LIVE (first time PaddleOCR/Docling ever executed in this repo):
+
+- **PaddleOCR 3.8.0 / paddlepaddle 3.3.0** (PP-OCRv6 medium det+rec, models
+  auto-downloaded to `~/.paddlex`): two synthetic NIN-slip PNGs with
+  different data → both 11-digit NINs extracted exactly
+  (`12345678901`, `80912746352`), avg recognition confidence 0.9991 /
+  0.9987. Cold call (model load + first inference) 17.3 s; warm inference
+  ~10.0 s (4 GB RAM box, default threads). **Bug found & fixed in
+  `app.py`**: paddle 3.3.0's oneDNN PIR converter crashes
+  (`ConvertPirAttribute2RuntimeAttribute … ArrayAttribute<Double>`) with
+  the default `enable_mkldnn=True`; sidecar now passes
+  `enable_mkldnn=False` — proven green live.
+- **Docling 2.159.2** (torch 2.16.0+cpu): 2-page reportlab-generated
+  CAC-incorporation PDF → markdown with the shareholders **table intact**
+  (`ADULAWO KIKELOMO GRACE … 400,000 … 40.0`), RC number `RC 1782345`, and
+  page-2 markers all present. Cold convert 98.5 s (includes one-time model
+  download); warm convert 3.26 s.
+- **`/extract`** over the live OCR output: `document_number`, ISO
+  `date_of_birth=1992-01-05`, name and expiry all correct.
+- **VLM cross-validation proven** (`tests/test_vlm_stub.py`): stub ollama
+  server returns a NIN with one deliberately wrong digit; extraction keeps
+  the OCR-backed NIN and rejects the VLM-only digit (positive path also
+  tested: a VLM value IS adopted only when it appears in the OCR text).
+- **Face models** (YuNet/SFace/MiniFASNet ONNX, committed weights):
+  YuNet finds 0 faces on all synthetic fixtures (asserted; texture frame
+  included — honest negative). SFace same-image-twice cosine = 1.000000
+  (asserted); vs horizontal flip = 0.918, vs noise = 0.035, vs blank =
+  0.708 — reported as-is, no match claims on synthetic data. MiniFASNet
+  ensemble on blank/noise/texture frames all classify "spoof"
+  (probs ≈ [0.03, 0.02, 0.95]) — out-of-distribution numbers only; **spoof
+  detection is NOT proven by synthetic frames** and needs real attack media
+  as an ops acceptance test. SFace feature ~12–41 ms; MiniFASNet ensemble
+  ~3.5–16.5 ms per frame; YuNet detect ~4–38 ms.
+- Auth: 401 without bearer token verified live; sidecar started with
+  `KYC_SERVICE_TOKEN` set.
+
+Honest remaining caveats:
+- Fixtures are clean synthetic renders; real laminated NIN-slip photos
+  (glare, print fade, camera skew) will score lower — low confidence still
+  routes to manual review by design.
+- Warm PaddleOCR inference (~10 s/page) is on a constrained 4 GB CPU box;
+  production sizing should re-measure.
+- VLM model pull (`ollama pull minicpm-v`) and real-spoof validation remain
+  ops tasks; regex-only extraction is the supported baseline.
+- Heavy Python deps are not in the repo: toolchain tarball
+  `/mnt/agents/toolchains/kyclib.tar.gz` (+ model caches
+  `kycmodels.tar.gz`) — see `/mnt/agents/toolchains/kyclib.README.txt`.

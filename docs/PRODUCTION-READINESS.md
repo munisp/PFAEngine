@@ -1,4 +1,4 @@
-# PRODUCTION-READINESS — final scorecard (Wave 28)
+# PRODUCTION-READINESS — final scorecard (Wave 30)
 
 This is the current, authoritative component scorecard. It supersedes the
 Wave-17 review ([docs/INFRA-TUNING.md](INFRA-TUNING.md)) and the T18
@@ -40,6 +40,8 @@ one of three tiers:
 | MLflow tracking | verified | Register/promote mirrored to a live tracking server ([MLFLOW.md](MLFLOW.md)) | Compose service never run in-sandbox (no docker) |
 | Lakehouse + analytics (AR data plane) | **8/10** | Medallion bronze/silver/gold over hive-partitioned parquet + DuckDB, least-privilege roles, transactional gold swaps, 164 analytics tests green; **CDC proven live in Wave 29 without docker** via `analytics/pgcdc.py` (test_decoding logical slot, peek-then-commit durability, zero-loss resume with WAL pinned, crash-window replay convergence, tombstone semantics — transcript: [cdc-live-transcript.txt](cdc-live-transcript.txt), [CDC.md](CDC.md)); holdings history (`0043` WORM `unit_holding_snapshot` + honest backfill + explicit `data_quality`), tenant-scoped gold + `?tenant=` no-leak (Wave 29); dbt-duckdb build 13/13 PASS ([ANALYTICS.md](ANALYTICS.md)) | Debezium path remains the production connector (unrun — docker); S3 lake mirror code-complete (`lakes3.py`) but no real bucket configured; gold cross-tenant platform view aggregates query-time; eKYC JSON coupling guarded by drift test, still a manual sync point |
 | Geospatial | **8/10** | **PostGIS 3.3.2 live in Wave 29** — extension created for real, migration `0010` applied, KNN proven via EXPLAIN GiST index scan (not fallback); geocoding seam live-verified with a real Nominatim call (Tafawa Balewa Square → 6.4470740, 3.4015101) + backfill script; routing seam live-verified against public OSRM (Ikeja 21.95 km road vs ~18 km great-circle, `distance_source` provenance); **Apache Sedona live in Wave 29** (Spark 3.5.10 + Sedona 1.9.1 on Java 17, 4 spec bugs fixed by first execution, real **GADM 4.1** level-1 boundaries — 37 features, placeholder-vs-real deltas documented); staff map on real MapLibre+OSM tiles with WebGL→SVG fallback ([GEOSPATIAL.md](GEOSPATIAL.md)) | **GADM licence is non-commercial-only** — production swap to GRID3/NBS/OSM boundaries documented; self-hosted Nominatim + OSRM/BRouter (OpenRide) are ops-level; tile self-host (Martin/pg_tileserv) roadmap; Sedona scheduling + employer/agent layers roadmap |
+| Identity plane (eKYC / KYB / liveness) | **8.5/10** | eKYC session state machine with weighted risk scoring (AUTO_APPROVE <25 / MANUAL_REVIEW 25–59 opens case / ≥60 REJECT), fail-closed degradation (sidecar down → manual review, never auto-approve); KYB with CAC/TIN validation, 25% UBO rule, sanctions/PEP Tier-3 AML; liveness = passive MiniFASNet + active challenge-response (crypto/rand, 120 s TTL, single-use) + action-bound pairing tickets at 7 money-path enforcement points; **Wave 30: KYC/KYB event triggers live-proven** (`internal/kyctrig` — member registered → eKYC session auto-opened, employer registered → KYB review + case, first-seen device → review flag with dedup, document-expiry + KYB-rescreen sweeps, restart durability via snapshot, dapr notification; transcript in [KYC-EVENTS.md](KYC-EVENTS.md)); **device attestation seam shipped** — Play Integrity (RS256 JWKS, kid-refresh, negative cache) + Apple App Attest (pinned root CA, monotonic counter persisted, signature verified before counter bump), `ATTEST_MODE off\|report\|require` with off byte-compatible ([LIVENESS-ATTESTATION.md](LIVENESS-ATTESTATION.md)) | Attestation verified hermetically (self-signed Play chain + synthetic Apple payloads) — real Google/Apple credentials are external (GO-LIVE §B/§C); vendor biometric calls (Smile ID) remain ASSUMED-SPEC hermetic; liveness passive model trained on public datasets, not production faces |
+| Document intelligence (OCR / Docling / VLM) | **8/10** | **PaddleOCR and Docling executed live for the first time in Wave 30**, end-to-end over the real sidecar HTTP API (transcript: `ml/kyc_service/docs-live-transcript.txt`): PP-OCRv6 reads both synthetic NIN slips digit-exact (avg conf ≥0.9987, warm ~10 s/page CPU); Docling 2.159.2 converts a 2-page CAC PDF to markdown with the shareholders table intact (warm 3.3 s); `/extract` derives document number, DOB, name, expiry correctly; bearer auth 401-verified; **VLM cross-validation rule proven** — VLM digits never accepted unless corroborated by OCR (stub-server tests); one real live-found bug fixed (paddle 3.3.0 oneDNN PIR crash → `enable_mkldnn=False`); toolchain persisted (kyclib/kycmodels tarballs, restore smoke-tested) | Face pipeline honest caveat: fixtures are synthetic — SFace same-image cosine 1.0 proves the pipeline runs, not production accuracy; MiniFASNet labels all synthetic frames "spoof" (not spoof-detection proof); VLM provider (ollama) stub-verified only; real-document volume/diversity is a production-pilot activity |
 
 ## Tier 2 — SIMULATOR / HERMETIC-VERIFIED
 
@@ -120,5 +122,16 @@ adoption, synchronous-standby decision, multi-AZ).
     (`lakes3.py` is code-complete); Debezium connector bring-up on a
     docker host (pgcdc/test_decoding is the verified docker-less path);
     eKYC payload-shape sync is manual (drift-guarded). → [CDC.md](CDC.md), [ANALYTICS.md](ANALYTICS.md)
-11. **Store release mechanics** — `package-lock.json` for member-pwa CI
+13. **Store release mechanics** — `package-lock.json` for member-pwa CI
     builds, first local `bubblewrap init` commit, macOS runner for iOS.
+14. **Device-attestation credentials** — Play Integrity needs a real
+    Play Console service account + package signature; Apple App Attest
+    needs a real App ID/team + DCAppAttestService entitlement. The seam
+    (`ATTEST_MODE`) is code-complete and hermetically verified, including
+    the off→report→require rollout path. → GO-LIVE §C
+15. **Document-intelligence production hardening** — face-match and
+    anti-spoof numbers come from synthetic fixtures (pipeline liveness
+    proven, accuracy not); VLM cross-validation rule shipped and
+    stub-proven, but a real VLM endpoint (ollama) has never been called;
+    run a production document pilot before relying on auto-approve
+    thresholds. → [T22-EKYC-KYB.md](T22-EKYC-KYB.md) Wave 30 appendix

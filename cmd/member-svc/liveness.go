@@ -33,9 +33,36 @@ func ekycChallengeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, liveness.ErrNonceMismatch), errors.Is(err, liveness.ErrChallengeUsed),
 		errors.Is(err, liveness.ErrChallengeNotFound), errors.Is(err, liveness.ErrIncompleteResponse):
 		httpsrv.WriteError(w, http.StatusBadRequest, "CHALLENGE_INVALID", err)
+	case errors.Is(err, liveness.ErrAttestationRequired):
+		httpsrv.WriteError(w, http.StatusForbidden, "ATTESTATION_REQUIRED", err)
+	case errors.Is(err, liveness.ErrAttestationFailed):
+		httpsrv.WriteError(w, http.StatusForbidden, "ATTESTATION_FAILED", err)
+	case errors.Is(err, liveness.ErrAttestationUnconfigured):
+		httpsrv.WriteError(w, http.StatusServiceUnavailable, "ATTESTATION_UNCONFIGURED", err)
 	default:
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
 	}
+}
+
+// attestationAuditFields renders the coarse attestation verdict for audit
+// records — provider/outcome/reason/key reference only, NEVER raw tokens
+// or attestation material. Nil when the seam is off or nothing was
+// presented.
+func attestationAuditFields(c liveness.Challenge) map[string]any {
+	if c.Attestation == nil {
+		return nil
+	}
+	out := map[string]any{
+		"attestation_provider": c.Attestation.Provider,
+		"attestation_outcome":  c.Attestation.Outcome,
+	}
+	if c.Attestation.Reason != "" {
+		out["attestation_reason"] = c.Attestation.Reason
+	}
+	if c.Attestation.KeyRef != "" {
+		out["attestation_key_ref"] = c.Attestation.KeyRef
+	}
+	return out
 }
 
 // POST /api/v1/ekyc/sessions/{id}/challenge — issue a randomized,
@@ -138,6 +165,9 @@ func (d *deps) livenessVerifyPairing(w http.ResponseWriter, r *http.Request) {
 		ChallengeID string                  `json:"challenge_id"`
 		Nonce       string                  `json:"nonce"`
 		Results     []liveness.ActionResult `json:"results"`
+		// Wave 30 (Track C): optional device attestation. Required when the
+		// engine's ATTEST_MODE=require policy covers this (paired) challenge.
+		Attestation *liveness.Attestation `json:"attestation"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
@@ -147,8 +177,17 @@ func (d *deps) livenessVerifyPairing(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", errors.New("challenge_id and nonce are required"))
 		return
 	}
-	v, c, err := d.liveness.RespondDetailed(in.ChallengeID, in.Nonce, in.Results)
+	v, c, err := d.liveness.RespondDetailedAttested(r.Context(), in.ChallengeID, in.Nonce, in.Results, in.Attestation)
 	if err != nil {
+		if d.audit != nil && c.Attestation != nil {
+			after := map[string]any{"challenge_id": in.ChallengeID, "error": "attestation_rejected"}
+			for k, val := range attestationAuditFields(c) {
+				after[k] = val
+			}
+			d.audit.Append(audit.Record{TenantID: httpsrv.TenantOf(r), Actor: actorOf(r),
+				Action: "liveness.attestation.rejected", EntityType: "liveness.challenge", EntityID: in.ChallengeID,
+				After: after})
+		}
 		ekycChallengeError(w, err)
 		return
 	}
@@ -165,10 +204,14 @@ func (d *deps) livenessVerifyPairing(w http.ResponseWriter, r *http.Request) {
 		resp["pairing_ticket"] = ticket
 		resp["ticket_expires_at"] = expiresAt
 		if d.audit != nil {
+			after := map[string]any{"challenge_id": c.ID, "action_type": c.ActionType,
+				"action_ref": c.ActionRef, "expires_at": expiresAt}
+			for k, val := range attestationAuditFields(c) {
+				after[k] = val
+			}
 			d.audit.Append(audit.Record{TenantID: httpsrv.TenantOf(r), Actor: actorOf(r),
 				Action: "liveness.pairing.issued", EntityType: c.ActionType, EntityID: c.ActionRef,
-				After: map[string]any{"challenge_id": c.ID, "action_type": c.ActionType,
-					"action_ref": c.ActionRef, "expires_at": expiresAt}})
+				After: after})
 		}
 	}
 	httpsrv.WriteJSON(w, http.StatusOK, resp)
@@ -183,6 +226,13 @@ func (d *deps) livenessPairingThresholdKobo() int64 {
 		return liveness.DefaultRequiredAboveKobo
 	}
 	return d.livenessRequiredAboveKobo
+}
+
+// livenessPairingConfigured reports whether the pairing engine holds an
+// HMAC key (Wave 30 verification-status summary; false means every
+// pairing-enforced flow fails closed — reported, never hidden).
+func (d *deps) livenessPairingConfigured() bool {
+	return d.livenessPairing != nil && d.livenessPairing.Configured()
 }
 
 // requireLivenessPairing enforces a valid single-use pairing ticket for
@@ -238,6 +288,9 @@ func (d *deps) ekycRespondChallenge(w http.ResponseWriter, r *http.Request) {
 		ChallengeID string                  `json:"challenge_id"`
 		Nonce       string                  `json:"nonce"`
 		Results     []liveness.ActionResult `json:"results"`
+		// Wave 30 (Track C): optional device attestation (see
+		// docs/LIVENESS-ATTESTATION.md); enforced per ATTEST_MODE policy.
+		Attestation *liveness.Attestation `json:"attestation"`
 	}
 	if err := decode(r, &in); err != nil {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", err)
@@ -247,16 +300,22 @@ func (d *deps) ekycRespondChallenge(w http.ResponseWriter, r *http.Request) {
 		httpsrv.WriteError(w, http.StatusBadRequest, "BAD_REQUEST", errors.New("challenge_id and nonce are required"))
 		return
 	}
-	s, err := d.ekyc.SubmitChallengeResponse(httpsrv.TenantOf(r), r.PathValue("id"),
-		in.ChallengeID, in.Nonce, in.Results, actorOf(r))
+	s, err := d.ekyc.SubmitChallengeResponseAttested(r.Context(), httpsrv.TenantOf(r), r.PathValue("id"),
+		in.ChallengeID, in.Nonce, in.Results, in.Attestation, actorOf(r))
 	if err != nil {
 		ekycChallengeError(w, err)
 		return
 	}
 	if d.audit != nil {
+		after := map[string]any{"challenge_id": s.ChallengeID, "passed": s.ChallengePassed, "score": s.ChallengeScore}
+		for _, f := range s.RiskFlags {
+			if f == "attestation_failed" {
+				after["attestation_outcome"] = "failed"
+			}
+		}
 		d.audit.Append(audit.Record{TenantID: httpsrv.TenantOf(r), Actor: actorOf(r),
 			Action: "EKYC_CHALLENGE_RESPONDED", EntityType: "ekyc.session", EntityID: s.ID,
-			After: map[string]any{"challenge_id": s.ChallengeID, "passed": s.ChallengePassed, "score": s.ChallengeScore}})
+			After: after})
 	}
 	httpsrv.WriteJSON(w, 200, s)
 }
