@@ -2359,6 +2359,220 @@ paths:
       responses: { '200': { description: "{status: APPLIED|DUPLICATE, request}" }, '403': { description: member does not own the RSA }, '404': { description: unknown request }, '409': { description: request already terminal (APPROVED) }, '503': { description: MOJALOOP_UNCONFIGURED } }
   # --- end Wave 20: Mojaloop bulk + transaction-requests ---
 
+  # --- Wave 33: member-facing innovations ---
+  /v1/advisor/chat:
+    post:
+      summary: "Multilingual pension advisor (text): {member_id?, text, lang?} -> {reply_text, intent, lang, slots, template_key}. Member acts on own RSA (OwnsRSA); staff must pass member_id"
+      tags: [Advisor]
+      responses: { '200': { description: Advisor reply }, '400': { description: BAD_REQUEST }, '403': { description: FORBIDDEN } }
+  /v1/advisor/voice:
+    post:
+      summary: "Voice advisor: {member_id?, audio_b64, lang?} -> {reply_text, reply_audio_b64?, intent, lang}; 503 VOICE_PROVIDER_UNSET when no speech pipeline is configured"
+      tags: [Advisor]
+      responses: { '200': { description: Advisor reply }, '503': { description: VOICE_PROVIDER_UNSET } }
+  /v1/unions:
+    post:
+      summary: "Create a union/cooperative (name, sector, state, lga, admin contact) — staff"
+      tags: [Unions]
+      responses: { '201': { description: "{union}" }, '400': { description: BAD_REQUEST } }
+    get:
+      summary: "List unions with dashboard aggregates — staff"
+      tags: [Unions]
+      responses: { '200': { description: "{unions, dashboards}" } }
+  /v1/unions/mine:
+    get:
+      summary: "Member's own union memberships (claims-scoped, fail closed)"
+      tags: [Unions]
+      responses: { '200': { description: "{memberships}" }, '403': { description: FORBIDDEN } }
+  /v1/unions/{id}:
+    get:
+      summary: "Union detail + members — staff"
+      tags: [Unions]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{union, members}" }, '404': { description: NOT_FOUND } }
+  /v1/unions/{id}/members:bulk:
+    post:
+      summary: "Bulk onboard prospects {prospects:[{member_ref, weekly_amount_kobo}]} (20000..5000000 kobo); per-row ONBOARDED/DUPLICATE/REJECTED — staff"
+      tags: [Unions]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{results, summary}" }, '409': { description: UNION_SUSPENDED } }
+  /v1/unions/{id}/debits:run:
+    post:
+      summary: "Run market-day weekly micro-debits {week_start?}: idempotent per (union, member, week) via deterministic ledger ref coop:debit:...; WORM run records — staff"
+      tags: [Unions]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{summary}" }, '409': { description: UNION_SUSPENDED }, '503': { description: COOP_UNCONFIGURED } }
+  /v1/unions/{id}/dashboard:
+    get:
+      summary: "Union dashboard: active/paused counts, weekly expected vs collected, collection rate, recent runs — staff"
+      tags: [Unions]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{dashboard, recent_runs}" }, '404': { description: NOT_FOUND } }
+  /v1/proof/receipts:
+    get:
+      summary: "Member's own hash-chained contribution receipts (?member_id= for staff) — member (OwnsRSA) or staff"
+      tags: [Proof of Pension]
+      responses: { '200': { description: "{receipts, chain_ok}" }, '403': { description: FORBIDDEN } }
+  /v1/proof/verify:
+    post:
+      summary: "Verify a receipt {entry_id, receipt_hash} against the WORM chain -> VALID/INVALID + receipt details; members scoped to own entries"
+      tags: [Proof of Pension]
+      responses: { '200': { description: Verification }, '404': { description: no receipt for entry_id } }
+  /v1/proof/allocation:
+    get:
+      summary: "Plain-language monthly money-in/money-out breakdown (?month=YYYY-MM&member_id=) — member (OwnsRSA) or staff"
+      tags: [Proof of Pension]
+      responses: { '200': { description: AllocationReport }, '400': { description: bad month } }
+  /v1/solvency/{fundID}:
+    get:
+      summary: "Fund solvency snapshot {aum_kobo, contributions_mtd, payouts_mtd, receipt_count, chain_head_hash} — authenticated, no member PII"
+      tags: [Proof of Pension]
+      parameters:
+        - { name: fundID, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: SolvencyReport } }
+  /v1/proof/chain/verify:
+    get:
+      summary: "Walk the tenant receipt hash chain and report the first break (ops/audit) — staff"
+      tags: [Proof of Pension]
+      responses: { '200': { description: ChainReport } }
+  /v1/proof/receipts:backfill:
+    post:
+      summary: "Idempotently mint receipts for journal entries that predate the event bridge — staff"
+      tags: [Proof of Pension]
+      responses: { '200': { description: "{minted, chain}" } }
+  /v1/diaspora/sponsors:
+    post:
+      summary: "Register a diaspora sponsor (PENDING_VERIFICATION) — staff"
+      tags: [Diaspora]
+      responses: { '201': { description: "{sponsor}" }, '400': { description: BAD_REQUEST } }
+    get:
+      summary: "List diaspora sponsors — staff"
+      tags: [Diaspora]
+      responses: { '200': { description: "{sponsors}" } }
+  /v1/diaspora/sponsors/{id}:
+    get:
+      summary: "Sponsor detail — staff"
+      tags: [Diaspora]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{sponsor}" }, '404': { description: NOT_FOUND } }
+  /v1/diaspora/sponsors/{id}/activate:
+    post:
+      summary: "Activate a verified sponsor — staff"
+      tags: [Diaspora]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{sponsor}" }, '409': { description: bad state } }
+  /v1/diaspora/sponsors/{id}/suspend:
+    post:
+      summary: "Suspend a sponsor (halts new remittances, preserves history) — staff"
+      tags: [Diaspora]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{sponsor}" } }
+  /v1/diaspora/links:
+    post:
+      summary: "Link sponsor -> beneficiary RSA (consent PENDING) — staff"
+      tags: [Diaspora]
+      responses: { '201': { description: "{link}" }, '409': { description: duplicate link } }
+  /v1/diaspora/links/{id}/consent:
+    post:
+      summary: "Beneficiary grants consent — member (OwnsRSA on beneficiary_rsa) or staff"
+      tags: [Diaspora]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{link}" }, '403': { description: FORBIDDEN }, '409': { description: bad state } }
+  /v1/diaspora/links/{id}/revoke:
+    post:
+      summary: "Beneficiary revokes consent (stops future remittances; history preserved) — member (OwnsRSA) or staff"
+      tags: [Diaspora]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{link}" } }
+  /v1/diaspora/quotes:
+    post:
+      summary: "FX quote {currency, amount_cents} -> {quote_id, fx_rate_micros, ngn_kobo, expires_at} (15-min TTL, single-use); 503 FX_UNAVAILABLE fail-closed — staff"
+      tags: [Diaspora]
+      responses: { '201': { description: quote }, '503': { description: FX_UNAVAILABLE } }
+  /v1/diaspora/remittances:
+    post:
+      summary: "Initiate a remittance against a fresh quote {link_id, quote_id} -> INITIATED — staff"
+      tags: [Diaspora]
+      responses: { '201': { description: "{remittance}" }, '409': { description: quote expired/used or consent pending } }
+    get:
+      summary: "List remittances (?status=&sponsor_id=) — staff"
+      tags: [Diaspora]
+      responses: { '200': { description: "{remittances}" } }
+  /v1/diaspora/webhooks/funded:
+    post:
+      summary: "Funding-partner callback (PUBLIC mount; HMAC X-Diaspora-Signature verified in-handler; unset secret -> 503) — settles the remittance: Dr diaspora-float / Cr member-rsa, ref diaspora:in:{id}"
+      tags: [Diaspora]
+      responses: { '200': { description: SETTLED or DUPLICATE }, '401': { description: bad signature }, '503': { description: webhook secret unset } }
+  /v1/diaspora/remittances/{id}/refund:
+    post:
+      summary: "Full-amount refund via exact ledger reversal (REV:) — staff"
+      tags: [Diaspora]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: REFUNDED }, '409': { description: not SETTLED } }
+  /v1/diaspora/schedules:
+    post:
+      summary: "Create a recurring remittance schedule {link fields, currency, amount_cents, cadence WEEKLY|MONTHLY} — staff"
+      tags: [Diaspora]
+      responses: { '201': { description: "{schedule}" } }
+    get:
+      summary: "List schedules — staff"
+      tags: [Diaspora]
+      responses: { '200': { description: "{schedules}" } }
+  /v1/diaspora/schedules/run:
+    post:
+      summary: "Run due schedules (?date=YYYY-MM-DD) — idempotent per (schedule, due date); ops/cron trigger — staff"
+      tags: [Diaspora]
+      responses: { '200': { description: "{created}" } }
+  /v1/diaspora/fx-status:
+    get:
+      summary: "FX provider status (configured/static/unavailable + rates) — staff"
+      tags: [Diaspora]
+      responses: { '200': { description: "{status, rates?}" } }
+  /v1/credit-score/consents:
+    post:
+      summary: "Member grants a partner score access {partner, scope score_only|score_plus_history, days<=365} — member (OwnsRSA) or staff"
+      tags: [Pension Score]
+      responses: { '201': { description: "{consent}" }, '400': { description: BAD_REQUEST } }
+    get:
+      summary: "List own consents — member (OwnsRSA) or staff"
+      tags: [Pension Score]
+      responses: { '200': { description: "{consents}" } }
+  /v1/credit-score/consents/{id}/revoke:
+    post:
+      summary: "Revoke a consent (immediate; expired/absent consent = 403 on partner pulls) — member (OwnsRSA) or staff"
+      tags: [Pension Score]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{consent}" }, '404': { description: NOT_FOUND } }
+  /v1/credit-score/mine:
+    get:
+      summary: "Member's own pension score (300-900) + band + explanation lines; 404 NO_HISTORY when no contributions — member (OwnsRSA) or staff"
+      tags: [Pension Score]
+      responses: { '200': { description: "{score, band, computed_at, explanation}" }, '404': { description: NO_HISTORY } }
+  /v1/partner/credit-score/{rsaID}:
+    get:
+      summary: "PARTNER API (X-Partner-Id + X-Api-Key, public mount): consented score pull (?scope=); every pull WORM-audited; 401 bad key, 403 CONSENT_REQUIRED/SCOPE_EXCEEDED, 503 PARTNER_AUTH_UNSET"
+      tags: [Pension Score]
+      parameters:
+        - { name: rsaID, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{score, band, computed_at, history?}" }, '401': { description: bad API key }, '403': { description: CONSENT_REQUIRED or SCOPE_EXCEEDED }, '503': { description: PARTNER_AUTH_UNSET } }
+  /v1/jobs/coop-weekly-debits:
+    post:
+      summary: "Scheduler cron (SCHED_COOP_WEEKLY_DEBITS): run the idempotent market-day micro-debit sweep across all ACTIVE unions for the current week (?week_start= override) — staff/system"
+      tags: [Unions]
+      responses: { '200': { description: "{job, started_at, summary}" }, '503': { description: COOP_UNCONFIGURED } }
+  # --- end Wave 33 ---
+
 components:
   securitySchemes:
     tenantHeader:

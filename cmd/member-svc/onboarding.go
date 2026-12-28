@@ -345,13 +345,18 @@ func (d *deps) payload(caseID string) onboardPayload {
 // subscription paths iterate this list so they can never drift apart.
 var onboardingBridgeTopics = []string{events.TopicKYCVerified}
 
-// bridgeTopics is the deduped union of the onboarding and Wave-30 kyctrig
-// bridge topics; both subscription paths iterate this one list so the
-// in-process bus and the Kafka consumer can never drift apart.
+// Wave 33 (Track 3): proof-of-pension receipts consume
+// ledger.entry.posted on the same bridge.
+var proofBridgeTopics = []string{events.TopicLedgerPosted}
+
+// bridgeTopics is the deduped union of the onboarding, Wave-30 kyctrig
+// and Wave-33 proof bridge topics; both subscription paths iterate this
+// one list so the in-process bus and the Kafka consumer can never drift
+// apart.
 func bridgeTopics() []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, t := range append(append([]string{}, onboardingBridgeTopics...), kyctrigBridgeTopics...) {
+	for _, t := range append(append(append([]string{}, onboardingBridgeTopics...), kyctrigBridgeTopics...), proofBridgeTopics...) {
 		if !seen[t] {
 			seen[t] = true
 			out = append(out, t)
@@ -361,7 +366,8 @@ func bridgeTopics() []string {
 }
 
 // bridgeHandlers resolves a bridge topic to ALL its handlers across the
-// onboarding and Wave-30 kyctrig bridges (kyc.verified feeds both).
+// onboarding, Wave-30 kyctrig and Wave-33 proof bridges (kyc.verified
+// feeds both onboarding and kyctrig; ledger.entry.posted feeds proof).
 func (d *deps) bridgeHandlers(topic string) []func(events.Envelope) {
 	var out []func(events.Envelope)
 	if h, ok := d.onboardingBridgeHandler(topic); ok {
@@ -369,6 +375,11 @@ func (d *deps) bridgeHandlers(topic string) []func(events.Envelope) {
 	}
 	if h, ok := d.kyctrigBridgeHandler(topic); ok {
 		out = append(out, h)
+	}
+	if topic == events.TopicLedgerPosted {
+		if h, ok := d.proofEventHandler(); ok {
+			out = append(out, h)
+		}
 	}
 	return out
 }

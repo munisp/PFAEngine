@@ -943,6 +943,21 @@ func main() {
 	if ledgerRepo != nil {
 		SetPGJournalSource(ledgerparity.RepoSource(ledgerRepo))
 	}
+	// --- Wave 33: member-facing innovations ---
+	// Five self-contained engines (each lives in its own routes_*.go with
+	// a package-level engine var; constructors are nil-safe on the store
+	// handle and read vendor seams from env — ADVISOR_NLU_URL /
+	// ADVISOR_TTS_URL, DIASPORA_FX_URL / DIASPORA_FUNDING_WEBHOOK_SECRET,
+	// CREDITSCORE_PARTNER_KEYS). Money paths route through
+	// d.moneyLedger() inside the constructors, so every posting is
+	// TigerBeetle-primary in dual mode and fail-closed honoured in
+	// postgres mode.
+	d.wireAdvisor()
+	d.wireCoop(geoDB)
+	d.wireProof(geoDB)
+	d.wireDiaspora(geoDB)
+	d.wireCreditScore(geoDB)
+	// --- end Wave 33 ---
 	// --- end Wave 16 Track B ---
 	// --- Wave 18: Mojaloop DFSP connector (docs/MOJALOOP.md) ---
 	// Constructed AFTER the money backend exists: the engine takes the
@@ -1855,6 +1870,66 @@ var apiRoutes = []routeEntry{
 	{"POST", "/api/v1/mojaloop/transaction-requests/{id}/approve", func(d *deps) http.HandlerFunc { return d.mojaloopApproveTxnRequest }},
 	{"POST", "/api/v1/mojaloop/transaction-requests/{id}/decline", func(d *deps) http.HandlerFunc { return d.mojaloopDeclineTxnRequest }},
 	// --- end Wave 20 ---
+	// --- Wave 33 Track 1: multilingual voice/text pension advisor
+	// (routes_advisor.go). Member acts on own RSA (OwnsRSA); staff must
+	// pass member_id.
+	{"POST", "/api/v1/advisor/chat", func(d *deps) http.HandlerFunc { return d.advisorChat }},
+	{"POST", "/api/v1/advisor/voice", func(d *deps) http.HandlerFunc { return d.advisorVoice }},
+	// --- Wave 33 Track 2: union-anchored group micropension
+	// (routes_unions.go). Staff manage unions; members read their own
+	// membership. /mine literal registered alongside {id} — the mux
+	// resolves literals first.
+	{"POST", "/api/v1/unions", func(d *deps) http.HandlerFunc { return d.coopCreateUnion }},
+	{"GET", "/api/v1/unions", func(d *deps) http.HandlerFunc { return d.coopListUnions }},
+	{"GET", "/api/v1/unions/mine", func(d *deps) http.HandlerFunc { return d.coopMine }},
+	{"GET", "/api/v1/unions/{id}", func(d *deps) http.HandlerFunc { return d.coopGetUnion }},
+	{"POST", "/api/v1/unions/{id}/members:bulk", func(d *deps) http.HandlerFunc { return d.coopBulkOnboard }},
+	{"POST", "/api/v1/unions/{id}/debits:run", func(d *deps) http.HandlerFunc { return d.coopRunDebits }},
+	{"GET", "/api/v1/unions/{id}/dashboard", func(d *deps) http.HandlerFunc { return d.coopDashboard }},
+	// --- Wave 33 Track 3: proof of pension (routes_proof.go).
+	// Member-scoped receipt reads + verification; staff chain audit +
+	// backfill; solvency is authenticated-but-not-public (no PII).
+	{"GET", "/api/v1/proof/receipts", func(d *deps) http.HandlerFunc { return d.proofReceipts }},
+	{"POST", "/api/v1/proof/verify", func(d *deps) http.HandlerFunc { return d.proofVerify }},
+	{"GET", "/api/v1/proof/allocation", func(d *deps) http.HandlerFunc { return d.proofAllocation }},
+	{"GET", "/api/v1/solvency/{fundID}", func(d *deps) http.HandlerFunc { return d.proofSolvency }},
+	{"GET", "/api/v1/proof/chain/verify", func(d *deps) http.HandlerFunc { return d.proofChainVerify }},
+	{"POST", "/api/v1/proof/receipts:backfill", func(d *deps) http.HandlerFunc { return d.proofBackfill }},
+	// --- Wave 33 Track 4: diaspora remittance-to-pension rail
+	// (routes_diaspora.go). Staff-mediated ops; member consent on own
+	// RSA; funding webhook is a public mount, HMAC-verified in the
+	// handler (fail-closed when DIASPORA_FUNDING_WEBHOOK_SECRET unset).
+	{"POST", "/api/v1/diaspora/sponsors", func(d *deps) http.HandlerFunc { return d.diasporaSponsorCreate }},
+	{"GET", "/api/v1/diaspora/sponsors", func(d *deps) http.HandlerFunc { return d.diasporaSponsorList }},
+	{"GET", "/api/v1/diaspora/sponsors/{id}", func(d *deps) http.HandlerFunc { return d.diasporaSponsorGet }},
+	{"POST", "/api/v1/diaspora/sponsors/{id}/activate", func(d *deps) http.HandlerFunc { return d.diasporaSponsorActivate }},
+	{"POST", "/api/v1/diaspora/sponsors/{id}/suspend", func(d *deps) http.HandlerFunc { return d.diasporaSponsorSuspend }},
+	{"POST", "/api/v1/diaspora/links", func(d *deps) http.HandlerFunc { return d.diasporaLinkCreate }},
+	{"POST", "/api/v1/diaspora/links/{id}/consent", func(d *deps) http.HandlerFunc { return d.diasporaLinkConsent }},
+	{"POST", "/api/v1/diaspora/links/{id}/revoke", func(d *deps) http.HandlerFunc { return d.diasporaLinkRevoke }},
+	{"POST", "/api/v1/diaspora/quotes", func(d *deps) http.HandlerFunc { return d.diasporaQuoteCreate }},
+	{"POST", "/api/v1/diaspora/remittances", func(d *deps) http.HandlerFunc { return d.diasporaRemittanceCreate }},
+	{"POST", "/api/v1/diaspora/webhooks/funded", func(d *deps) http.HandlerFunc { return d.diasporaFundingWebhook }},
+	{"POST", "/api/v1/diaspora/remittances/{id}/refund", func(d *deps) http.HandlerFunc { return d.diasporaRemittanceRefund }},
+	{"GET", "/api/v1/diaspora/remittances", func(d *deps) http.HandlerFunc { return d.diasporaRemittanceList }},
+	{"POST", "/api/v1/diaspora/schedules", func(d *deps) http.HandlerFunc { return d.diasporaScheduleCreate }},
+	{"GET", "/api/v1/diaspora/schedules", func(d *deps) http.HandlerFunc { return d.diasporaScheduleList }},
+	{"POST", "/api/v1/diaspora/schedules/run", func(d *deps) http.HandlerFunc { return d.diasporaSchedulesRun }},
+	{"GET", "/api/v1/diaspora/fx-status", func(d *deps) http.HandlerFunc { return d.diasporaFXStatus }},
+	// --- Wave 33 Track 5: pension-score credit passport
+	// (routes_creditscore.go). Member manages own consents and reads own
+	// score; the partner pull is API-key-authed inside the handler +
+	// consent-gated (fail-closed) — mounted public in memberPublicPath.
+	{"POST", "/api/v1/credit-score/consents", func(d *deps) http.HandlerFunc { return d.creditScoreGrantConsent }},
+	{"GET", "/api/v1/credit-score/consents", func(d *deps) http.HandlerFunc { return d.creditScoreListConsents }},
+	{"POST", "/api/v1/credit-score/consents/{id}/revoke", func(d *deps) http.HandlerFunc { return d.creditScoreRevokeConsent }},
+	{"GET", "/api/v1/credit-score/mine", func(d *deps) http.HandlerFunc { return d.creditScoreMine }},
+	{"GET", "/api/v1/partner/credit-score/{rsaID}", func(d *deps) http.HandlerFunc { return d.creditScorePartnerPull }},
+	// Wave 33 lead: weekly union micro-debit sweep (scheduler cron
+	// SCHED_COOP_WEEKLY_DEBITS; per-union manual re-run stays on
+	// /api/v1/unions/{id}/debits:run).
+	{"POST", "/api/v1/jobs/coop-weekly-debits", func(d *deps) http.HandlerFunc { return d.jobCoopWeeklyDebits }},
+	// --- end Wave 33 ---
 }
 
 // Routes returns the registered route table as "METHOD /path" strings for
@@ -1878,7 +1953,18 @@ func memberPublicPath(r *http.Request) bool {
 		// Wave 10 (Track C): instant-rail settlement callback — public
 		// mount, but every request is HMAC-signature-verified inside the
 		// handler (unsigned/mis-signed → 401).
-		"POST /api/v1/webhooks/instant-rails":
+		"POST /api/v1/webhooks/instant-rails",
+		// Wave 33 (Track 4): diaspora funding callback — same HMAC-verified
+		// public-mount convention (X-Diaspora-Signature, fail-closed when
+		// DIASPORA_FUNDING_WEBHOOK_SECRET is unset).
+		"POST /api/v1/diaspora/webhooks/funded":
+		return true
+	}
+	// Wave 33 (Track 5): partner credit-score pull — public mount because
+	// partners hold API keys, not bearer tokens; the handler authenticates
+	// the key (CREDITSCORE_PARTNER_KEYS, fail-closed 503 when unset) AND
+	// enforces active member consent (403 CONSENT_REQUIRED otherwise).
+	if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/partner/credit-score/") {
 		return true
 	}
 	// Wave 18: Mojaloop hub-facing FSPIOP endpoints — public mount (the

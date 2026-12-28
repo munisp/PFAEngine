@@ -163,6 +163,14 @@ var httpJobs = []httpJob{
 	// are idempotent with durable watermarks (internal/kyctrig).
 	{name: "verification-doc-expiry", env: "SCHED_VERIFICATION_DOC_EXPIRY", spec: "53 1 * * *", path: "/api/v1/jobs/verification-doc-expiry"},
 	{name: "kyb-rescreen", env: "SCHED_KYB_RESCREEN", spec: "47 5 * * *", path: "/api/v1/jobs/kyb-rescreen"},
+	// --- Wave 33: union micro-debits + diaspora schedules ---
+	// Weekly union market-day micro-debit sweep, Mondays 07:47 (sits
+	// clear of the other dailies 01:37/.../08:13; idempotent per
+	// (union, member, week)). Diaspora recurring-schedule runner daily
+	// 09:11 (idempotent per (schedule, due date)).
+	{name: "coop-weekly-debits", env: "SCHED_COOP_WEEKLY_DEBITS", spec: "47 7 * * 1", path: "/api/v1/jobs/coop-weekly-debits"},
+	{name: "diaspora-schedules-run", env: "SCHED_DIASPORA_RUN", spec: "11 9 * * *", path: "/api/v1/diaspora/schedules/run"},
+	// --- end Wave 33 ---
 	// --- end Wave 30 Track B ---
 }
 

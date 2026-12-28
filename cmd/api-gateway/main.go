@@ -141,6 +141,16 @@ var backendSpecs = []backendSpec{
 	{"member-svc", "/api/v1/ml", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/readiness", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/diaspora", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Wave 33: member-facing innovations. The partner credit-score mount
+	// is API-key-authed inside the handler (public bearer mount on
+	// member-svc); the gateway still strips inbound auth headers for it
+	// like every other route.
+	{"member-svc", "/api/v1/advisor", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/unions", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/proof", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/solvency", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/credit-score", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "/api/v1/partner", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	// Wave 7: Fund VII FCY return surface (member-scoped /members/{id}/fcy/*
 	// rides the /api/v1/members subtree above).
 	{"member-svc", "/api/v1/fcy", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},

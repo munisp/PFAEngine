@@ -267,3 +267,8 @@ mod tests {
         }
     }
 }
+
+// Wave 33 (PROOF OF PENSION): member-verifiable receipt hashing — the
+// byte-identical Rust mirror of internal/proof (cross-language vectors
+// pinned in receipt::tests::go_cross_language_vectors).
+pub mod receipt;

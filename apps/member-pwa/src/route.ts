@@ -7,7 +7,7 @@ export const VIEWS = [
   'dashboard', 'grow', 'funds', 'family', 'more',
   'statement', 'alive', 'claims', 'home', 'learn', 'support',
   'kyc', 'forms', 'news', 'bookings', 'performance',
-  'project', 'topup', 'transfers',
+  'project', 'topup', 'transfers', 'advisor', 'proof',
 ] as const
 
 export type View = typeof VIEWS[number]

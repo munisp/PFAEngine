@@ -20,6 +20,8 @@ import LegacyIngest from './views/LegacyIngest';
 import EmployerCompliance from './views/EmployerCompliance';
 import AccruedRights from './views/AccruedRights';
 import IspoAdmin from './views/IspoAdmin';
+import UnionAdmin from './views/UnionAdmin';
+import DiasporaOps from './views/DiasporaOps';
 import NewMember from './views/NewMember';
 import EmployerOnboarding from './views/EmployerOnboarding';
 import SectionBoundary from './SectionBoundary';
@@ -27,7 +29,7 @@ import SectionBoundary from './SectionBoundary';
 // The map pulls in MapLibre (~1 MB); load it only when the Map section opens.
 const BranchMap = lazy(() => import('./views/BranchMap'));
 
-type View = 'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'verification' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap' | 'legingest' | 'empcomp' | 'accrued' | 'ispo' | 'newmember' | 'emponb';
+type View = 'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'verification' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap' | 'legingest' | 'empcomp' | 'accrued' | 'ispo' | 'newmember' | 'emponb' | 'unions' | 'diaspora';
 
 // Sections grouped by the job staff are doing, in plain words.
 const NAV_GROUPS: { title: string; items: { id: View; label: string }[] }[] = [
@@ -45,6 +47,8 @@ const NAV_GROUPS: { title: string; items: { id: View; label: string }[] }[] = [
     { id: 'fundsnav', label: 'Funds' },
     { id: 'accrued', label: 'Accrued rights' },
     { id: 'ispo', label: 'Standing payment orders' },
+    { id: 'unions', label: 'Union micropension' },
+    { id: 'diaspora', label: 'Diaspora remittances' },
   ] },
   { title: 'Employers', items: [
     { id: 'emponb', label: 'Employer onboarding' },
@@ -246,6 +250,8 @@ export default function App() {
       {view === 'empcomp' && <EmployerCompliance api={api} />}
       {view === 'accrued' && <AccruedRights api={api} />}
       {view === 'ispo' && <IspoAdmin api={api} />}
+      {view === 'unions' && <UnionAdmin api={api} />}
+      {view === 'diaspora' && <DiasporaOps api={api} />}
       </Suspense>
       </SectionBoundary>
       </main>

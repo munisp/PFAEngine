@@ -1,4 +1,4 @@
-# PRODUCTION-READINESS — final scorecard (Wave 32)
+# PRODUCTION-READINESS — final scorecard (Wave 33)
 
 This is the current, authoritative component scorecard. It supersedes the
 Wave-17 review ([docs/INFRA-TUNING.md](INFRA-TUNING.md)) and the T18
@@ -84,6 +84,16 @@ Three real gaps found and closed, all live-verified against Postgres 15:
 | Committed posting could lose its Kafka/Dapr event (fire-and-forget publish after commit) | Transactional outbox: event row commits in the SAME tx (migration 0044) + at-least-once relay | live: row atomic with commit, idempotent re-save, relay bookkeeping, payload-freeze + no-delete triggers enforced |
 | PG outage stranded posted money in RAM only (fail-open write-through) | Background durability retry queue + health signals + opt-in fail-closed mode | unit: queue/flush/collision-escalation/fail-closed lockstep; race-clean |
 | Settlement/payout failure after upstream confirmation returned a bare error (ambiguous money state) | Saga compensation: CompensateTransferSettlement + death-claim payout compensation | Temporal test-env: compensation runs, state markers correct |
+
+## Wave 33 — member-facing innovations
+
+| Capability | Score | Verification | Honest caveat |
+|---|---|---|---|
+| Voice/text pension advisor (5 languages) | 7.5/10 | 23 Go + 34 Python + 8 handler + 4 PWA tests; i18n en/pcm shipped | heuristic keyword NLU v1; STT/TTS provider seams never called live (fail-closed); yo/ha/ig text needs the sidecar |
+| Union group micropension | 8.5/10 | 11 engine + 5 handler + live-PG repo tests; WORM debit runs; idempotent weekly sweep + scheduler cron | physical cash collection/float recon out of scope; consent is RSA-active proxy |
+| Proof of pension (receipts + chain + solvency) | 9/10 | 12 engine + 7 handler + 4 live-PG + 11 Rust tests; tamper detection proven; Go==Rust hash vectors | chain proves receipt-set integrity, not NAV; publishing chain head externally recommended |
+| Diaspora remittance rail | 7.5/10 | 12 engine + 8 handler + 5 live-PG tests; full money flow with ledger assertions; FX fail-closed | IMTO licensing, sponsor KYC-AML, real FX counterparty are external go-live items |
+| Pension-score credit passport | 7.5/10 | 10 engine + 3 handler + 4 live-PG + 12 Python tests; 5 golden cross-language vectors; consent 403 fail-closed; WORM pull audit | scorecard calibrated on synthetic archetypes — ranking proven, default prediction not; CBN guidance + DPIA before lending use |
 
 ## Tier 2 — SIMULATOR / HERMETIC-VERIFIED
 

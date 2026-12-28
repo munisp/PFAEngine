@@ -18,13 +18,13 @@ cmd/                 service binaries + ops tooling (§4 of the Architecture Rep
 internal/            domain packages — all business logic, unit-tested
 ledger-core/         Rust hot path: deterministic double-entry (AR-11)
 api/openapi.yaml     API contract (§6 API inventory)
-db/migrations/       PostgreSQL schema — tenant-scoped, no floats (§5, DA-01..07; 0044 latest)
+db/migrations/       PostgreSQL schema — tenant-scoped, no floats (§5, DA-01..07; 0048 latest)
 deploy/              docker-compose full stack + k8s base (§3.2, NFR-11)
 rules/               versioned rule packs (NFR-19, SCM-15, REG-08)
 docs/                traceability matrix, scorecard, runbooks, live-verification transcripts
 ```
 
-## Current status (Wave 32)
+## Current status (Wave 33)
 
 The platform is **production-shaped and production-honest**: every
 component is scored in [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md)
@@ -58,6 +58,24 @@ Highlights:
   live end-to-end (NIN slips digit-exact, CAC PDF tables intact,
   transcript in-repo); VLM cross-validation rule — VLM output never
   accepted unless corroborated by OCR.
+- **Member-facing innovations (Wave 33)**: five market-leading
+  capabilities, end to end — (1) voice/text pension advisor in English,
+  Pidgin, Yoruba, Hausa and Igbo (Python NLU sidecar + Go engine, speech
+  seams fail-closed); (2) union-anchored group micropension for the
+  informal sector (bulk onboarding, market-day weekly micro-debits with
+  WORM run records, staff portal admin); (3) proof-of-pension
+  transparency (hash-chained receipts per tenant — mirrored in Rust with
+  cross-language vectors — member verification, monthly plain-language
+  allocation, fund solvency snapshots); (4) diaspora
+  remittance-to-pension rail (sponsors fund family RSAs in USD/GBP/EUR,
+  FX quote seam fail-closed, HMAC funding webhook, full-reversal
+  refunds); (5) pension-score credit passport (Python scorecard ==
+  Go serve side on golden vectors, NDPA consent-gated partner API with
+  WORM pull audit). [docs/ADVISOR.md](docs/ADVISOR.md),
+  [docs/UNIONS.md](docs/UNIONS.md),
+  [docs/PROOF-OF-PENSION.md](docs/PROOF-OF-PENSION.md),
+  [docs/DIASPORA.md](docs/DIASPORA.md),
+  [docs/PENSION-SCORE.md](docs/PENSION-SCORE.md).
 - **Fund-flow atomicity (Wave 32)**: audited every money path across
   Postgres/TigerBeetle/Kafka/Dapr/Temporal and closed the three real gaps
   found — transactional outbox (migration 0044: the ledger.entry.posted

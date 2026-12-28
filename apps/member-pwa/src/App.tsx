@@ -23,6 +23,8 @@ import Learn from './views/Learn'
 import Login from './views/Login'
 import News from './views/News'
 import Performance from './views/Performance'
+import Advisor from './views/Advisor'
+import VerifyReceipt from './views/VerifyReceipt'
 import Project from './views/Project'
 import Statement from './views/Statement'
 import Support from './views/Support'
@@ -105,7 +107,7 @@ export default function App() {
   // "More" is grouped by what the member is trying to do, each with a
   // one-line description, instead of a flat list of 14 links.
   const moreGroups: { key: string; items: View[] }[] = [
-    { key: 'more.group.money', items: ['topup', 'statement', 'project', 'performance', 'transfers'] },
+    { key: 'more.group.money', items: ['topup', 'statement', 'project', 'performance', 'transfers', 'advisor', 'proof'] },
     { key: 'more.group.retirement', items: ['claims', 'alive', 'home'] },
     { key: 'more.group.account', items: ['kyc', 'forms', 'bookings', 'support'] },
     { key: 'more.group.learn', items: ['learn', 'news'] },
@@ -116,6 +118,7 @@ export default function App() {
     statement: 'nav.statement', alive: 'nav.alive', claims: 'nav.claims', home: 'nav.home', learn: 'nav.learn',
     support: 'nav.support', kyc: 'nav.kyc', forms: 'nav.forms', news: 'nav.news', bookings: 'nav.bookings',
     performance: 'nav.performance', project: 'nav.project', topup: 'nav.topup', transfers: 'nav.transfers',
+    advisor: 'nav.advisor', proof: 'nav.proof',
   }
 
   // Page title per view, and focus moves to the new page heading so
@@ -201,6 +204,8 @@ export default function App() {
             {view === 'news' && <News api={api} session={session} locale={locale} />}
             {view === 'bookings' && <Bookings api={api} session={session} locale={locale} />}
             {view === 'performance' && <Performance api={api} session={session} locale={locale} />}
+            {view === 'advisor' && <Advisor session={session} locale={locale} />}
+            {view === 'proof' && <VerifyReceipt api={api} session={session} locale={locale} />}
             {view === 'more' && (
               <main className="view">
                 <h2 className="page-title">{t(locale, 'nav.more')}</h2>
