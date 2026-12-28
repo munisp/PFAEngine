@@ -123,18 +123,18 @@ export default function AccruedRights({ api }: { api: Api }) {
     if (!st) return <span className="muted">…</span>;
     if (st === 'unavailable') return <span className="muted">n/a</span>;
     if (st.funded_ratio_mille == null) {
-      return <span className="muted" title={st.liability_note ?? 'liability unverified'}>unverified</span>;
+      return <span className="muted" title={st.liability_note ?? 'liability unverified'}>not yet confirmed</span>;
     }
     return (
       <strong className={st.underfunded ? 'err' : 'ok'}>
-        {st.funded_ratio_mille}‰{st.underfunded ? ' UNDERFUNDED' : ''}
+        {(st.funded_ratio_mille / 10).toFixed(1)}%{st.underfunded ? ' (not fully funded)' : ''}
       </strong>
     );
   }
 
   return (
     <section>
-      <h2>Accrued rights — actuarial valuation</h2>
+      <h2>Accrued rights: valuing pensions earned before 2004</h2>
       <Notice tone="danger">
         <strong>An actuary must review these figures.</strong>
         <p style={{ margin: '6px 0 0' }}>
@@ -145,7 +145,7 @@ export default function AccruedRights({ api }: { api: Api }) {
       </Notice>
       <div className="toolbar">
         <label>
-          Staff actor:{' '}
+          Officer:{' '}
           <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
         </label>
         <button disabled={busy} onClick={() => void loadRuns()}>
@@ -206,7 +206,7 @@ export default function AccruedRights({ api }: { api: Api }) {
                       </button>
                     )}
                     <button disabled={busy} onClick={() => void exportCsv(r.id)}>
-                      {pending === `csv-${r.id}` ? 'Exporting…' : 'CSV'}
+                      {pending === `csv-${r.id}` ? 'Downloading…' : 'Download'}
                     </button>
                   </span>
                 </td>
@@ -218,9 +218,7 @@ export default function AccruedRights({ api }: { api: Api }) {
       {runs.some(r => r.status === 'COMPUTED') && (
         <p>
           <small className="muted">
-            Review is dual-controlled: the reviewer must differ from the run's computer
-            (the button is disabled while the actor matches; the engine rejects a violation with
-            422 regardless).
+            A second officer must review each run. The officer who ran it cannot review it.
           </small>
         </p>
       )}
@@ -357,7 +355,7 @@ function NewRunForm({ busy, onCreate }: {
 
   return (
     <details className="panel">
-      <summary><strong>New valuation run</strong> (assumed-model parameters — actuary sign-off pending)</summary>
+      <summary><strong>New valuation</strong> (working figures until an actuary signs them off)</summary>
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         <input placeholder="Employer ID" value={employerId} onChange={e => setEmployerId(e.target.value)} />
         <input placeholder="Accrual rate (mille)" type="number" value={accrual} onChange={e => setAccrual(e.target.value)} style={{ width: 130 }} title="Per-mille accrual rate, e.g. 20 = 2%" />

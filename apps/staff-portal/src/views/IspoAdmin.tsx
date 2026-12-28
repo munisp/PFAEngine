@@ -57,15 +57,15 @@ export default function IspoAdmin({ api }: { api: Api }) {
 
   return (
     <section>
-      <h2>ISPO — standing payment orders</h2>
+      <h2>Standing payment orders</h2>
       <p className="muted">
-        Irrevocable Standing Payment Orders deduct pension contributions at source from employer
-        allocations. One ACTIVE instrument per employer; a new registration supersedes (revokes)
-        the prior. Waivers are dual-controlled — the waver must differ from the registrar.
+        An employer, such as a state government, signs a standing order so its staff's pension
+        contributions are taken at the source, before the money reaches the employer. Each employer has
+        one current order; a new one replaces the old. Excusing a missed deduction needs a second officer.
       </p>
       <div className="toolbar">
         <label>
-          Staff actor:{' '}
+          Officer:{' '}
           <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
         </label>
         <label>
@@ -73,7 +73,7 @@ export default function IspoAdmin({ api }: { api: Api }) {
           <input value={employerFilter} onChange={e => setEmployerFilter(e.target.value)} placeholder="(all employers)" />
         </label>
         <button className="primary" disabled={busy} onClick={() => void load()}>
-          {pending === 'load' ? 'Loading…' : 'Load register'}
+          {pending === 'load' ? 'Loading…' : 'Show orders'}
         </button>
       </div>
       {ok && <p className="ok" role="status">{ok}</p>}
@@ -81,7 +81,7 @@ export default function IspoAdmin({ api }: { api: Api }) {
 
       {loaded && (
         <>
-          <h3>Instrument register</h3>
+          <h3>Signed orders, one per employer</h3>
           {instruments.length === 0 ? (
             <Empty title="No instruments on record" hint="Register the employer's standing order below." />
           ) : (
@@ -159,7 +159,7 @@ function RegisterForm({ busy, pending, onRegister }: {
 
   return (
     <details className="panel">
-      <summary><strong>Register instrument</strong> (supersedes the employer's prior ACTIVE order)</summary>
+      <summary><strong>Add a signed order</strong> (replaces the employer's current one)</summary>
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         <input placeholder="Employer ID" value={employerId} onChange={e => setEmployerId(e.target.value)} />
         <input placeholder="Issuer ref (standing-order ref)" value={issuerRef} onChange={e => setIssuerRef(e.target.value)} style={{ width: 200 }} />
@@ -172,8 +172,8 @@ function RegisterForm({ busy, pending, onRegister }: {
         ) : (
           <input placeholder="Payroll schedule ref" value={scheduleRef} onChange={e => setScheduleRef(e.target.value)} style={{ width: 180 }} />
         )}
-        <input placeholder="Signed YYYY-MM-DD" value={signedOn} onChange={e => setSignedOn(e.target.value)} style={{ width: 150 }} />
-        <input placeholder="Effective YYYY-MM-DD" value={effectiveFrom} onChange={e => setEffectiveFrom(e.target.value)} style={{ width: 160 }} />
+        <input placeholder="Date signed (e.g. 2026-12-01)" value={signedOn} onChange={e => setSignedOn(e.target.value)} style={{ width: 150 }} />
+        <input placeholder="Starts on (e.g. 2027-01-01)" value={effectiveFrom} onChange={e => setEffectiveFrom(e.target.value)} style={{ width: 160 }} />
         <button className="primary" disabled={busy || !valid} onClick={submit}>
           {pending ? 'Registering…' : 'Register'}
         </button>
@@ -222,7 +222,7 @@ function WaiveForm({ busy, actor, api, instruments }: {
       } else if (err.code === 'CONFLICT') {
         setStatus({ kind: 'error', text: `Not waivable: ${err.detail} — only SHORTFALL or PARTIAL deductions can be waived.` });
       } else if (err.status === 404) {
-        setStatus({ kind: 'error', text: `Not found: ${err.detail} — check the instrument ID and YYYY-MM period.` });
+        setStatus({ kind: 'error', text: `Not found: ${err.detail} — check the order and the month.` });
       } else {
         setStatus({ kind: 'error', text: `${err.status ? `${err.status} ` : ''}${err.code ? `${err.code}: ` : ''}${err.detail}` });
       }
@@ -233,7 +233,7 @@ function WaiveForm({ busy, actor, api, instruments }: {
 
   return (
     <details className="panel">
-      <summary><strong>Waive deduction</strong> (dual control: waver ≠ registrar)</summary>
+      <summary><strong>Excuse a missed deduction</strong> (a second officer must do this)</summary>
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         <input
           placeholder="Instrument ID"
@@ -245,7 +245,7 @@ function WaiveForm({ busy, actor, api, instruments }: {
         <datalist id="ispo-instrument-ids">
           {instruments.map(i => <option key={i.id} value={i.id}>{i.employer_id}</option>)}
         </datalist>
-        <input placeholder="Period YYYY-MM" value={period} onChange={e => setPeriod(e.target.value)} style={{ width: 120 }} />
+        <input placeholder="Month (e.g. 2026-11)" value={period} onChange={e => setPeriod(e.target.value)} style={{ width: 120 }} />
         <input placeholder="Reason (required)" value={reason} onChange={e => setReason(e.target.value)} style={{ width: 260 }} />
         <button
           className="primary"

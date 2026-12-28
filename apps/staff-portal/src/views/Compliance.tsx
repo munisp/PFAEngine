@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api, naira } from '../api';
-import { Badge, Empty, ErrMsg, Loading, humanApiErr } from '../ui';
+import { Badge, Empty, ErrMsg, Loading, humanApiErr, plainLabel } from '../ui';
 
 // Compliance cockpit: regulatory filings (regfile lifecycle with late
 // penalties) + employer retirement-readiness index (readiness engine).
@@ -77,7 +77,7 @@ export default function Compliance({ api }: { api: Api }) {
           <tbody>
             {filings.map((f: any) => (
               <tr key={f.id} className={f.status === 'LATE' ? 'flag' : undefined}>
-                <td>{f.id}</td><td>{f.kind}</td><td>{f.period}</td>
+                <td>{f.id}</td><td>{plainLabel(f.kind)}</td><td>{f.period}</td>
                 <td><Badge label={f.status} /></td>
                 <td className="num">{f.penalty_kobo ? naira(f.penalty_kobo) : '—'}</td>
                 <td>{f.status === 'PENDING' || f.status === 'LATE'
@@ -96,13 +96,13 @@ export default function Compliance({ api }: { api: Api }) {
       <h3>Employer readiness index</h3>
       <div className="toolbar">
         <input placeholder="Employer ID" value={employerId} onChange={e => setEmployerId(e.target.value)} />
-        <input placeholder="On-time" value={onTime} onChange={e => setOnTime(e.target.value)} style={{ width: 80 }} inputMode="numeric" />
-        <input placeholder="Total" value={total} onChange={e => setTotal(e.target.value)} style={{ width: 70 }} inputMode="numeric" />
-        <input placeholder="Covered" value={covered} onChange={e => setCovered(e.target.value)} style={{ width: 80 }} inputMode="numeric" />
-        <input placeholder="Employees" value={employees} onChange={e => setEmployees(e.target.value)} style={{ width: 90 }} inputMode="numeric" />
-        <input placeholder="Avg bps" value={avgBps} onChange={e => setAvgBps(e.target.value)} style={{ width: 80 }} inputMode="numeric" />
+        <label className="muted" style={{ fontSize: 12 }}>Months paid on time <input placeholder="Months paid on time" aria-label="Months paid on time" value={onTime} onChange={e => setOnTime(e.target.value)} style={{ width: 80 }} inputMode="numeric" /></label>
+        <label className="muted" style={{ fontSize: 12 }}>Months due <input placeholder="Months due" aria-label="Months due" value={total} onChange={e => setTotal(e.target.value)} style={{ width: 70 }} inputMode="numeric" /></label>
+        <label className="muted" style={{ fontSize: 12 }}>Staff with cover <input placeholder="Staff with cover" aria-label="Staff with cover" value={covered} onChange={e => setCovered(e.target.value)} style={{ width: 80 }} inputMode="numeric" /></label>
+        <label className="muted" style={{ fontSize: 12 }}>All staff <input placeholder="All staff" aria-label="All staff" value={employees} onChange={e => setEmployees(e.target.value)} style={{ width: 90 }} inputMode="numeric" /></label>
+        <label className="muted" style={{ fontSize: 12 }}>Average contribution rate <input placeholder="Average contribution rate" aria-label="Average contribution rate" value={avgBps} onChange={e => setAvgBps(e.target.value)} style={{ width: 80 }} inputMode="numeric" /></label>
         <button className="primary" disabled={readinessBusy || !employerId.trim()} onClick={() => void readinessReport()}>
-          {readinessBusy ? 'Computing…' : 'Compute'}
+          {readinessBusy ? 'Working it out…' : 'Show readiness'}
         </button>
       </div>
       {readiness && (

@@ -63,7 +63,7 @@ const NAV_GROUPS: { title: string; items: { id: View; label: string }[] }[] = [
     { id: 'content', label: 'Content' },
   ] },
   { title: 'Insight', items: [
-    { id: 'analytics', label: 'Analytics' },
+    { id: 'analytics', label: 'Reports' },
   ] },
 ];
 const NAV = NAV_GROUPS.flatMap(g => g.items);

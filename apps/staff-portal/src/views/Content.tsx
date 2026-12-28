@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
 import type { Article, Disclosure } from '../api';
-import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr } from '../ui';
+import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr, plainLabel } from '../ui';
 
 // Content & disclosures — news CMS (draft → publish → archive) and the WORM
 // regulatory disclosures ledger (audited RSAs, company accounts, returns).
@@ -11,7 +11,7 @@ export default function Content({ api }: { api: Api }) {
     <section>
       <h2>Content &amp; disclosures</h2>
       <nav className="toolbar" aria-label="Content tabs">
-        <button onClick={() => setTab('news')} className={tab === 'news' ? 'primary' : undefined}>News CMS</button>
+        <button onClick={() => setTab('news')} className={tab === 'news' ? 'primary' : undefined}>News</button>
         <button onClick={() => setTab('disclosures')} className={tab === 'disclosures' ? 'primary' : undefined}>Disclosures</button>
       </nav>
       {tab === 'news' ? <NewsCMS api={api} /> : <Disclosures api={api} />}
@@ -54,7 +54,7 @@ function NewsCMS({ api }: { api: Api }) {
       <div className="toolbar">
         <input placeholder="Title" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} style={{ width: 280 }} />
         <select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })} aria-label="Category">
-          {CATEGORIES.map(c => <option key={c}>{c}</option>)}
+          {CATEGORIES.map(c => <option key={c} value={c}>{plainLabel(c)}</option>)}
         </select>
         <label><input type="checkbox" checked={form.pinned} onChange={e => setForm({ ...form, pinned: e.target.checked })} /> Pinned</label>
       </div>
@@ -83,7 +83,7 @@ function NewsCMS({ api }: { api: Api }) {
             <tbody>
               {drafts.map(a => (
                 <tr key={a.id}>
-                  <Td>{a.title}</Td><Td>{a.category}</Td><Td>{a.pinned ? '📌' : ''}</Td>
+                  <Td>{a.title}</Td><Td>{plainLabel(a.category)}</Td><Td>{a.pinned ? '📌' : ''}</Td>
                   <Td>{new Date(a.created_at).toLocaleDateString()}</Td>
                   <Td>
                     <button className="primary" disabled={busy !== ''} onClick={() => void act(`pub-${a.id}`, () => api.newsPublish(a.id))}>
@@ -102,7 +102,7 @@ function NewsCMS({ api }: { api: Api }) {
             <tbody>
               {feed.map(a => (
                 <tr key={a.id}>
-                  <Td>{a.title}</Td><Td>{a.category}</Td><Td>{a.pinned ? '📌' : ''}</Td>
+                  <Td>{a.title}</Td><Td>{plainLabel(a.category)}</Td><Td>{a.pinned ? '📌' : ''}</Td>
                   <Td>{a.published_at ? new Date(a.published_at).toLocaleDateString() : '—'}</Td>
                   <Td>
                     <button disabled={busy !== ''} onClick={() => void act(`arch-${a.id}`, () => api.newsArchive(a.id))}>
@@ -157,7 +157,7 @@ function Disclosures({ api }: { api: Api }) {
       </Notice>
       <div className="toolbar">
         <select value={form.kind} onChange={e => setForm({ ...form, kind: e.target.value })} aria-label="Disclosure kind">
-          {KINDS.map(k => <option key={k}>{k}</option>)}
+          {KINDS.map(k => <option key={k} value={k}>{plainLabel(k)}</option>)}
         </select>
         <input placeholder="Title" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} style={{ width: 220 }} />
         <input placeholder='Period (e.g. "2025" or "2025-Q3")' value={form.period} onChange={e => setForm({ ...form, period: e.target.value })} style={{ width: 180 }} />
