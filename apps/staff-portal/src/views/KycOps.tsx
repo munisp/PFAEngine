@@ -67,20 +67,9 @@ function EkycTab({ api }: { api: Api }) {
     <>
       {health && (
         <Notice tone={health.ok ? 'ok' : 'warn'}>
-          {health.ok ? (
-            <>
-              AI sidecar online
-              {health.models_present && (
-                <span style={{ marginLeft: 8 }}>
-                  {Object.entries(health.models_present).map(([m, present]) => (
-                    <Badge key={m} label={present ? m : `${m} (missing)`} tone={present ? 'ok' : 'err'} />
-                  ))}
-                </span>
-              )}
-            </>
-          ) : (
-            <>Sidecar offline — sessions route to manual review{health.error ? ` (${health.error})` : ''}</>
-          )}
+          {health.ok
+            ? <>Automatic document and face checks are running.</>
+            : <>Automatic document and face checks are off, so every new session goes to a person for review.</>}
         </Notice>
       )}
 

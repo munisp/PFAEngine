@@ -2342,8 +2342,17 @@ func (d *deps) uploadContributions(w http.ResponseWriter, r *http.Request) {
 	// Tranche 20: new recon breaks auto-open OPERATIONS-queue cases so
 	// unmatched contributions get SLA-tracked investigation, not just a
 	// passive exception list.
+	// Only this run's exceptions: walking every tenant exception re-opened a
+	// duplicate case for each older break on every upload (NoDedup).
 	if res.ExceptionCnt > 0 && d.cases != nil {
+		raised := make(map[string]bool, len(res.ExceptionIDs))
+		for _, id := range res.ExceptionIDs {
+			raised[id] = true
+		}
 		for _, ex := range d.recon.Exceptions(tenant) {
+			if !raised[ex.ID] {
+				continue
+			}
 			diff := int64(ex.Expected) - int64(ex.Received)
 			if diff < 0 {
 				diff = -diff

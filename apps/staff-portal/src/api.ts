@@ -501,7 +501,7 @@ export interface ComplaintRow {
 // ---- Tranche 21 interfaces ----
 export interface StaffDoc {
   id: string; member_id: string; kind: string; filename: string; mime: string;
-  size: number; ref: string; sha256: string; status: string; submitted_at: string;
+  size_bytes: number; ref: string; sha256: string; status: string; uploaded_at: string;
 }
 export interface Article {
   id: string; title: string; body: string; category: string; status: string;

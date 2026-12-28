@@ -64,8 +64,8 @@ export default function DocReview({ api }: { api: Api }) {
                   <Td>{d.member_id}</Td>
                   <Td><Badge label={d.kind} tone="info" /></Td>
                   <Td>{d.filename}</Td>
-                  <Td num>{(d.size / 1024).toFixed(1)} KB</Td>
-                  <Td>{new Date(d.submitted_at).toLocaleString()}</Td>
+                  <Td num>{(d.size_bytes / 1024).toFixed(1)} KB</Td>
+                  <Td>{new Date(d.uploaded_at).toLocaleString()}</Td>
                 </tr>
               ))}
             </tbody>
@@ -77,10 +77,10 @@ export default function DocReview({ api }: { api: Api }) {
                 <button className="ghost" onClick={() => setSel(null)} aria-label="Close detail">×</button>
               </div>
               <p className="muted">
-                {sel.id} · {sel.kind} · {sel.mime} · {(sel.size / 1024).toFixed(1)} KB
+                {sel.id} · {sel.kind} · {sel.mime} · {(sel.size_bytes / 1024).toFixed(1)} KB
               </p>
               <p className="muted">Member: {sel.member_id}</p>
-              <p className="muted">Submitted: {new Date(sel.submitted_at).toLocaleString()}</p>
+              <p className="muted">Submitted: {new Date(sel.uploaded_at).toLocaleString()}</p>
               <p className="muted">
                 Ref: <a href={sel.ref} target="_blank" rel="noreferrer">{sel.ref}</a>
               </p>

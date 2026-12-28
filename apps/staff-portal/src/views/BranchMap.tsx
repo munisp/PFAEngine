@@ -117,8 +117,8 @@ export default function BranchMap({ api }: { api: Api }) {
       <h2>Branch map &amp; coverage</h2>
       <p className="muted">
         {webgl
-          ? 'Interactive map (MapLibre GL + OpenStreetMap tiles). Click anywhere to find the nearest branches.'
-          : 'WebGL unavailable — showing the schematic fallback map. Click anywhere to find the nearest branches.'}
+          ? 'Click anywhere on the map to find the nearest branches.'
+          : 'Showing a simple map on this device. Click anywhere to find the nearest branches.'}
       </p>
       <ErrMsg msg={err} />
 
