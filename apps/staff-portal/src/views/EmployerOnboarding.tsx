@@ -42,9 +42,9 @@ export default function EmployerOnboarding({ api }: { api: Api }) {
     setBusy('register'); setMsg(''); setOk('');
     try {
       const r = await api.registerEmployer({ ...form, name: form.name.trim(), rc_number: form.rc_number.trim(), contact: form.contact.trim() });
-      setOk(`${r.employer.name} registered. Complete the checks below; a second officer then approves it.`);
       setForm({ name: '', rc_number: '', contact: '', remittance_terms: form.remittance_terms });
       await load(); await open(r.employer.id);
+      setOk(`${r.employer.name} registered. Complete the checks below; a second officer then approves it.`);
     } catch (err) { setMsg(humanApiErr(err)); } finally { setBusy(''); }
   }
 
