@@ -9,7 +9,8 @@ export interface ReconException {
   raised_at: string; resolved_at?: string; resolution?: string;
   resolved_by?: string; ledger_entries?: string[];
 }
-export interface Claim { id: string; rsa_id: string; type: string; amount_kobo: number; state: string; submitted_by: string }
+export interface Claim { id: string; rsa_id: string; type: string; amount_kobo: number; state: string; submitted_by: string; submitted_at?: string; decided_by?: string; decision_reason?: string }
+export interface EmployerRow { id: string; name: string; rc_number: string; compliance_state: string; registered_at: string }
 export interface Transfer { id: string; rsa_id: string; direction: string; value_kobo: number; state: string; quarter: string }
 
 export class Api {
@@ -62,6 +63,12 @@ export class Api {
     return this.req<{ id: string; resolution: string; resolved_by: string; ledger_entries?: string[] }>(
       'POST', `/api/v1/recon/exceptions/${id}/resolve`, { resolution });
   }
+  claims() {
+    return this.req<{ claims: Claim[] }>('GET', '/api/v1/claims');
+  }
+  employers() {
+    return this.req<{ employers: EmployerRow[] }>('GET', '/api/v1/employers');
+  }
   decideClaim(id: string, approver: string, approve: boolean, reason: string) {
     return this.req<Claim>('POST', `/api/v1/claims/${id}/decision`, { approver, approve, reason });
   }
@@ -97,7 +104,7 @@ export class Api {
     return this.req('POST', '/api/v1/fraud/resolve', { case_id: caseId, status });
   }
   agentsLeaderboard() {
-    return this.req<{ leaderboard: Record<string, number> }>('GET', '/api/v1/agents/leaderboard');
+    return this.req<{ leaderboard: Record<string, number>; names?: Record<string, string> }>('GET', '/api/v1/agents/leaderboard');
   }
   regfileList() {
     return this.req<{ filings: any[] }>('GET', '/api/v1/regfile/filings');

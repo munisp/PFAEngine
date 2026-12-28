@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import type { Api, GroupLifeCoverage, GroupLifePolicy, GroupLifeRegisterInput, PCCApplication, PenaltySettleResult } from '../api';
+import { useEffect, useState } from 'react';
+import type { Api, EmployerRow, GroupLifeCoverage, GroupLifePolicy, GroupLifeRegisterInput, PCCApplication, PenaltySettleResult } from '../api';
 import { naira } from '../api';
 import { Badge, Empty, ErrMsg, parseApiErr } from '../ui';
 
@@ -9,13 +9,19 @@ import { Badge, Empty, ErrMsg, parseApiErr } from '../ui';
 // the pack.pdf download) and the PRA 2014 s.4(5) group-life register
 // (current + history, register, staff verify, statutory 3x coverage
 // check). The employer-portal derives the staff identity from the
-// X-Actor header, so the actor is an explicit input here.
+// X-Actor header, which the gateway sets from the signed-in officer.
 // Default period year for a new application (hoisted: stable across renders).
 const defaultPeriodYear = new Date().getFullYear().toString();
 
 export default function EmployerCompliance({ api }: { api: Api }) {
   const [employerId, setEmployerId] = useState('');
-  const [actor, setActor] = useState('staff-1');
+  // The gateway replaces X-Actor with the signed-in officer, so no
+  // actor is typed here.
+  const actor = '';
+  const [employers, setEmployers] = useState<EmployerRow[]>();
+  useEffect(() => {
+    api.employers().then(r => setEmployers(r.employers ?? [])).catch(() => setEmployers([]));
+  }, [api]);
   const [apps, setApps] = useState<PCCApplication[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState<PCCApplication>();
@@ -98,12 +104,13 @@ export default function EmployerCompliance({ api }: { api: Api }) {
       </p>
       <div className="toolbar">
         <label>
-          Employer ID:{' '}
-          <input value={employerId} onChange={e => setEmployerId(e.target.value)} placeholder="emp-1" />
-        </label>
-        <label>
-          Staff actor:{' '}
-          <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
+          Employer:{' '}
+          <select value={employerId} onChange={e => setEmployerId(e.target.value)}>
+            <option value="">{employers === undefined ? 'Loading employers…' : employers.length ? 'Choose an employer' : 'No employers registered'}</option>
+            {(employers ?? []).map(e => (
+              <option key={e.id} value={e.id}>{e.name}{e.rc_number ? ` (RC ${e.rc_number})` : ''}</option>
+            ))}
+          </select>
         </label>
         <button className="primary" disabled={busy || !employerId.trim()} onClick={() => void loadAll()}>
           {pending === 'load' ? 'Loading…' : 'Load'}

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -205,6 +206,27 @@ func main() {
 		appx.JSON(w, 200, c)
 	})
 
+	// Staff picker: the tenant's registered employers, newest first. The
+	// role header is set by the api-gateway only from a verified token
+	// (client-sent copies are stripped at the edge).
+	mux.HandleFunc("GET /v1/employers", func(w http.ResponseWriter, r *http.Request) {
+		if !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+			return
+		}
+		tenant := appx.TenantOf(r)
+		mu.Lock()
+		out := make([]Employer, 0, len(employers))
+		for _, e := range employers {
+			if e.TenantID == tenant {
+				out = append(out, *e)
+			}
+		}
+		mu.Unlock()
+		sort.Slice(out, func(i, j int) bool { return out[i].RegisteredAt.After(out[j].RegisteredAt) })
+		appx.JSON(w, 200, map[string]any{"employers": out})
+	})
+
 	mux.HandleFunc("GET /v1/employers/{id}/compliance", func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		e, ok := employers[appx.Path(r, "id")]
@@ -351,3 +373,14 @@ func itoa(i int) string {
 type errS string
 
 func (e errS) Error() string { return string(e) }
+
+// staffRoleHeader reports whether the gateway-set role list names a staff role.
+func staffRoleHeader(h string) bool {
+	for _, r := range strings.Split(h, ",") {
+		switch strings.TrimSpace(r) {
+		case "TENANT_ADMIN", "OPS", "COMPLIANCE", "AUDITOR", "ADMIN", "STAFF":
+			return true
+		}
+	}
+	return false
+}
