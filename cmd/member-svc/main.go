@@ -861,6 +861,15 @@ func main() {
 					log.Printf("member-svc: ledger account restore %s: %v", a.ID, err)
 				}
 			}
+			// Replay the durable journal too: balances, statements and projections
+			// read the in-memory projection, which started empty on every restart
+			// (every member balance showed ₦0 although ledger_posting held it).
+			n, err := d.ledger.Restore(context.Background(), t)
+			if err != nil {
+				log.Printf("member-svc: ledger journal restore %s: %v", t, err)
+				continue
+			}
+			log.Printf("member-svc: ledger journal restored for %s: %d entries", t, n)
 		}
 	} else {
 		log.Printf("member-svc: DATABASE_URL unset — ledger is in-memory only (state evaporates on restart)")
