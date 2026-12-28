@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
 import type { EkycHealth, EkycSession, KybBiz, KybInput } from '../api';
-import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr } from '../ui';
+import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr, plainLabel } from '../ui';
 
 // KYC / KYB ops — eKYC session monitoring with AI-sidecar health banner and
 // manual-review overrides, plus KYB business verification submission, screening
@@ -10,7 +10,7 @@ export default function KycOps({ api }: { api: Api }) {
   const [tab, setTab] = useState<'ekyc' | 'kyb'>('ekyc');
   return (
     <section>
-      <h2>KYC / KYB ops</h2>
+      <h2>Identity checks</h2>
       <nav className="toolbar" aria-label="KYC ops tabs">
         <button onClick={() => setTab('ekyc')} className={tab === 'ekyc' ? 'primary' : undefined}>eKYC sessions</button>
         <button onClick={() => setTab('kyb')} className={tab === 'kyb' ? 'primary' : undefined}>KYB businesses</button>
@@ -77,7 +77,7 @@ function EkycTab({ api }: { api: Api }) {
         <button onClick={() => setFilter('')} className={filter === '' ? 'primary' : undefined}>All</button>
         {EKYC_FILTERS.map(f => (
           <button key={f} onClick={() => setFilter(filter === f ? '' : f)}
-            className={filter === f ? 'primary' : undefined}>{f}</button>
+            className={filter === f ? 'primary' : undefined}>{plainLabel(f)}</button>
         ))}
       </div>
       <ErrMsg msg={err} />

@@ -5,14 +5,14 @@ import { Empty, ErrMsg, Loading, humanApiErr } from '../ui';
 // Agent network oversight: accreditation status, enrolment counts,
 // commission leaderboard (agents engine).
 export default function Agents({ api }: { api: Api }) {
-  const [board, setBoard] = useState<{ agent: string; count: number }[]>([]);
+  const [board, setBoard] = useState<{ agent: string; name: string; count: number }[]>([]);
   const [msg, setMsg] = useState('');
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(() => {
     setLoading(true); setMsg('');
     api.agentsLeaderboard().then(r => {
-      const rows = Object.entries(r.leaderboard ?? {}).map(([agent, count]) => ({ agent, count }));
+      const rows = Object.entries(r.leaderboard ?? {}).map(([agent, count]) => ({ agent, name: r.names?.[agent] || agent, count }));
       rows.sort((a, b) => b.count - a.count);
       setBoard(rows);
     }).catch(e => setMsg(humanApiErr(e)))
@@ -38,7 +38,7 @@ export default function Agents({ api }: { api: Api }) {
             {board.map((a, i) => (
               <tr key={a.agent}>
                 <td>{i + 1}</td>
-                <td>{a.agent}</td>
+                <td>{a.name}</td>
                 <td className="num">{a.count}</td>
               </tr>
             ))}

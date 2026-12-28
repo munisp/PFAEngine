@@ -148,7 +148,10 @@ func (d *deps) agentsCommission(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) agentsLeaderboard(w http.ResponseWriter, r *http.Request) {
-	httpsrv.WriteJSON(w, 200, map[string]any{"leaderboard": d.agents.Leaderboard(httpsrv.TenantOf(r))})
+	httpsrv.WriteJSON(w, 200, map[string]any{
+		"leaderboard": d.agents.Leaderboard(httpsrv.TenantOf(r)),
+		"names":       d.agents.Names(httpsrv.TenantOf(r)),
+	})
 }
 
 // ---- 13. embedded --------------------------------------------------------------

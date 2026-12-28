@@ -76,9 +76,57 @@ export function statusTone(status: string): Tone {
   return TONES[status.toUpperCase()] ?? 'muted';
 }
 
+// Codes whose plain wording is not just the code spelled out.
+const PLAIN: Record<string, string> = {
+  DOC_ANALYSIS: 'Checking document',
+  DOCUMENT_CAPTURE: 'Waiting for document',
+  IDENTITY_CHECK: 'Checking identity',
+  MANUAL_REVIEW: 'Needs a person',
+  AUTO_APPROVE: 'Approved automatically',
+  REJECT: 'Rejected',
+  NO_DOCUMENT_IMAGE: 'No document photo',
+  DUPLICATE_IDENTITY: 'Same ID as another member',
+  NIN_MISMATCH: 'NIN details differ',
+  BVN_MISMATCH: 'BVN details differ',
+  FACE_MISMATCH: 'Face does not match',
+  LOW_LIVENESS: 'Live-person check failed',
+  KYB: 'Business check',
+  KYC: 'Identity check',
+  ESCALATED: 'Passed to a senior officer',
+  ACKED: 'Acknowledged',
+  RECON_BREAK: 'Payment mismatch',
+  HIGH_VALUE: 'High balance',
+  MICRO_PENSION: 'Micro pension',
+  PRE_RETIREMENT: 'Close to retirement',
+  NEW_MEMBER: 'New member',
+  AT_RISK: 'At risk of leaving',
+  WHATSAPP: 'WhatsApp',
+  SMS: 'SMS',
+  USSD: 'USSD',
+  EMAIL: 'E-mail',
+  IN_APP: 'In the app',
+  PENCOM: 'PenCom',
+  PCC: 'PCC',
+  RSA: 'RSA',
+  NIN: 'NIN',
+  BVN: 'BVN',
+};
+
+/** plainLabel turns a raw code (IDENTITY_CHECK, no_document_image) into
+ * words a pension officer reads; ordinary text is left alone. */
+export function plainLabel(raw: string): string {
+  if (!raw) return raw;
+  const key = raw.toUpperCase();
+  if (PLAIN[key]) return PLAIN[key];
+  // Only rewrite things that look like codes: one token, caps or snake_case.
+  if (!/^[A-Za-z0-9]+(_[A-Za-z0-9]+)*$/.test(raw) || (raw !== key && !raw.includes('_'))) return raw;
+  const words = raw.replace(/_/g, ' ').toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
 /** Badge: the one status pill. Unknown statuses fall back to muted. */
 export function Badge({ label, tone }: { label: string; tone?: Tone }) {
-  return <span className={`badge badge-${tone ?? statusTone(label)}`}>{label || '—'}</span>;
+  return <span className={`badge badge-${tone ?? statusTone(label)}`}>{plainLabel(label) || '—'}</span>;
 }
 
 /** Bool: a YES/NO badge for evidence-pack facts (CLEAR/VALID etc.). */

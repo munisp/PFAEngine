@@ -32,7 +32,7 @@ const NAV_GROUPS: { title: string; items: { id: View; label: string }[] }[] = [
   { title: 'Members', items: [
     { id: 'cases', label: 'Cases' },
     { id: 'crm', label: 'CRM' },
-    { id: 'kycops', label: 'Identity checks (KYC/KYB)' },
+    { id: 'kycops', label: 'Identity checks' },
     { id: 'verification', label: 'Verification' },
     { id: 'docreview', label: 'Documents' },
   ] },

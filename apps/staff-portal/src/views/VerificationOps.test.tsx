@@ -45,8 +45,8 @@ describe('VerificationOps view', () => {
     expect(screen.getByText('open ekyc session')).toBeTruthy();
     expect(screen.getByText('flag device review')).toBeTruthy();
     // State badges (the filter buttons share the same labels, hence all-by).
-    expect(screen.getAllByText('OPEN').length).toBeGreaterThan(1);
-    expect(screen.getAllByText('ACKED').length).toBeGreaterThan(1);
+    expect(screen.getAllByText('Open').length).toBeGreaterThan(1);
+    expect(screen.getAllByText('Acknowledged').length).toBeGreaterThan(1);
     expect(screen.getByText('2h')).toBeTruthy();
     expect(screen.getByText('1d')).toBeTruthy();
     // Acked rows show who acknowledged them.
@@ -57,7 +57,7 @@ describe('VerificationOps view', () => {
     const api = fakeApi();
     render(<VerificationOps api={api} />);
     await waitFor(() => expect(screen.getByText('mem-1')).toBeTruthy());
-    fireEvent.click(screen.getByRole('button', { name: 'OPEN' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
     await waitFor(() => expect(api.verificationTriggers).toHaveBeenCalledWith('OPEN'));
   });
 
@@ -86,7 +86,7 @@ describe('VerificationOps view', () => {
     fireEvent.click(screen.getByText('mem-1'));
 
     await waitFor(() => expect(screen.getByLabelText(/Verification summary for mem-1/)).toBeTruthy());
-    await waitFor(() => expect(screen.getByText('AUTO_APPROVE')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Approved automatically')).toBeTruthy());
     expect(screen.getByText('Ada Ltd')).toBeTruthy();
     // Liveness pairing requirement is visible with the humanised action.
     expect(screen.getByText(/Required before: withdrawal/)).toBeTruthy();

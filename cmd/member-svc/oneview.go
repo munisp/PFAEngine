@@ -49,7 +49,7 @@ var standardFundNames = map[string]string{
 
 func fundName(fundID string) string {
 	if fundID == "" {
-		return "UNASSIGNED" // person has no RSA opened yet
+		return "Account not opened yet" // person has no RSA opened yet
 	}
 	if n, ok := standardFundNames[fundID]; ok {
 		return n

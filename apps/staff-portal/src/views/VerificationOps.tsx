@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
 import type { VerificationStatus, VerificationTrigger } from '../api';
-import { Badge, Empty, ErrMsg, Loading, Td, Th, humanApiErr } from '../ui';
+import { Badge, Empty, ErrMsg, Loading, Td, Th, humanApiErr, plainLabel } from '../ui';
 
 // Verification ops — the Wave 30 event-trigger queue. Officers see every
 // open verification ask (re-verification due, new-device review, …), filter
@@ -56,7 +56,7 @@ export default function VerificationOps({ api }: { api: Api }) {
         <button onClick={() => setFilter('')} className={filter === '' ? 'primary' : undefined}>All</button>
         {STATE_FILTERS.map(f => (
           <button key={f} onClick={() => setFilter(filter === f ? '' : f)}
-            className={filter === f ? 'primary' : undefined}>{f}</button>
+            className={filter === f ? 'primary' : undefined}>{plainLabel(f)}</button>
         ))}
       </div>
       <ErrMsg msg={err} />

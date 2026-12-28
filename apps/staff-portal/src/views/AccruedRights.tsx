@@ -136,13 +136,11 @@ export default function AccruedRights({ api }: { api: Api }) {
     <section>
       <h2>Accrued rights — actuarial valuation</h2>
       <Notice tone="danger">
-        <strong>ACTUARIAL REVIEW REQUIRED — ASSUMED-MODEL.</strong>
+        <strong>An actuary must review these figures.</strong>
         <p style={{ margin: '6px 0 0' }}>
-          Every valuation below is computed from per-run assumed parameters with deterministic
-          factor math. These figures are bond-documentation inputs <em>pending actuary sign-off</em> —
-          they are not actuarial advice and must not be published externally. The backend flags
-          every response with <code>actuarial_review_required=true</code>; only a dual-controlled
-          SUBMITTED run feeds the funded-ratio liability.
+          Each valuation uses the assumptions entered for that run. Treat the figures as working
+          numbers for the bond documents until an actuary signs them off, and do not publish them.
+          Only a run that two officers have reviewed and submitted counts towards the funded ratio.
         </p>
       </Notice>
       <div className="toolbar">
