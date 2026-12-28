@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"encoding/json"
@@ -622,5 +623,28 @@ func main() {
 		log.Printf("analytics-svc: DATABASE_URL unset — serving 503 ANALYTICS_NOT_READY")
 	}
 
-	appx.Serve("analytics-svc", appx.Env("PORT", "8097"), routes(q))
+	appx.Serve("analytics-svc", appx.Env("PORT", "8097"), staffOnly(routes(q)))
+}
+
+// staffOnly limits the analytics marts to staff. The role header is set
+// by the api-gateway only from a verified session token (client-sent
+// copies are stripped at the edge); health checks stay open.
+func staffOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/analytics") && !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errors.New("authenticated staff identity required"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func staffRoleHeader(h string) bool {
+	for _, role := range strings.Split(h, ",") {
+		switch strings.TrimSpace(role) {
+		case "TENANT_ADMIN", "OPS", "COMPLIANCE", "AUDITOR", "ADMIN", "STAFF":
+			return true
+		}
+	}
+	return false
 }

@@ -64,6 +64,10 @@ paths:
       tags: [Onboarding & KYC]
       responses: { '200': { description: Consents } }
   /v1/employers:
+    get:
+      summary: Staff list of the tenant's registered employers, newest first
+      tags: [Contributions & Employers]
+      responses: { '200': { description: "{employers: Employer[]}" }, '403': { description: STAFF_REQUIRED } }
     post:
       summary: Register employer (RC number, contacts, remittance terms)
       tags: [Contributions & Employers]
@@ -291,7 +295,31 @@ paths:
         '403': { description: Staff role required }
         '502': { description: OpenSearch round-trip failed mid-pass (chain unaffected) }
         '503': { description: OPENSEARCH_UNCONFIGURED — OPENSEARCH_URL unset/unreachable; the durable chain stays authoritative (fail-soft) }
+  /v1/analytics/overview:
+    get:
+      summary: Headline figures from the analytics marts (staff only; 503 ANALYTICS_NOT_READY before the first pipeline run)
+      tags: [Statements & Reporting]
+      responses: { '200': { description: Overview }, '403': { description: STAFF_REQUIRED }, '503': { description: ANALYTICS_NOT_READY } }
+  /v1/analytics/timeseries:
+    get:
+      summary: One metric over time (metric=member_growth | contribution_monthly)
+      tags: [Statements & Reporting]
+      responses: { '200': { description: "{points: [...]}" }, '403': { description: STAFF_REQUIRED }, '503': { description: ANALYTICS_NOT_READY } }
+  /v1/analytics/employers/health:
+    get:
+      summary: Employer remittance health
+      tags: [Statements & Reporting]
+      responses: { '200': { description: "{employers: [...]}" }, '403': { description: STAFF_REQUIRED }, '503': { description: ANALYTICS_NOT_READY } }
+  /v1/analytics/funds/aum:
+    get:
+      summary: Assets under management per fund
+      tags: [Statements & Reporting]
+      responses: { '200': { description: "{funds: [...]}" }, '403': { description: STAFF_REQUIRED }, '503': { description: ANALYTICS_NOT_READY } }
   /v1/claims:
+    get:
+      summary: Staff work queue of the tenant's claims, newest first
+      tags: [Benefits & Transfers]
+      responses: { '200': { description: "{claims: Claim[]}" }, '403': { description: STAFF_REQUIRED } }
     post:
       summary: Benefit application (lump sum, programmed withdrawal, annuity handoff, invalidity, death)
       tags: [Benefits & Transfers]

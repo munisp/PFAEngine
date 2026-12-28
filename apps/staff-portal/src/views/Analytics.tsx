@@ -12,8 +12,9 @@ import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr } from '../u
 // service answers 503 ANALYTICS_NOT_READY and this view shows setup
 // guidance instead of invented numbers.
 
-const ANALYTICS_BASE: string =
-  (import.meta as any).env?.VITE_ANALYTICS_BASE ?? 'http://localhost:8097';
+// Served through the api-gateway (/api/v1/analytics -> analytics-svc)
+// with the officer's session, like every other staff call.
+
 
 interface FunnelStage { stage: string; sessions: number }
 interface Overview {
@@ -38,9 +39,9 @@ interface FundAUM {
 
 class NotReadyError extends Error {}
 
-async function afetch<T>(tenantId: string, path: string): Promise<T> {
-  const res = await fetch(ANALYTICS_BASE + path, {
-    headers: { 'X-Tenant-ID': tenantId },
+async function afetch<T>(api: Api, path: string): Promise<T> {
+  const res = await fetch(api.base + '/api' + path, {
+    headers: { 'X-Tenant-ID': api.tenantId, ...(api.token ? { Authorization: `Bearer ${api.token}` } : {}) },
   });
   if (res.status === 503) throw new NotReadyError('ANALYTICS_NOT_READY');
   if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
@@ -58,7 +59,7 @@ export default function Analytics({ api }: { api: Api }) {
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
-    const t = api.tenantId;
+    const t = api;
     setLoading(true);
     try {
       setOverview(await afetch<Overview>(t, '/v1/analytics/overview'));
