@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api, naira } from '../api';
-import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr } from '../ui';
+import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr, plainLabel } from '../ui';
 
 // Analytics & lakehouse view — read-only dashboards over the lakehouse gold
 // models served by analytics-svc (:8097). Deliberately self-contained: it
@@ -95,29 +95,29 @@ export default function Analytics({ api }: { api: Api }) {
     <section>
       <h2>Reports</h2>
       <ErrMsg msg={err} />
-      {loading && <Loading rows={6} label="Loading analytics…" />}
+      {loading && <Loading rows={6} label="Loading reports…" />}
 
       {!loading && overview && (
         <>
           <div className="stat-grid">
-            <Stat label="Total AUM" value={naira(overview.aum_kobo)} sub={`as of ${overview.aum_as_of || '—'}`} />
+            {overview.aum_kobo > 0 && <Stat label="Money managed" value={naira(overview.aum_kobo)} sub={`as of ${overview.aum_as_of || '—'}`} />}
             <Stat label="Members" value={String(overview.total_members)}
               sub={`${overview.total_active_members} active · as of ${overview.members_as_of || '—'}`} />
-            <Stat label="Contributions (last month)" value={naira(overview.last_month_gross_kobo)}
-              sub={`${overview.last_contribution_month || '—'} · prior ${naira(overview.prev_month_gross_kobo)}`} />
-            <Stat label="Case SLA compliance" value={pct(overview.case_sla_compliance_bps)}
+            {overview.last_month_gross_kobo > 0 && <Stat label="Contributions (last month)" value={naira(overview.last_month_gross_kobo)}
+              sub={`${overview.last_contribution_month || '—'} · month before ${naira(overview.prev_month_gross_kobo)}`} />}
+            <Stat label="Cases handled on time" value={pct(overview.case_sla_compliance_bps)}
               sub={`month ${overview.case_sla_month || '—'}`} />
           </div>
 
-          <h3>Member growth (cumulative)</h3>
-          {growth.length > 1
-            ? <Line points={growth.map(p => ({ x: p.label, y: p.value2 ?? 0 }))} />
-            : <Empty title="No growth series yet." />}
+          {growth.length > 1 && (<>
+            <h3>Members over time</h3>
+            <Line points={growth.map(p => ({ x: p.label, y: p.value2 ?? 0 }))} />
+          </>)}
 
-          <h3>Contribution velocity (monthly gross)</h3>
-          {contrib.length > 0
-            ? <Bars points={contrib.map(p => ({ x: p.label.slice(0, 7), y: p.value }))} money />
-            : <Empty title="No contribution data." />}
+          {contrib.length > 0 && (<>
+            <h3>Contributions each month</h3>
+            <Bars points={contrib.map(p => ({ x: p.label.slice(0, 7), y: p.value }))} money />
+          </>)}
 
           <h3>How far members get with identity checks</h3>
           <Funnel stages={overview.kyc_funnel} />
@@ -126,10 +126,10 @@ export default function Analytics({ api }: { api: Api }) {
 
       {!loading && (
         <>
-          <h3>Money in each fund</h3>
+          {funds.length > 0 && (<h3>Money in each fund</h3>)}
           {funds.length > 0 ? (
             <table className="table">
-              <thead><tr><Th>Fund</Th><Th>As of</Th><Th num>NAV</Th><Th num>Units</Th><Th num>AUM</Th></tr></thead>
+              <thead><tr><Th>Fund</Th><Th>As of</Th><Th num>Unit price</Th><Th num>Units</Th><Th num>Money in the fund</Th></tr></thead>
               <tbody>
                 {funds.map(f => (
                   <tr key={f.fund_id}>
@@ -141,9 +141,9 @@ export default function Analytics({ api }: { api: Api }) {
                 ))}
               </tbody>
             </table>
-          ) : <Empty title="No fund AUM data." />}
+          ) : null}
 
-          <h3>Employer remittance health</h3>
+          {employers.length > 0 && (<h3>How well employers pay</h3>)}
           {employers.length > 0 ? (
             <table className="table">
               <thead><tr>
@@ -163,12 +163,25 @@ export default function Analytics({ api }: { api: Api }) {
                 ))}
               </tbody>
             </table>
-          ) : <Empty title="No employer data." />}
+          ) : null}
+
+          {(growth.length <= 1 || contrib.length === 0 || funds.length === 0 || employers.length === 0) && (
+            <p className="muted">
+              Charts for contributions, fund balances and employer payments appear here once those
+              figures are included in the nightly reports.
+            </p>
+          )}
         </>
       )}
     </section>
   );
 }
+
+const FUNNEL_LABEL: Record<string, string> = {
+  started: 'Started', identity_verified: 'NIN confirmed', biometric_passed: 'Selfie taken',
+  decided: 'Decided', auto_approved: 'Approved automatically', manual_review: 'Sent to a person',
+  rejected: 'Rejected', approved: 'Approved',
+};
 
 const pct = (bps: number) => `${(bps / 100).toFixed(1)}%`;
 
@@ -228,13 +241,13 @@ function Bars({ points, money }: { points: { x: string; y: number }[]; money?: b
 }
 
 function Funnel({ stages }: { stages: FunnelStage[] }) {
-  if (!stages.length) return <Empty title="No KYC sessions yet." />;
+  if (!stages.length) return <Empty title="No identity checks yet." />;
   const max = Math.max(...stages.map(s => s.sessions), 1);
   return (
     <div style={{ marginBottom: 16 }}>
       {stages.map(s => (
         <div key={s.stage} style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
-          <span style={{ width: 150, fontSize: 12, textAlign: 'right' }}>{s.stage}</span>
+          <span style={{ width: 170, fontSize: 12, textAlign: 'right' }}>{FUNNEL_LABEL[s.stage] ?? plainLabel(s.stage)}</span>
           <div style={{ background: 'var(--info)', height: 16, width: `${(s.sessions / max) * 60}%`, borderRadius: 3, minWidth: 2 }} />
           <span style={{ fontSize: 12 }}>{s.sessions.toLocaleString()}</span>
         </div>
