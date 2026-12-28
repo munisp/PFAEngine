@@ -5,6 +5,8 @@ export interface Session {
   name: string;
   phone: string;
   tenantId: string;
+  /** Bearer token from identity-svc POST /v1/login (8-hour lifetime). */
+  token?: string;
 }
 
 const SESSION_KEY = 'pfa.session';
@@ -12,7 +14,11 @@ const SESSION_KEY = 'pfa.session';
 export function loadSession(): Session | null {
   try {
     const raw = localStorage.getItem(SESSION_KEY);
-    return raw ? (JSON.parse(raw) as Session) : null;
+    if (!raw) return null;
+    const s = JSON.parse(raw) as Session;
+    // Sessions saved before member sign-in existed carry no token: treat
+    // them as signed out rather than failing every request.
+    return s.token ? s : null;
   } catch {
     return null;
   }

@@ -64,21 +64,35 @@ export default function App() {
     localStorage.setItem(LOCALE_KEY, locale)
   }, [locale])
 
-  const api = useMemo(() => new Api('', session?.tenantId ?? 'demo-pfa'), [session?.tenantId])
+  const api = useMemo(() => new Api('', session?.tenantId ?? 'demo-pfa', session?.token), [session?.tenantId, session?.token])
 
   function onSession(next: Session): void {
     saveSession(next)
     setSession(next)
+    setNotice('')
     window.history.replaceState({ view: 'dashboard' }, '', '/')
     setViewState('dashboard')
   }
 
-  function signOut(): void {
+  const [notice, setNotice] = useState('')
+  function signOut(message = ''): void {
     clearSession()
     setSession(null)
+    setNotice(message)
+    // Member data cached by the service worker must not outlive the session
+    // on a shared phone.
+    if (typeof caches !== 'undefined') {
+      void caches.keys().then((keys) => keys.forEach((k) => void caches.delete(k))).catch(() => undefined)
+    }
     window.history.replaceState({}, '', '/')
     setViewState('dashboard')
   }
+  useEffect(() => {
+    const onEnded = () => signOut(t(locale, 'session.ended'))
+    window.addEventListener('pfa:session-ended', onEnded)
+    return () => window.removeEventListener('pfa:session-ended', onEnded)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [locale])
 
   const navItems: { id: View; key: string }[] = [
     { id: 'dashboard', key: 'nav.dashboard' },
@@ -157,7 +171,7 @@ export default function App() {
         </div>
       </header>
       {!session ? (
-        <Login locale={locale} onSession={onSession} />
+        <Login locale={locale} onSession={onSession} notice={notice} />
       ) : (
         <>
           <nav className="navbar" aria-label={t(locale, 'nav.primary')}>
@@ -215,7 +229,7 @@ export default function App() {
                       <span className="link-row-desc">{t(locale, 'account.member_id')}</span>
                       <span className="mono">{session.memberId}</span>
                     </span>
-                    <button className="secondary" type="button" onClick={signOut}>
+                    <button className="secondary" type="button" onClick={() => signOut()}>
                       {t(locale, 'session.sign_out')}
                     </button>
                   </div>

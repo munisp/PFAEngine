@@ -113,12 +113,31 @@ export function writeSnapshot<T>(key: string, data: T): void {
 export class Api {
   base: string;
   tenantId: string;
-  constructor(base: string, tenantId: string) {
+  token?: string;
+  constructor(base: string, tenantId: string, token?: string) {
     this.base = base;
     this.tenantId = tenantId;
+    this.token = token;
   }
   private headers(): Record<string, string> {
-    return { 'Content-Type': 'application/json', 'X-Tenant-ID': this.tenantId };
+    return {
+      'Content-Type': 'application/json',
+      'X-Tenant-ID': this.tenantId,
+      ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+    };
+  }
+  /** Member sign-in through identity-svc (the same /v1/login the staff
+      portal uses). The member's account username is their RSA PIN, so the
+      token's actor is the PIN. Returns the bearer token. */
+  async signIn(rsaPin: string, password: string): Promise<string> {
+    const res = await fetch(this.base + '/v1/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Tenant-ID': this.tenantId },
+      body: JSON.stringify({ email: rsaPin, password, totp: '' }),
+    });
+    if (!res.ok) throw new ApiError(res.status, await res.text());
+    const data = (await res.json()) as { token: string };
+    return data.token;
   }
   async req<T>(method: string, path: string, body?: unknown): Promise<ApiResult<T>> {
     const res = await fetch(this.base + path, {
@@ -127,7 +146,14 @@ export class Api {
       body: body ? JSON.stringify(body) : undefined,
     });
     const fromCache = res.headers.get('x-pwa-cache') === 'hit';
-    if (!res.ok) throw new ApiError(res.status, await res.text());
+    if (!res.ok) {
+      // Expired or refused session: the shell signs the member out with a
+      // plain message instead of every screen failing on its own.
+      if (res.status === 401 && this.token && typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('pfa:session-ended'));
+      }
+      throw new ApiError(res.status, await res.text());
+    }
     const data = (await res.json()) as T;
     return { data, fromCache };
   }
