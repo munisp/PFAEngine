@@ -65,7 +65,7 @@ export default function IspoAdmin({ api }: { api: Api }) {
       </p>
       <div className="toolbar">
         <label>
-          Staff actor:{' '}
+          Officer:{' '}
           <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
         </label>
         <label>
@@ -81,7 +81,7 @@ export default function IspoAdmin({ api }: { api: Api }) {
 
       {loaded && (
         <>
-          <h3>Instrument register</h3>
+          <h3>Signed orders, one per employer</h3>
           {instruments.length === 0 ? (
             <Empty title="No instruments on record" hint="Register the employer's standing order below." />
           ) : (

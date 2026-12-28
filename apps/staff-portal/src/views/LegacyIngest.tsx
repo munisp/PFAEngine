@@ -40,18 +40,18 @@ export default function LegacyIngest({ api }: { api: Api }) {
     <section>
       <h2>Bring in old pension records</h2>
       <p className="muted">
-        Paste a batch of legacy rows (source_ref is the idempotency anchor per tenant).
-        Row kinds: <code>entitlement</code> (scheme AES|CPFA|ABS) and{' '}
-        <code>nsitf_credit</code> (period_end YYYY-MM-DD). Amounts are integer kobo.
-        Invalid rows reject the whole batch — nothing is applied until the batch is clean.
+        Bring in balances from the old schemes (AES, CPFA, ABS) and pension credits from before 2004,
+        so each member sees everything they are owed in one place. Paste the file exported from the old
+        system. If any record has a problem, nothing is added until the whole file is right, and a
+        record that was already brought in is skipped, so nobody is credited twice.
       </p>
       <div className="toolbar">
         <label>
-          Format:{' '}
+          File type:{' '}
           <select value={format} onChange={e => setFormat(e.target.value as Format)}>
-            <option value="application/x-ndjson">JSONL (one row object per line)</option>
-            <option value="text/csv">CSV (header: source_ref,member_id,kind,scheme,amount_kobo,note,period_end)</option>
-            <option value="application/json">JSON envelope ({'{"rows":[...]}'})</option>
+            <option value="text/csv">Spreadsheet export (CSV)</option>
+            <option value="application/x-ndjson">One record per line</option>
+            <option value="application/json">Single file of records</option>
           </select>
         </label>
       </div>
@@ -59,17 +59,17 @@ export default function LegacyIngest({ api }: { api: Api }) {
         value={payload}
         onChange={e => setPayload(e.target.value)}
         rows={12}
-        aria-label="Legacy batch payload"
-        placeholder={'{"source_ref":"AES-2024-0001","member_id":"prs-1","kind":"entitlement","scheme":"AES","amount_kobo":25000000,"note":"AES balance confirmed by custodian 2024-12"}'}
+        aria-label="Records from the old system"
+        placeholder="Paste the records exported from the old system here"
       />
       <p>
         <button className="primary" disabled={busy || !payload.trim()} onClick={() => void submit()}>
-          {busy ? 'Ingesting…' : 'Ingest batch'}
+          {busy ? 'Adding…' : 'Add these records'}
         </button>
       </p>
       {result && (
         <p className="ok" role="status">
-          Applied {result.applied} row(s); {result.duplicates} duplicate(s) skipped (tenant {result.tenant}).
+          Added {result.applied} record(s); {result.duplicates} already brought in, skipped.
         </p>
       )}
       <ErrMsg msg={msg} />

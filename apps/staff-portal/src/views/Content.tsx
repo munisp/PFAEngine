@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
 import type { Article, Disclosure } from '../api';
-import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr } from '../ui';
+import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr, plainLabel } from '../ui';
 
 // Content & disclosures — news CMS (draft → publish → archive) and the WORM
 // regulatory disclosures ledger (audited RSAs, company accounts, returns).
@@ -83,7 +83,7 @@ function NewsCMS({ api }: { api: Api }) {
             <tbody>
               {drafts.map(a => (
                 <tr key={a.id}>
-                  <Td>{a.title}</Td><Td>{a.category}</Td><Td>{a.pinned ? '📌' : ''}</Td>
+                  <Td>{a.title}</Td><Td>{plainLabel(a.category)}</Td><Td>{a.pinned ? '📌' : ''}</Td>
                   <Td>{new Date(a.created_at).toLocaleDateString()}</Td>
                   <Td>
                     <button className="primary" disabled={busy !== ''} onClick={() => void act(`pub-${a.id}`, () => api.newsPublish(a.id))}>
@@ -102,7 +102,7 @@ function NewsCMS({ api }: { api: Api }) {
             <tbody>
               {feed.map(a => (
                 <tr key={a.id}>
-                  <Td>{a.title}</Td><Td>{a.category}</Td><Td>{a.pinned ? '📌' : ''}</Td>
+                  <Td>{a.title}</Td><Td>{plainLabel(a.category)}</Td><Td>{a.pinned ? '📌' : ''}</Td>
                   <Td>{a.published_at ? new Date(a.published_at).toLocaleDateString() : '—'}</Td>
                   <Td>
                     <button disabled={busy !== ''} onClick={() => void act(`arch-${a.id}`, () => api.newsArchive(a.id))}>

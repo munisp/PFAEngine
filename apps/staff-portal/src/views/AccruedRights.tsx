@@ -127,7 +127,7 @@ export default function AccruedRights({ api }: { api: Api }) {
     }
     return (
       <strong className={st.underfunded ? 'err' : 'ok'}>
-        {st.funded_ratio_mille}‰{st.underfunded ? ' UNDERFUNDED' : ''}
+        {(st.funded_ratio_mille / 10).toFixed(1)}%{st.underfunded ? ' (not fully funded)' : ''}
       </strong>
     );
   }
@@ -145,7 +145,7 @@ export default function AccruedRights({ api }: { api: Api }) {
       </Notice>
       <div className="toolbar">
         <label>
-          Staff actor:{' '}
+          Officer:{' '}
           <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
         </label>
         <button disabled={busy} onClick={() => void loadRuns()}>
@@ -206,7 +206,7 @@ export default function AccruedRights({ api }: { api: Api }) {
                       </button>
                     )}
                     <button disabled={busy} onClick={() => void exportCsv(r.id)}>
-                      {pending === `csv-${r.id}` ? 'Exporting…' : 'CSV'}
+                      {pending === `csv-${r.id}` ? 'Downloading…' : 'Download'}
                     </button>
                   </span>
                 </td>
