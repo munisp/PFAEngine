@@ -26,10 +26,10 @@ beforeEach(() => {
 describe('InstallPrompt', () => {
   it('shows a human explainer when the browser defers an install prompt', () => {
     render(<InstallPrompt locale="en" />)
-    expect(screen.queryByText('Add PFAEngine to your home screen')).toBeNull()
+    expect(screen.queryByText('Add My Pension to your home screen')).toBeNull()
     dispatchInstallPrompt()
     expect(screen.getByRole('dialog')).toBeTruthy()
-    expect(screen.getByText('Add PFAEngine to your home screen')).toBeTruthy()
+    expect(screen.getByText('Add My Pension to your home screen')).toBeTruthy()
     expect(screen.getByText(/works|offline/i)).toBeTruthy()
   })
 
@@ -70,7 +70,7 @@ describe('InstallPrompt', () => {
   it('renders Pidgin copy for pcm', () => {
     render(<InstallPrompt locale="pcm" />)
     dispatchInstallPrompt()
-    expect(screen.getByText('Add PFAEngine to your home screen')).toBeTruthy()
+    expect(screen.getByText('Add My Pension to your home screen')).toBeTruthy()
     expect(screen.getByText(/even when network no dey/)).toBeTruthy()
   })
 })

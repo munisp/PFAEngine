@@ -74,7 +74,7 @@ export default function Learn({ api, session, locale }: Props) {
           )}
         </section>
       )}
-      {err && <p className="error">{err}</p>}
+      {err && <p className="error" role="alert">{err}</p>}
     </main>
   )
 }

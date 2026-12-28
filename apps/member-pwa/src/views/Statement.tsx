@@ -5,7 +5,7 @@ import type { Api, StatementPayload } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
-import { SkeletonLines } from '../ui'
+import { ErrorState, SkeletonLines } from '../ui'
 
 interface Props {
   api: Api;
@@ -24,6 +24,7 @@ export default function Statement({ api, session, locale }: Props) {
   const [verified, setVerified] = useState<boolean | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     let cancelled = false
@@ -47,7 +48,7 @@ export default function Statement({ api, session, locale }: Props) {
       })
       .catch(() => { if (!cancelled) setError(t(locale, 'error.load')) })
     return () => { cancelled = true }
-  }, [api, session.memberId, locale])
+  }, [api, session.memberId, locale, attempt])
 
   async function verify() {
     if (!stmt) return
@@ -68,7 +69,14 @@ export default function Statement({ api, session, locale }: Props) {
     }
   }
 
-  if (error && !stmt) return <div className="banner" role="alert">{error}</div>
+  if (error && !stmt) {
+    return (
+      <main className="view">
+        <h2 className="page-title">{t(locale, 'nav.statement')}</h2>
+        <div className="card"><ErrorState locale={locale} body={error} onRetry={() => setAttempt((n) => n + 1)} /></div>
+      </main>
+    )
+  }
   if (!stmt) {
     return (
       <div className="card" aria-busy="true" aria-label={t(locale, 'common.loading')}>

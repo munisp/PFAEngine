@@ -78,16 +78,25 @@ export default function Family({ api, session, locale }: Props) {
       <section className="card">
         <h3>{t(locale, 'family.new')}</h3>
         {rows.map((r, i) => (
-          <div key={i} className="nominee-row">
-            <input placeholder={t(locale, 'family.name')} value={r.name}
-              onChange={(e) => setRow(i, { name: e.target.value })} />
-            <input placeholder={t(locale, 'family.relationship')} value={r.relationship}
-              onChange={(e) => setRow(i, { relationship: e.target.value })} />
-            <input placeholder={t(locale, 'family.phone')} value={r.phone}
-              onChange={(e) => setRow(i, { phone: e.target.value })} />
-            <input inputMode="numeric" placeholder="%" value={r.share_bps / 100 || ''}
-              onChange={(e) => setRow(i, { share_bps: Math.round(Number(e.target.value) * 100) })} />
-          </div>
+          <fieldset key={i} className="nominee-row">
+            {rows.length > 1 && <legend className="nominee-legend">{t(locale, 'family.new')} {i + 1}</legend>}
+            <label>{t(locale, 'nominee.full_name')}
+              <input value={r.name} autoComplete="off"
+                onChange={(e) => setRow(i, { name: e.target.value })} />
+            </label>
+            <label>{t(locale, 'nominee.relationship')}
+              <input value={r.relationship}
+                onChange={(e) => setRow(i, { relationship: e.target.value })} />
+            </label>
+            <label>{t(locale, 'nominee.phone')}
+              <input value={r.phone} type="tel" inputMode="tel"
+                onChange={(e) => setRow(i, { phone: e.target.value })} />
+            </label>
+            <label>{t(locale, 'nominee.share')}
+              <input inputMode="numeric" value={r.share_bps / 100 || ''}
+                onChange={(e) => setRow(i, { share_bps: Math.round(Number(e.target.value) * 100) })} />
+            </label>
+          </fieldset>
         ))}
         <p className={total === 10000 ? 'ok' : 'warn'}>{t(locale, 'family.total')}: {total / 100}%</p>
         <div className="row">

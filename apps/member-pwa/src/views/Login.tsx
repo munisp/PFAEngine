@@ -14,6 +14,7 @@ interface Props {
 export default function Login({ locale, onSession }: Props) {
   const [mode, setMode] = useState<'login' | 'onboard'>('login')
   const [tenantId, setTenantId] = useState('demo-pfa')
+  const [editTenant, setEditTenant] = useState(false)
   const [pin, setPin] = useState('')
   const [phone, setPhone] = useState('')
   const [fullName, setFullName] = useState('')
@@ -70,17 +71,29 @@ export default function Login({ locale, onSession }: Props) {
       {error && <div className="banner" role="alert" aria-live="assertive">{error}</div>}
       {mode === 'login' ? (
         <form onSubmit={signIn}>
-          <label>
-            {t(locale, 'login.tenant')}
-            <input value={tenantId} onChange={(e) => setTenantId(e.target.value)} required />
-          </label>
+          {editTenant || !tenantId.trim() ? (
+            <label>
+              {t(locale, 'login.tenant')}
+              <input value={tenantId} onChange={(e) => setTenantId(e.target.value)} required
+                autoComplete="organization" aria-describedby="tenant-help" />
+              <span className="field-help" id="tenant-help">{t(locale, 'login.tenant_help')}</span>
+            </label>
+          ) : (
+            <p className="tenant-line">
+              <span>{t(locale, 'login.tenant_short')}: <strong>{tenantId}</strong></span>
+              <button type="button" className="ghost" onClick={() => setEditTenant(true)}>
+                {t(locale, 'login.tenant_change')}
+              </button>
+            </p>
+          )}
           <label>
             {t(locale, 'login.rsa_pin')}
-            <input value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="username" required />
+            <input value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="username"
+              autoCapitalize="characters" spellCheck={false} required />
           </label>
           <label>
             {t(locale, 'login.phone')}
-            <input value={phone} onChange={(e) => setPhone(e.target.value)} type="tel" inputMode="tel" required />
+            <input value={phone} onChange={(e) => setPhone(e.target.value)} type="tel" inputMode="tel" autoComplete="tel" required />
           </label>
           <button className="primary" type="submit" disabled={busy}>{t(locale, 'login.submit')}</button>
           <button className="ghost" type="button" onClick={() => setMode('onboard')}>
@@ -89,10 +102,21 @@ export default function Login({ locale, onSession }: Props) {
         </form>
       ) : (
         <form onSubmit={onboard}>
-          <label>
-            {t(locale, 'login.tenant')}
-            <input value={tenantId} onChange={(e) => setTenantId(e.target.value)} required />
-          </label>
+          {editTenant || !tenantId.trim() ? (
+            <label>
+              {t(locale, 'login.tenant')}
+              <input value={tenantId} onChange={(e) => setTenantId(e.target.value)} required
+                autoComplete="organization" aria-describedby="tenant-help" />
+              <span className="field-help" id="tenant-help">{t(locale, 'login.tenant_help')}</span>
+            </label>
+          ) : (
+            <p className="tenant-line">
+              <span>{t(locale, 'login.tenant_short')}: <strong>{tenantId}</strong></span>
+              <button type="button" className="ghost" onClick={() => setEditTenant(true)}>
+                {t(locale, 'login.tenant_change')}
+              </button>
+            </p>
+          )}
           <label>
             {t(locale, 'onboard.full_name')}
             <input value={fullName} onChange={(e) => setFullName(e.target.value)} autoComplete="name" required />
