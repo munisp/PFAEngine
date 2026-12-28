@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Api, Claim, naira } from '../api';
+import { naira } from '../api';
+import type { Api, Claim } from '../api';
 import { Badge, Empty, ErrMsg, Loading, Td, Th, humanApiErr, parseApiErr, statusTone } from '../ui';
 
 const TYPE_LABEL: Record<string, string> = {
