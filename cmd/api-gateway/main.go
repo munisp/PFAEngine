@@ -117,6 +117,10 @@ var backendSpecs = []backendSpec{
 	{"member-svc", "GET /api/v1/audit/export", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/funds/performance", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/funds/{id}/nav/series", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Fund prices are published to member-svc, whose registry feeds performance,
+	// nav/series, projections and holdings; under the /api/v1/funds subtree they
+	// went to fund-pricing and never reached those reads.
+	{"member-svc", "POST /api/v1/funds/{id}/nav", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/members", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/recon", true, false, "RECON_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/onboarding", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
