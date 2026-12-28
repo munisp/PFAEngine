@@ -111,7 +111,8 @@ export default function Dashboard({ api, session, locale, onNavigate }: Props) {
   const lastContribution = (statement?.transactions ?? [])
     .filter((txn) => txn.amount_kobo > 0)
     .at(-1)
-  const fundCode = statement?.holdings?.[0]?.fund_id ?? 'Fund II'
+  // Only show a fund when the statement names one — never a made-up default.
+  const fundCode = statement?.holdings?.[0]?.fund_id
   const online = useOnline()
 
   return (
@@ -122,12 +123,13 @@ export default function Dashboard({ api, session, locale, onNavigate }: Props) {
       {error && (
         <ErrorState locale={locale} body={error} onRetry={() => void refresh()} />
       )}
+      {!(error && !balance) && (
       <div className="card balance-card">
         {loading && !balance ? (
           <SkeletonBalance />
         ) : (
           <>
-            <span className="badge">{t(locale, 'fund.badge')} · {fundCode}</span>
+            {fundCode && <span className="badge">{t(locale, 'fund.badge')} {fundCode}</span>}
             <span className="label">{t(locale, 'balance')}</span>
             <span className="amount" aria-live="polite">
               {balance ? formatNaira(balance.balance_kobo) : '—'}
@@ -146,6 +148,7 @@ export default function Dashboard({ api, session, locale, onNavigate }: Props) {
           </>
         )}
       </div>
+      )}
       {oneview && (
         <div className="card">
           <h2>{t(locale, 'oneview.title')}</h2>

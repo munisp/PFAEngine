@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Api } from '../api'
+import { Api, ApiError } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
 import { t } from '../i18n'
@@ -7,20 +7,23 @@ import { t } from '../i18n'
 interface Props {
   locale: Locale;
   onSession: (session: Session) => void;
+  /** Shown above the form, e.g. "your session has ended". */
+  notice?: string;
 }
 
-// Login/onboard screen: sign in with RSA PIN + phone (member flow), or open
-// a new RSA through the KYC-gated onboarding endpoint (POST /api/v1/members).
-export default function Login({ locale, onSession }: Props) {
-  const [mode, setMode] = useState<'login' | 'onboard'>('login')
+// Member sign-in: RSA PIN + password through identity-svc (POST /v1/login),
+// then a balance read with the issued token confirms the RSA exists under
+// this administrator. Every later API call carries the token (strict auth).
+//
+// Opening a new RSA is not self-service in this deployment: onboarding
+// (POST /api/v1/members) needs a signed-in staff member, so the screen says
+// how to open one instead of offering a form that would be refused.
+export default function Login({ locale, onSession, notice }: Props) {
+  const [mode, setMode] = useState<'login' | 'new'>('login')
   const [tenantId, setTenantId] = useState('demo-pfa')
+  const [editTenant, setEditTenant] = useState(false)
   const [pin, setPin] = useState('')
-  const [phone, setPhone] = useState('')
-  const [fullName, setFullName] = useState('')
-  const [dob, setDob] = useState('')
-  const [email, setEmail] = useState('')
-  const [nin, setNin] = useState('')
-  const [bvn, setBvn] = useState('')
+  const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -28,100 +31,77 @@ export default function Login({ locale, onSession }: Props) {
     ev.preventDefault()
     setBusy(true)
     setError('')
+    const tenant = tenantId.trim()
+    const rsaPin = pin.trim()
     try {
-      const api = new Api('', tenantId.trim())
-      // The PIN is the member ID in this deployment; a successful balance
-      // read confirms the RSA exists under this tenant.
-      const { data } = await api.balance(pin.trim())
-      onSession({ memberId: data.member_id, name: '', phone: phone.trim(), tenantId: tenantId.trim() })
-    } catch {
-      setError(t(locale, 'error.load'))
+      const anon = new Api('', tenant)
+      const token = await anon.signIn(rsaPin, password)
+      const api = new Api('', tenant, token)
+      const { data } = await api.balance(rsaPin)
+      setPassword('')
+      onSession({ memberId: data.member_id, name: '', phone: '', tenantId: tenant, token })
+    } catch (e) {
+      const status = e instanceof ApiError ? e.status : 0
+      setError(t(locale, status === 401 || status === 403 ? 'login.failed' : status === 404 ? 'login.no_rsa' : 'error.load'))
     } finally {
       setBusy(false)
     }
   }
 
-  async function onboard(ev: React.FormEvent) {
-    ev.preventDefault()
-    setBusy(true)
-    setError('')
-    try {
-      const api = new Api('', tenantId.trim())
-      const { data } = await api.onboard({
-        full_name: fullName.trim(),
-        dob,
-        phone: phone.trim(),
-        email: email.trim(),
-        nin: nin.trim(),
-        ...(bvn.trim() ? { bvn: bvn.trim() } : {}),
-      })
-      onSession({ memberId: data.member_id, name: data.full_name, phone: phone.trim(), tenantId: tenantId.trim() })
-    } catch {
-      setError(t(locale, 'error.generic'))
-    } finally {
-      setBusy(false)
-    }
-  }
+  const tenantField = editTenant || !tenantId.trim() ? (
+    <label>
+      {t(locale, 'login.tenant')}
+      <input value={tenantId} onChange={(e) => setTenantId(e.target.value)} required
+        autoComplete="organization" aria-describedby="tenant-help" />
+      <span className="field-help" id="tenant-help">{t(locale, 'login.tenant_help')}</span>
+    </label>
+  ) : (
+    <p className="tenant-line">
+      <span>{t(locale, 'login.tenant_short')}: <strong>{tenantId}</strong></span>
+      <button type="button" className="ghost" onClick={() => setEditTenant(true)}>
+        {t(locale, 'login.tenant_change')}
+      </button>
+    </p>
+  )
 
   return (
     <div className="card view-enter">
       <h2 className="page-title">{mode === 'login' ? t(locale, 'login.title') : t(locale, 'onboard.title')}</h2>
-      <p className="muted">{t(locale, 'app.tagline')}</p>
+      {mode === 'login' && <p className="muted">{t(locale, 'app.tagline')}</p>}
+      {notice && !error && <div className="banner" role="status">{notice}</div>}
       {error && <div className="banner" role="alert" aria-live="assertive">{error}</div>}
       {mode === 'login' ? (
         <form onSubmit={signIn}>
-          <label>
-            {t(locale, 'login.tenant')}
-            <input value={tenantId} onChange={(e) => setTenantId(e.target.value)} required />
-          </label>
+          {tenantField}
           <label>
             {t(locale, 'login.rsa_pin')}
-            <input value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="username" required />
+            <input value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="username"
+              autoCapitalize="none" spellCheck={false} required />
           </label>
           <label>
-            {t(locale, 'login.phone')}
-            <input value={phone} onChange={(e) => setPhone(e.target.value)} type="tel" inputMode="tel" required />
+            {t(locale, 'login.password')}
+            <input value={password} onChange={(e) => setPassword(e.target.value)} type="password"
+              autoComplete="current-password" required />
           </label>
-          <button className="primary" type="submit" disabled={busy}>{t(locale, 'login.submit')}</button>
-          <button className="ghost" type="button" onClick={() => setMode('onboard')}>
+          <button className="primary" type="submit" disabled={busy || !pin.trim() || !password}>
+            {busy ? t(locale, 'common.loading') : t(locale, 'login.submit')}
+          </button>
+          <button className="ghost" type="button" onClick={() => setMode('new')}>
             {t(locale, 'login.onboard_cta')}
           </button>
         </form>
       ) : (
-        <form onSubmit={onboard}>
-          <label>
-            {t(locale, 'login.tenant')}
-            <input value={tenantId} onChange={(e) => setTenantId(e.target.value)} required />
-          </label>
-          <label>
-            {t(locale, 'onboard.full_name')}
-            <input value={fullName} onChange={(e) => setFullName(e.target.value)} autoComplete="name" required />
-          </label>
-          <label>
-            {t(locale, 'onboard.dob')}
-            <input value={dob} onChange={(e) => setDob(e.target.value)} type="date" required />
-          </label>
-          <label>
-            {t(locale, 'onboard.phone')}
-            <input value={phone} onChange={(e) => setPhone(e.target.value)} type="tel" inputMode="tel" required />
-          </label>
-          <label>
-            {t(locale, 'onboard.email')}
-            <input value={email} onChange={(e) => setEmail(e.target.value)} type="email" autoComplete="email" />
-          </label>
-          <label>
-            {t(locale, 'onboard.nin')}
-            <input value={nin} onChange={(e) => setNin(e.target.value)} inputMode="numeric" pattern="\d{11}" required />
-          </label>
-          <label>
-            {t(locale, 'onboard.bvn')}
-            <input value={bvn} onChange={(e) => setBvn(e.target.value)} inputMode="numeric" />
-          </label>
-          <button className="primary" type="submit" disabled={busy}>{t(locale, 'onboard.submit')}</button>
+        <>
+          <p>{t(locale, 'onboard.how')}</p>
+          <ul className="plain-list">
+            <li>{t(locale, 'onboard.how_employer')}</li>
+            <li>{t(locale, 'onboard.how_branch')}</li>
+          </ul>
+          <p className="muted">{t(locale, 'onboard.how_after')}</p>
           <button className="ghost" type="button" onClick={() => setMode('login')}>
             {t(locale, 'onboard.login_cta')}
           </button>
-        </form>
+        </>
       )}
     </div>
   )

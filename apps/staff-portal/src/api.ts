@@ -26,7 +26,15 @@ export class Api {
   }
   async req<T>(method: string, path: string, body?: unknown): Promise<T> {
     const res = await fetch(this.base + path, { method, headers: this.headers(), body: body ? JSON.stringify(body) : undefined });
-    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    if (!res.ok) {
+      // A refused or expired session: tell the shell, which returns the
+      // user to sign-in with a plain message (the login call itself is
+      // excluded — a wrong password is handled on the form).
+      if (res.status === 401 && this.token && path !== '/v1/login' && typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('pfa:session-ended'));
+      }
+      throw new Error(`${res.status}: ${await res.text()}`);
+    }
     return res.json();
   }
   login(email: string, password: string, totp: string) {
@@ -55,7 +63,7 @@ export class Api {
       'POST', `/api/v1/recon/exceptions/${id}/resolve`, { resolution });
   }
   decideClaim(id: string, approver: string, approve: boolean, reason: string) {
-    return this.req<Claim>('POST', `/v1/claims/${id}/decision`, { approver, approve, reason });
+    return this.req<Claim>('POST', `/api/v1/claims/${id}/decision`, { approver, approve, reason });
   }
   auditExport(approver1: string, approver2: string) {
     return this.req<{ count: number }>('POST', '/v1/audit/export', { approver1, approver2 });
@@ -69,7 +77,15 @@ export class Api {
       headers: { 'Content-Type': contentType, 'X-Tenant-ID': this.tenantId, ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) },
       body: payload,
     });
-    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    if (!res.ok) {
+      // A refused or expired session: tell the shell, which returns the
+      // user to sign-in with a plain message (the login call itself is
+      // excluded — a wrong password is handled on the form).
+      if (res.status === 401 && this.token && typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('pfa:session-ended'));
+      }
+      throw new Error(`${res.status}: ${await res.text()}`);
+    }
     return res.json() as Promise<{ tenant: string; applied: number; duplicates: number }>;
   }
 
@@ -243,7 +259,15 @@ export class Api {
       headers: { ...this.headers(), 'X-Actor': actor },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    if (!res.ok) {
+      // A refused or expired session: tell the shell, which returns the
+      // user to sign-in with a plain message (the login call itself is
+      // excluded — a wrong password is handled on the form).
+      if (res.status === 401 && this.token && typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('pfa:session-ended'));
+      }
+      throw new Error(`${res.status}: ${await res.text()}`);
+    }
     return res.json();
   }
   pccApplications(employerId: string) {
@@ -267,7 +291,15 @@ export class Api {
     const res = await fetch(`${this.base}/api/v1/employers/${employerId}/pcc/applications/${appId}/pack.pdf`, {
       headers: { 'X-Tenant-ID': this.tenantId, 'X-Actor': actor, ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) },
     });
-    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    if (!res.ok) {
+      // A refused or expired session: tell the shell, which returns the
+      // user to sign-in with a plain message (the login call itself is
+      // excluded — a wrong password is handled on the form).
+      if (res.status === 401 && this.token && typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('pfa:session-ended'));
+      }
+      throw new Error(`${res.status}: ${await res.text()}`);
+    }
     return res.blob();
   }
   groupLifeGet(employerId: string, actor: string) {
@@ -334,7 +366,15 @@ export class Api {
     const res = await fetch(`${this.base}/api/v1/accrued/valuations/${encodeURIComponent(runId)}/export`, {
       headers: { 'X-Tenant-ID': this.tenantId, ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}) },
     });
-    if (!res.ok) throw new Error(`${res.status}: ${await res.text()}`);
+    if (!res.ok) {
+      // A refused or expired session: tell the shell, which returns the
+      // user to sign-in with a plain message (the login call itself is
+      // excluded — a wrong password is handled on the form).
+      if (res.status === 401 && this.token && typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('pfa:session-ended'));
+      }
+      throw new Error(`${res.status}: ${await res.text()}`);
+    }
     return res.blob();
   }
   // RBBRFA funded-status projection (Wave 15 Track A): the funded ratio

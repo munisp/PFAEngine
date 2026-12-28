@@ -24,6 +24,10 @@
   --ok-soft: #e9f0e6;
   --warn: #9d4f28;
   --warn-soft: #f6ece3;
+  /* Errors get a true red (5.9:1 on white, 5.3:1 on danger-soft), kept
+     apart from the amber "needs attention" tone. */
+  --danger: #a02c22;
+  --danger-soft: #fbe9e6;
 
   /* --- Spacing scale (4px base) --- */
   --space-1: 0.25rem; --space-2: 0.5rem; --space-3: 0.75rem;
@@ -31,8 +35,8 @@
   --space-8: 2rem; --space-10: 2.5rem; --space-12: 3rem;
 
   /* --- Radius --- */
-  --radius-sm: 0.5rem; --radius-md: 0.75rem; --radius-lg: 0.9rem;
-  --radius-xl: 1.25rem; --radius-pill: 999px;
+  --radius-sm: 0.375rem; --radius-md: 0.5rem; --radius-lg: 0.625rem;
+  --radius-xl: 0.875rem; --radius-pill: 999px;
 
   /* --- Elevation (soft, warm shadows) --- */
   --elev-1: 0 1px 2px rgba(46, 42, 36, 0.06);
@@ -49,7 +53,11 @@
   /* Display face for numbers: pension balances are the hero, so they get a
      rounded, tabular treatment. ui-rounded resolves on Apple devices;
      elsewhere the body stack with tabular lining numerals carries it. */
-  --font-display: ui-rounded, 'SF Pro Rounded', var(--font-body);
+  /* UI audit 2026-12-28: an editorial serif for page titles and money gives
+     the app a calm, trustworthy, print-statement voice. System faces only
+     (no font download): Iowan on Apple, Palatino/Book Antiqua on Windows,
+     Georgia / DejaVu Serif elsewhere. Numbers stay lining + tabular. */
+  --font-display: 'Iowan Old Style', 'Palatino Linotype', Palatino, 'Book Antiqua', Georgia, 'DejaVu Serif', serif;
   --text-xs: 0.75rem; --text-sm: 0.85rem; --text-md: 0.95rem;
   --text-lg: 1.05rem; --text-xl: 1.35rem; --text-display: 2.35rem;
 
@@ -92,14 +100,17 @@ select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
 }
 
 .shell {
-  max-width: 28rem;
+  max-width: 30rem;
   margin: 0 auto;
-  padding: var(--space-5) var(--space-5) calc(6.5rem + env(safe-area-inset-bottom));
+  padding: var(--space-4) var(--space-4) calc(6rem + env(safe-area-inset-bottom));
+  padding-left: max(var(--space-4), env(safe-area-inset-left));
+  padding-right: max(var(--space-4), env(safe-area-inset-right));
   min-height: 100vh;
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
 }
+.content { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
 
 .topbar {
   display: flex;
@@ -107,23 +118,26 @@ select:focus-visible, textarea:focus-visible, [tabindex]:focus-visible {
   justify-content: space-between;
   gap: var(--space-3);
 }
-.brand { display: flex; flex-direction: column; }
+.brand { display: flex; align-items: center; gap: var(--space-2); }
+/* Brand mark: a short ember bar — the "account line" on a printed
+   statement. One small identity element instead of a logo placeholder. */
+.brand-mark {
+  width: 0.35rem; height: 1.6rem; border-radius: 2px; background: var(--accent);
+}
 .brand .brand-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: var(--text-lg); font-weight: 650; letter-spacing: -0.01em;
+  font-size: 1.3rem; font-weight: 600; letter-spacing: -0.01em;
 }
-.brand span { font-size: 0.8rem; color: var(--muted); }
-.sign-out { align-self: center; }
 
 .locale-switch {
   display: inline-flex; border: 1px solid var(--border);
-  border-radius: var(--radius-pill); overflow: hidden; background: var(--surface);
+  border-radius: var(--radius-md); overflow: hidden; background: var(--surface);
 }
 .locale-switch button {
   border: 0; background: transparent; color: var(--muted);
-  min-height: 36px;
-  padding: 0.35rem 0.8rem; font-size: 0.8rem; font-weight: 600; cursor: pointer;
+  min-height: 36px; min-width: 44px;
+  padding: 0.35rem 0.7rem; font-size: 0.8rem; font-weight: 650; cursor: pointer;
   transition: background-color var(--dur-fast) var(--ease-out);
 }
 .locale-switch button.active { background: var(--accent-soft); color: var(--accent); }
@@ -144,7 +158,7 @@ main.view { display: flex; flex-direction: column; gap: var(--space-5); }
   border: 1px solid var(--border);
   border-radius: var(--radius-xl);
   box-shadow: var(--elev-1);
-  padding: var(--space-6);
+  padding: var(--space-5);
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -203,9 +217,10 @@ h1 { font-size: var(--text-xl); font-weight: 650; letter-spacing: -0.01em; margi
 h2 { font-size: 1rem; font-weight: 650; margin: 0; }
 h2.page-title {
   font-family: var(--font-display);
-  font-size: var(--text-xl);
+  font-size: 1.6rem; font-weight: 600; line-height: 1.2;
   letter-spacing: -0.015em;
 }
+h2.page-title:focus { outline: none; }
 h3 { font-size: var(--text-md); font-weight: 650; margin: 0; }
 p { margin: 0; }
 .muted { color: var(--muted); font-size: 0.9rem; }
@@ -284,19 +299,84 @@ button.secondary:active { transform: scale(0.98); background: var(--bg); }
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;
   background: var(--surface); border-top: 1px solid var(--border);
   display: flex; justify-content: center;
-  padding: var(--space-2) max(var(--space-2), env(safe-area-inset-left))
-    calc(var(--space-2) + env(safe-area-inset-bottom));
+  padding: var(--space-1) max(var(--space-2), env(safe-area-inset-left))
+    calc(var(--space-1) + env(safe-area-inset-bottom));
 }
-.navbar nav { display: flex; gap: var(--space-2); width: 100%; max-width: 28rem; }
+.navbar-items { display: flex; gap: var(--space-1); width: 100%; max-width: 30rem; }
 .navbar button {
   flex: 1; border: 0; border-radius: var(--radius-md); background: transparent;
-  color: var(--muted); padding: 0.6rem 0.25rem; font-size: 0.8rem; font-weight: 600;
-  cursor: pointer; min-height: var(--touch-target);
+  color: var(--muted); padding: 0.55rem 0.25rem; font-size: 0.8rem; font-weight: 650;
+  cursor: pointer; min-height: 48px; position: relative;
   transition: background-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out);
+    color var(--dur-fast) var(--ease-out);
 }
-.navbar button:active { transform: scale(0.96); }
-.navbar button.active { background: var(--accent-soft); color: var(--accent); }
+/* Active tab: ember ink + a short bar above the label (not a filled pill). */
+.navbar button.active { color: var(--accent); }
+.navbar button.active::before {
+  content: ''; position: absolute; top: 0; left: 30%; right: 30%;
+  height: 3px; border-radius: 0 0 3px 3px; background: var(--accent);
+}
+
+/* ---- More: grouped link rows ---- */
+.more-group { display: flex; flex-direction: column; gap: var(--space-2); }
+.group-title {
+  font-size: var(--text-xs); font-weight: 700; color: var(--muted);
+  text-transform: uppercase; letter-spacing: 0.06em; margin: 0 0 0 var(--space-1);
+}
+.link-list {
+  list-style: none; margin: 0; padding: 0;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-xl); overflow: hidden;
+}
+.link-list li + li { border-top: 1px solid var(--border); }
+.link-row {
+  width: 100%; display: flex; align-items: center; justify-content: space-between;
+  gap: var(--space-3); text-align: left; font: inherit; color: var(--ink);
+  background: transparent; border: 0; cursor: pointer;
+  padding: 0.8rem var(--space-4); min-height: 56px;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.link-row:hover { background: var(--bg); }
+.link-row:active { background: var(--accent-soft); }
+.link-row-text { display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; }
+.link-row-title { font-weight: 650; }
+.link-row-desc { font-size: var(--text-sm); color: var(--muted); }
+.link-row-chev { color: var(--muted); font-size: 1.4rem; line-height: 1; }
+.account-row {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-3);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-xl); padding: var(--space-3) var(--space-4);
+}
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--text-sm); }
+
+/* ---- Desktop: the phone column becomes a two-column layout with a
+   left rail, instead of a stretched phone. ---- */
+@media (min-width: 60rem) {
+  .shell.signed-in {
+    max-width: 66rem;
+    display: grid;
+    grid-template-columns: 13rem minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    column-gap: var(--space-10);
+    padding-bottom: var(--space-10);
+  }
+  .shell.signed-in .topbar { grid-column: 1 / -1; padding-bottom: var(--space-4); border-bottom: 1px solid var(--border); }
+  .shell.signed-in .navbar {
+    position: sticky; top: var(--space-6); align-self: start;
+    background: transparent; border: 0; padding: 0;
+  }
+  .shell.signed-in .navbar-items { flex-direction: column; max-width: none; gap: 2px; }
+  .shell.signed-in .navbar button {
+    flex: none; text-align: left; font-size: var(--text-md);
+    padding: 0.6rem var(--space-3); min-height: 44px;
+  }
+  .shell.signed-in .navbar button:hover { background: var(--surface); color: var(--ink); }
+  .shell.signed-in .navbar button.active { background: var(--surface); color: var(--accent); box-shadow: var(--elev-1); }
+  .shell.signed-in .navbar button.active::before {
+    top: 25%; bottom: 25%; left: 0; right: auto; width: 3px; height: auto; border-radius: 0 3px 3px 0;
+  }
+  .shell.signed-in .content { max-width: 42rem; }
+}
 
 @media (min-width: 30rem) {
   .shell { padding-top: var(--space-8); }
@@ -307,7 +387,7 @@ button.secondary:active { transform: scale(0.98); background: var(--bg); }
 /* ---- Chips, rails, timeline, one-view, charts ---- */
 .chip-row { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .chip {
-  border: 1px solid var(--border); border-radius: var(--radius-pill);
+  border: 1px solid var(--border); border-radius: var(--radius-md);
   background: var(--surface); color: var(--ink);
   padding: 0.5rem 0.95rem; font-size: 0.9rem; font-weight: 600; cursor: pointer;
   min-height: var(--touch-target);
@@ -360,7 +440,7 @@ input[type="checkbox"], input[type="radio"] { min-height: auto; width: 1.15rem; 
 }
 .progress > div {
   height: 100%; border-radius: var(--radius-pill);
-  background: linear-gradient(90deg, var(--accent), var(--ember-300));
+  background: var(--accent);
   transition: width var(--dur-slow) var(--ease-out);
 }
 
@@ -377,10 +457,14 @@ input[type="checkbox"], input[type="radio"] { min-height: auto; width: 1.15rem; 
 
 /* Nominee rows (family/next-of-kin). */
 .nominee-row {
-  display: grid; gap: var(--space-2);
+  display: grid; gap: var(--space-3);
   grid-template-columns: 1fr 1fr;
+  border: 0; margin: 0; padding: 0; min-width: 0;
 }
+.nominee-row + .nominee-row { border-top: 1px solid var(--border); padding-top: var(--space-4); }
+.nominee-row label:first-of-type { grid-column: 1 / -1; }
 .nominee-row input { width: 100%; }
+.nominee-legend { font-weight: 650; color: var(--ink); padding: 0; margin-bottom: var(--space-1); }
 
 figure.chart { margin: 0; display: flex; flex-direction: column; gap: 0.4rem; }
 .chart-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
@@ -388,8 +472,18 @@ figure.chart { margin: 0; display: flex; flex-direction: column; gap: 0.4rem; }
   text-align: left; padding: 0.3rem 0.4rem; border-bottom: 1px solid var(--border);
 }
 
-p.error, .error { color: var(--warn); font-size: 0.9rem; }
-p.err, .err { color: var(--warn); font-size: 0.9rem; }
+[data-color-scheme="dark"] { --danger: #f08a7e; --danger-soft: #3d2422; }
+
+/* Errors: one look everywhere. A field-level hint is red text; any
+   announced error (role=alert) is the same calm box with a red edge. */
+p.error, .error, p.err, .err { color: var(--danger); font-size: 0.9rem; }
+p.error[role="alert"], p.err[role="alert"], .banner[role="alert"] {
+  color: var(--ink);
+  border: 1px solid var(--border); border-left: 4px solid var(--danger);
+  background: var(--danger-soft);
+  border-radius: var(--radius-md);
+  padding: var(--space-3) var(--space-4);
+}
 p.ok, .ok { color: var(--ok); font-size: 0.9rem; }
 p.warn, .warn { color: var(--warn); font-size: 0.9rem; }
 .row { display: flex; gap: var(--space-3); flex-wrap: wrap; align-items: center; }
@@ -478,3 +572,28 @@ a { color: var(--accent); }
   }
   .skel { animation: none; background: var(--accent-soft); }
 }
+
+/* Login: the administrator code is pre-filled, so it is a quiet summary
+   line with a "Change" link rather than the first field members meet. */
+.tenant-line {
+  display: flex; align-items: center; justify-content: space-between; gap: var(--space-2);
+  font-size: var(--text-sm); color: var(--muted);
+  border-bottom: 1px solid var(--border); padding-bottom: var(--space-3);
+}
+.tenant-line strong { color: var(--ink); font-weight: 650; }
+.field-help { font-size: var(--text-xs); color: var(--muted); }
+
+/* Step indicator (identity check): readable at every state — current is
+   ember, done is green with a tick, upcoming is muted ink (>= 4.5:1). */
+.step-list { display: flex; flex-wrap: wrap; gap: var(--space-2); list-style: none; margin: 0; padding: 0; }
+.step-list .step {
+  font-size: var(--text-xs); font-weight: 650; letter-spacing: 0.02em;
+  padding: 0.2rem 0.55rem; border-radius: var(--radius-sm);
+  border: 1px solid var(--border); color: var(--muted); background: var(--surface);
+}
+.step-list .step.current { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.step-list .step.done { color: var(--ok); border-color: transparent; background: var(--ok-soft); }
+/* Selected payment rail: description text darkened to stay AA on the tint. */
+.rail.active .muted { color: var(--ink); }
+
+.plain-list { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: var(--space-2); }

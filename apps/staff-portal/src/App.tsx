@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Api } from './api';
-import { ErrMsg, humanApiErr, parseApiErr } from './ui';
+import { ErrMsg, humanApiErr, Loading, parseApiErr } from './ui';
 import ReconQueue from './views/ReconQueue';
 import ClaimsQueue from './views/ClaimsQueue';
 import AuditExport from './views/AuditExport';
@@ -16,36 +16,62 @@ import Content from './views/Content';
 import Branches from './views/Branches';
 import Funds from './views/Funds';
 import Analytics from './views/Analytics';
-import BranchMap from './views/BranchMap';
 import LegacyIngest from './views/LegacyIngest';
 import EmployerCompliance from './views/EmployerCompliance';
 import AccruedRights from './views/AccruedRights';
 import IspoAdmin from './views/IspoAdmin';
+import SectionBoundary from './SectionBoundary';
+
+// The map pulls in MapLibre (~1 MB); load it only when the Map section opens.
+const BranchMap = lazy(() => import('./views/BranchMap'));
 
 type View = 'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'verification' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap' | 'legingest' | 'empcomp' | 'accrued' | 'ispo';
 
-const NAV: { id: View; label: string }[] = [
-  { id: 'cases', label: 'Cases' },
-  { id: 'crm', label: 'CRM' },
-  { id: 'kycops', label: 'KYC/KYB' },
-  { id: 'verification', label: 'Verification' },
-  { id: 'docreview', label: 'Documents' },
-  { id: 'content', label: 'Content' },
-  { id: 'branches', label: 'Branches' },
-  { id: 'fundsnav', label: 'Funds' },
-  { id: 'analytics', label: 'Analytics' },
-  { id: 'branchmap', label: 'Map' },
-  { id: 'recon', label: 'Reconciliation' },
-  { id: 'claims', label: 'Claims' },
-  { id: 'audit', label: 'Audit export' },
-  { id: 'fraud', label: 'Fraud cases' },
-  { id: 'agents', label: 'Agents' },
-  { id: 'compliance', label: 'Compliance' },
-  { id: 'legingest', label: 'Legacy ingest' },
-  { id: 'empcomp', label: 'Employer compliance' },
-  { id: 'accrued', label: 'Accrued rights' },
-  { id: 'ispo', label: 'ISPO' },
+// Sections grouped by the job staff are doing, in plain words.
+const NAV_GROUPS: { title: string; items: { id: View; label: string }[] }[] = [
+  { title: 'Members', items: [
+    { id: 'cases', label: 'Cases' },
+    { id: 'crm', label: 'CRM' },
+    { id: 'kycops', label: 'Identity checks (KYC/KYB)' },
+    { id: 'verification', label: 'Verification' },
+    { id: 'docreview', label: 'Documents' },
+  ] },
+  { title: 'Money', items: [
+    { id: 'recon', label: 'Reconciliation' },
+    { id: 'claims', label: 'Claims' },
+    { id: 'fundsnav', label: 'Funds' },
+    { id: 'accrued', label: 'Accrued rights' },
+    { id: 'ispo', label: 'Standing payment orders' },
+  ] },
+  { title: 'Employers', items: [
+    { id: 'empcomp', label: 'Employer compliance' },
+    { id: 'legingest', label: 'Legacy data import' },
+  ] },
+  { title: 'Risk and audit', items: [
+    { id: 'fraud', label: 'Fraud cases' },
+    { id: 'compliance', label: 'Compliance' },
+    { id: 'audit', label: 'Audit export' },
+  ] },
+  { title: 'Network', items: [
+    { id: 'branches', label: 'Branches' },
+    { id: 'branchmap', label: 'Branch map' },
+    { id: 'agents', label: 'Agents' },
+    { id: 'content', label: 'Content' },
+  ] },
+  { title: 'Insight', items: [
+    { id: 'analytics', label: 'Analytics' },
+  ] },
 ];
+const NAV = NAV_GROUPS.flatMap(g => g.items);
+const VIEW_IDS = NAV.map(n => n.id);
+
+/** Each section has a real URL (/cases, /recon, …) so links, refresh and
+    the back button behave. The token stays in memory only (unchanged), so a
+    refresh asks for sign-in again — then returns to the same section. */
+function viewFromPath(pathname: string): View {
+  const seg = pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+  return (VIEW_IDS as string[]).includes(seg) ? (seg as View) : 'cases';
+}
 
 // Staff operations portal: reconciliation exceptions, claims maker-checker,
 // audit export (dual control) — the compliance cockpit (BR-09, FR-502).
@@ -55,13 +81,44 @@ export default function App() {
   const [password, setPassword] = useState('');
   const [totp, setTotp] = useState('');
   const [token, setToken] = useState<string>();
-  const [view, setView] = useState<View>('cases');
+  const [view, setViewState] = useState<View>(() => viewFromPath(window.location.pathname));
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  function setView(next: View) {
+    if (next !== view) window.history.pushState({}, '', `/${next}`);
+    setViewState(next);
+    setMenuOpen(false);
+  }
+  useEffect(() => {
+    const onPop = () => setViewState(viewFromPath(window.location.pathname));
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+  useEffect(() => {
+    const label = NAV.find(n => n.id === view)?.label ?? '';
+    document.title = token ? `${label} · Pension operations` : 'Sign in · Pension operations';
+  }, [view, token]);
+
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
+  function signOut(message = '') {
+    setToken(undefined);
+    setPassword('');
+    setTotp('');
+    setError(message);
+  }
+  useEffect(() => {
+    const onEnded = () => signOut('Your session has ended. Sign in again to carry on where you were.');
+    window.addEventListener('pfa:session-ended', onEnded);
+    return () => window.removeEventListener('pfa:session-ended', onEnded);
+  }, []);
+
   const api = new Api(import.meta.env.VITE_API_BASE ?? 'http://localhost:8080', tenantId, token);
 
-  async function doLogin() {
+  async function doLogin(ev?: React.FormEvent) {
+    ev?.preventDefault();
+    if (!email || !password) return;
     setBusy(true);
     try {
       const r = await api.login(email, password, totp);
@@ -81,52 +138,88 @@ export default function App() {
   if (!token) {
     return (
       <main className="login-shell">
-        <div className="login-card">
-          <h1>PFAEngine Staff</h1>
-          <p className="muted">Sign in with your staff credentials.</p>
-          <label>
-            Tenant
-            <input value={tenantId} onChange={e => setTenantId(e.target.value)} autoComplete="organization" />
-          </label>
+        <form className="login-card" onSubmit={e => void doLogin(e)}>
+          <div className="login-brand">
+            <span className="brand-mark" aria-hidden="true" />
+            <span>Pension operations</span>
+          </div>
+          <h1>Staff sign in</h1>
           <label>
             Email
-            <input value={email} onChange={e => setEmail(e.target.value)} autoComplete="username" />
+            <input type="email" value={email} onChange={e => setEmail(e.target.value)} autoComplete="username" required />
           </label>
           <label>
             Password
-            <input type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password" />
+            <input type="password" value={password} onChange={e => setPassword(e.target.value)} autoComplete="current-password" required />
           </label>
           <label>
-            TOTP (if enrolled)
-            <input value={totp} onChange={e => setTotp(e.target.value)} inputMode="numeric" autoComplete="one-time-code" />
+            Authenticator code <span className="optional">if you have set one up</span>
+            <input value={totp} onChange={e => setTotp(e.target.value)} inputMode="numeric" autoComplete="one-time-code" maxLength={8} />
           </label>
-          <button className="primary" disabled={busy || !email || !password} onClick={() => void doLogin()}>
+          <details className="org-code">
+            <summary>Organisation: <strong>{tenantId || 'not set'}</strong></summary>
+            <label>
+              Organisation code
+              <input value={tenantId} onChange={e => setTenantId(e.target.value)} autoComplete="organization" required />
+            </label>
+          </details>
+          <button className="primary" type="submit" disabled={busy || !email || !password}>
             {busy ? 'Signing in…' : 'Sign in'}
           </button>
           <ErrMsg msg={error} />
-        </div>
+        </form>
       </main>
     );
   }
 
-  return (
-    <main className="shell">
-      <header className="topbar">
-        <h1>PFAEngine Ops <span className="tenant">· {tenantId}</span></h1>
-        <nav className="staff-nav" aria-label="Portal sections">
-          {NAV.map(n => (
-            <button
+  const current = NAV.find(n => n.id === view);
+  const nav = (
+    <nav className="side-nav" id="side-nav" aria-label="Portal sections">
+      {NAV_GROUPS.map(g => (
+        <div className="nav-group" key={g.title}>
+          <p className="nav-group-title">{g.title}</p>
+          {g.items.map(n => (
+            <a
               key={n.id}
-              type="button"
+              href={`/${n.id}`}
               className={view === n.id ? 'active' : undefined}
               aria-current={view === n.id ? 'page' : undefined}
-              onClick={() => setView(n.id)}
+              onClick={e => { e.preventDefault(); setView(n.id); }}
             >
               {n.label}
-            </button>
+            </a>
           ))}
-        </nav>
+        </div>
+      ))}
+    </nav>
+  );
+
+  return (
+    <div className={menuOpen ? 'app menu-open' : 'app'}>
+      <header className="topbar">
+        <button
+          type="button"
+          className="menu-toggle"
+          aria-expanded={menuOpen}
+          aria-controls="side-nav"
+          onClick={() => setMenuOpen(o => !o)}
+        >
+          Menu
+        </button>
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true" />
+          <span className="brand-name">Pension operations</span>
+          <span className="tenant">{tenantId}</span>
+        </div>
+        <div className="topbar-user">
+          <span className="user-email">{email}</span>
+          <button type="button" onClick={() => signOut()}>Sign out</button>
+        </div>
       </header>
+      {nav}
+      <main className="shell" aria-label={current?.label}>
+      <SectionBoundary key={view} name={current?.label ?? 'This section'}>
+      <Suspense fallback={<Loading label="Loading the map…" />}>
       {view === 'cases' && <Cases api={api} />}
       {view === 'crm' && <CRM api={api} />}
       {view === 'kycops' && <KycOps api={api} />}
@@ -147,6 +240,9 @@ export default function App() {
       {view === 'empcomp' && <EmployerCompliance api={api} />}
       {view === 'accrued' && <AccruedRights api={api} />}
       {view === 'ispo' && <IspoAdmin api={api} />}
-    </main>
+      </Suspense>
+      </SectionBoundary>
+      </main>
+    </div>
   );
 }

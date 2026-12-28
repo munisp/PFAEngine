@@ -83,7 +83,7 @@ function StepRail({ locale, step }: { locale: Locale; step: 1 | 2 | 3 | 4 }) {
       >
         <div style={{ width: `${(step / 4) * 100}%` }} />
       </div>
-      <ol style={{ display: 'flex', gap: 6, flexWrap: 'wrap', listStyle: 'none', margin: 0, padding: 0 }}>
+      <ol className="step-list">
         {STEP_KEYS.map((key, i) => {
           const n = i + 1
           const done = n < step
@@ -91,9 +91,8 @@ function StepRail({ locale, step }: { locale: Locale; step: 1 | 2 | 3 | 4 }) {
           return (
             <li
               key={key}
-              className="badge"
+              className={`step ${current ? 'current' : done ? 'done' : 'upcoming'}`}
               aria-current={current ? 'step' : undefined}
-              style={current ? undefined : { opacity: done ? 0.85 : 0.45 }}
             >
               {done ? `✓ ${t(locale, key)}` : t(locale, key)}
             </li>
@@ -734,7 +733,7 @@ export default function Kyc({ api, session, locale }: Props) {
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                   <div>
                     <b>{t(locale, `kyc.kind.${d.kind}`)}</b>
-                    <div style={{ fontSize: 12, opacity: 0.75 }}>
+                    <div className="muted" style={{ fontSize: 12 }}>
                       {d.filename} · {new Date(d.submitted_at).toLocaleDateString()}
                     </div>
                   </div>
