@@ -66,6 +66,9 @@ func main() {
 		defer db.Close()
 		onbRepo = store.NewOnboardingRepo(db)
 		log.Printf("employer-portal: DATABASE_URL set — onboarding persists to Postgres")
+		empRepo := store.NewSnapshotRepo(db)
+		empSink = empRepo
+		restoreEmployers(empRepo, appx.Env("CASEMGMT_TENANTS", appx.Env("DEFAULT_TENANT", "demo")))
 	}
 	onb = onboarding.NewPersistentStore(onboarding.NewStore(aud), onbRepo)
 
@@ -106,6 +109,7 @@ func main() {
 		employers[e.ID] = &e
 		caseByEmployer[e.ID] = c.ID
 		mu.Unlock()
+		saveEmployer(e.ID)
 		_ = onb.LinkRef(r.Context(), tenant, c.ID, e.ID)
 		aud.Append(audit.Record{TenantID: e.TenantID, Actor: "employer-portal", Action: "employer.registered", EntityType: "employer", EntityID: e.ID, After: map[string]any{"employer": e, "case_id": c.ID}})
 		// Wave 30: employer.registered auto-opens the KYB business review
@@ -174,6 +178,7 @@ func main() {
 		mu.Lock()
 		emp.Compliance = "COMPLIANT"
 		mu.Unlock()
+		saveEmployer(emp.ID)
 		aud.Append(audit.Record{TenantID: emp.TenantID, Actor: approver, Action: "employer.activated", EntityType: "employer", EntityID: emp.ID, After: map[string]any{"case_id": caseID, "compliance_state": "COMPLIANT"}})
 		c, _ := onb.Get(r.Context(), emp.TenantID, caseID)
 		appx.JSON(w, 200, map[string]any{"employer_id": emp.ID, "compliance_state": emp.Compliance, "case": c})

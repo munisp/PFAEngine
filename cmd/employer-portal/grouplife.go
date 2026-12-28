@@ -324,6 +324,7 @@ func glApplyComplianceEffect(emp *Employer) {
 	}
 	emp.Compliance = "WATCH"
 	mu.Unlock()
+	saveEmployer(emp.ID)
 	aud.Append(audit.Record{TenantID: emp.TenantID, Actor: "system",
 		Action: "employer.compliance_degraded", EntityType: "employer", EntityID: emp.ID,
 		After: map[string]any{
