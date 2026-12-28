@@ -133,7 +133,7 @@ describe('BranchMap without WebGL (SVG fallback)', () => {
     render(<BranchMap api={api} />);
     await screen.findByTestId('schematic-map');
     expect(fakes.FakeMap.instances).toHaveLength(0);
-    expect(screen.getByText(/WebGL unavailable/)).toBeTruthy();
+    expect(screen.getByText(/Showing a simple map on this device/)).toBeTruthy();
   });
 
   it('schematic click also queries nearest branches', async () => {
