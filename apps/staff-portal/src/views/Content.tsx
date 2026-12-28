@@ -11,7 +11,7 @@ export default function Content({ api }: { api: Api }) {
     <section>
       <h2>Content &amp; disclosures</h2>
       <nav className="toolbar" aria-label="Content tabs">
-        <button onClick={() => setTab('news')} className={tab === 'news' ? 'primary' : undefined}>News CMS</button>
+        <button onClick={() => setTab('news')} className={tab === 'news' ? 'primary' : undefined}>News</button>
         <button onClick={() => setTab('disclosures')} className={tab === 'disclosures' ? 'primary' : undefined}>Disclosures</button>
       </nav>
       {tab === 'news' ? <NewsCMS api={api} /> : <Disclosures api={api} />}
@@ -54,7 +54,7 @@ function NewsCMS({ api }: { api: Api }) {
       <div className="toolbar">
         <input placeholder="Title" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} style={{ width: 280 }} />
         <select value={form.category} onChange={e => setForm({ ...form, category: e.target.value })} aria-label="Category">
-          {CATEGORIES.map(c => <option key={c}>{c}</option>)}
+          {CATEGORIES.map(c => <option key={c} value={c}>{plainLabel(c)}</option>)}
         </select>
         <label><input type="checkbox" checked={form.pinned} onChange={e => setForm({ ...form, pinned: e.target.checked })} /> Pinned</label>
       </div>
@@ -157,7 +157,7 @@ function Disclosures({ api }: { api: Api }) {
       </Notice>
       <div className="toolbar">
         <select value={form.kind} onChange={e => setForm({ ...form, kind: e.target.value })} aria-label="Disclosure kind">
-          {KINDS.map(k => <option key={k}>{k}</option>)}
+          {KINDS.map(k => <option key={k} value={k}>{plainLabel(k)}</option>)}
         </select>
         <input placeholder="Title" value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} style={{ width: 220 }} />
         <input placeholder='Period (e.g. "2025" or "2025-Q3")' value={form.period} onChange={e => setForm({ ...form, period: e.target.value })} style={{ width: 180 }} />

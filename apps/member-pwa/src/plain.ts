@@ -4,8 +4,8 @@ const WORDS: Record<string, string> = {
   CLAIM: 'Claim', ENQUIRY: 'Question', COMPLAINT: 'Complaint', SERVICE_REQUEST: 'Request',
   GENERAL: 'Question', KYC_REVIEW: 'Identity document', RECORD_UPDATE: 'Record update',
   RECON_BREAK: 'Payment check', OPEN: 'Open', IN_PROGRESS: 'In progress', PENDING: 'Waiting',
-  RESOLVED: 'Resolved', CLOSED: 'Closed', ESCALATED: 'With a senior officer',
-  BIRTH_CERTIFICATE: 'birth certificate', PASSPORT_PHOTO: 'passport photo', NIN_SLIP: 'NIN slip',
+  RESOLVED: 'Resolved', BOOKED: 'Booked', CHECKED_IN: 'Checked in', DONE: 'Done', CANCELLED: 'Cancelled', NO_SHOW: 'Missed', CLOSED: 'Closed', ESCALATED: 'With a senior officer',
+  BIRTH_CERTIFICATE: 'birth certificate', PASSPORT_PHOTO: 'passport photo', NIN_SLIP: 'NIN slip', PINNED: 'Pinned',
   ID_CARD: 'ID card', UTILITY_BILL: 'utility bill',
   AUDITED_RSA_FUND: 'Audited fund accounts', AUDITED_COMPANY: 'Audited company accounts',
   ANNUAL_REPORT: 'Annual report', QUARTERLY_RETURN: 'Quarterly return', QUARTERLY_RETURNS: 'Quarterly returns',
@@ -27,6 +27,6 @@ export function plainSubject(s: string): string {
   return s
     .replace(/^KYC document review:\s*/i, 'Identity document to check: ')
     .replace(/\s*\([^)]*\.(pdf|jpe?g|png)\)/gi, '')
-    .replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g, (m) => plainCode(m).toLowerCase())
+    .replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g, (m) => { const w = plainCode(m); return /^[A-Z][a-z]/.test(w) ? w.charAt(0).toLowerCase() + w.slice(1) : w })
     .replace(/^Benefit claim prs-\d+$/i, 'My benefit claim')
 }

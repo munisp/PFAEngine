@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { plainCode } from '../plain'
 import type { Api, Appointment, Branch } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
@@ -15,7 +16,7 @@ function tomorrowISO(): string {
 /** slotLabel renders a slot index as a clock time when the branch's
     open_hours look like "HH:MM-HH:MM", else falls back to "Slot n". */
 function slotLabel(branch: Branch, slot: number, fallback: string): string {
-  const m = /^(\d{2}):(\d{2})/.exec(branch.open_hours)
+  const m = /(\d{2}):(\d{2})/.exec(branch.open_hours)
   if (!m) return `${fallback} ${slot}`
   const mins = Number(m[1]) * 60 + Number(m[2]) + slot * branch.slot_minutes
   const hh = String(Math.floor(mins / 60) % 24).padStart(2, '0')
@@ -187,16 +188,23 @@ export default function Bookings({ api, session, locale }: Props) {
             <li key={a.id}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                 <div>
-                  <b>{a.date} · {t(locale, 'bookings.slot')} {a.slot}</b>
-                  <div style={{ fontSize: 12, opacity: 0.75 }}>
-                    {a.purpose} · {a.branch_id}
-                  </div>
+                  {(() => {
+                    const br = branches.find((b) => b.id === a.branch_id)
+                    return (
+                      <>
+                        <b>{new Date(a.date + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })} · {br ? slotLabel(br, a.slot, t(locale, 'bookings.slot')) : `${t(locale, 'bookings.slot')} ${a.slot}`}</b>
+                        <div style={{ fontSize: 12, opacity: 0.75 }}>
+                          {a.purpose}{br ? ` · ${br.name}` : ''}
+                        </div>
+                      </>
+                    )
+                  })()}
                 </div>
                 <span style={{
                   alignSelf: 'center', fontSize: 12, padding: '2px 8px', borderRadius: 10,
                   background: statusChipBg(a.status),
                 }}>
-                  {a.status}
+                  {plainCode(a.status)}
                 </span>
               </div>
             </li>
