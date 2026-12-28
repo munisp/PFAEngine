@@ -167,7 +167,11 @@ func TestEKYCFailClosedEndToEnd(t *testing.T) {
 	}
 
 	// staff override approves
-	rr = do(t, h, "POST", "/api/v1/ekyc/sessions/"+sid+"/override", "t1", `{"approve":true,"note":"verified"}`)
+	rr = doRole(t, h, "POST", "/api/v1/ekyc/sessions/"+sid+"/override", "t1", "MEMBER", `{"approve":true,"note":"self"}`)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("member override must be 403, got %d", rr.Code)
+	}
+	rr = doStaff(t, h, "POST", "/api/v1/ekyc/sessions/"+sid+"/override", "t1", "checker@pfa.test", `{"approve":true,"note":"verified"}`)
 	if rr.Code != 200 || !strings.Contains(rr.Body.String(), "AUTO_APPROVE") {
 		t.Fatalf("override: %d %s", rr.Code, rr.Body)
 	}

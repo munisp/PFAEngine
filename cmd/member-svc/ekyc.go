@@ -46,6 +46,9 @@ func (d *deps) ekycGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) ekycList(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	ss := d.ekyc.List(httpsrv.TenantOf(r), r.URL.Query().Get("state"))
 	httpsrv.WriteJSON(w, 200, map[string]any{"sessions": ss})
 }
@@ -117,6 +120,9 @@ func (d *deps) ekycDecide(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) ekycOverride(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	var in struct {
 		Approve bool   `json:"approve"`
 		Note    string `json:"note"`

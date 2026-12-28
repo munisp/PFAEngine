@@ -51,7 +51,7 @@ export default function VerificationOps({ api }: { api: Api }) {
 
   return (
     <section>
-      <h2>Verification triggers</h2>
+      <h2>Verification</h2>
       <div className="toolbar" role="group" aria-label="Filter triggers by state">
         <button onClick={() => setFilter('')} className={filter === '' ? 'primary' : undefined}>All</button>
         {STATE_FILTERS.map(f => (
@@ -196,7 +196,7 @@ function MemberSummary({ api, memberId, trigger, onAck, onClose }: {
       {!loading && err && <ErrMsg msg={err} />}
       {!loading && !err && status && (
         <>
-          <h4>eKYC</h4>
+          <h4>Identity check</h4>
           {status.kyc ? (
             <p className="muted">
               <Badge label={status.kyc.decision || status.kyc.state} />
@@ -205,20 +205,20 @@ function MemberSummary({ api, memberId, trigger, onAck, onClose }: {
           ) : (
             <p className="muted">No eKYC session on record.</p>
           )}
-          <h4>KYB businesses</h4>
+          <h4>Business checks</h4>
           {(status.kyb ?? []).length === 0 && <p className="muted">None on record.</p>}
           {(status.kyb ?? []).map(b => (
             <p key={b.employer_id || b.name} className="muted">
               {b.name} <Badge label={b.status} />
             </p>
           ))}
-          <h4>Liveness pairing</h4>
+          <h4>Live selfie before sensitive changes</h4>
           <p className="muted">
             {status.liveness?.pairing_required
               ? `Required before: ${(status.liveness.actions ?? []).map(humanise).join(', ') || 'high-value actions'}`
               : 'Not required.'}
           </p>
-          <h4>Open triggers</h4>
+          <h4>Open reasons to check again</h4>
           {(status.triggers ?? []).filter(t => t.state === 'OPEN').length === 0 && (
             <p className="muted">None open.</p>
           )}

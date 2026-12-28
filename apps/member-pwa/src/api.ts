@@ -186,7 +186,7 @@ export class Api {
     return this.req<VerifyResponse>('POST', '/api/v1/statements/verify', input);
   }
   submitAliveProof(memberId: string, proof: AliveProof) {
-    return this.req<{ accepted: boolean }>('POST', `/api/v1/members/${memberId}/alive`, proof);
+    return this.req<{ status: string; next_due?: string; retries_left?: number }>('POST', `/api/v1/members/${memberId}/alive`, proof);
   }
 
   // ---- Tranche 19: innovation engines ----

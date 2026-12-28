@@ -52,7 +52,7 @@ func TestKYCVerifiedAdvancesOnboarding(t *testing.T) {
 			t.Fatalf("ekyc %s = %d: %s", step.path, rr.Code, rr.Body.String())
 		}
 	}
-	rr = do(t, h, http.MethodPost, "/api/v1/ekyc/sessions/"+s.ID+"/override", "t1", `{"approve":true,"note":"docs confirmed"}`)
+	rr = doStaff(t, h, http.MethodPost, "/api/v1/ekyc/sessions/"+s.ID+"/override", "t1", "checker@pfa.test", `{"approve":true,"note":"docs confirmed"}`)
 	if rr.Code != 200 {
 		t.Fatalf("override = %d: %s", rr.Code, rr.Body.String())
 	}
