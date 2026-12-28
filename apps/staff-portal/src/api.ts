@@ -63,7 +63,7 @@ export class Api {
       'POST', `/api/v1/recon/exceptions/${id}/resolve`, { resolution });
   }
   decideClaim(id: string, approver: string, approve: boolean, reason: string) {
-    return this.req<Claim>('POST', `/v1/claims/${id}/decision`, { approver, approve, reason });
+    return this.req<Claim>('POST', `/api/v1/claims/${id}/decision`, { approver, approve, reason });
   }
   auditExport(approver1: string, approver2: string) {
     return this.req<{ count: number }>('POST', '/v1/audit/export', { approver1, approver2 });

@@ -18,7 +18,7 @@ describe('member sign-in', () => {
     }))
     const onSession = vi.fn()
     render(<Login locale="en" onSession={onSession} />)
-    fireEvent.change(screen.getByLabelText('RSA PIN'), { target: { value: 'pen100' } })
+    fireEvent.change(screen.getByLabelText('RSA PIN'), { target: { value: ' PEN100 ' } })
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'secret' } })
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }))
     await waitFor(() => expect(onSession).toHaveBeenCalled())

@@ -32,7 +32,7 @@ export default function Login({ locale, onSession, notice }: Props) {
     setBusy(true)
     setError('')
     const tenant = tenantId.trim()
-    const rsaPin = pin.trim().toUpperCase()
+    const rsaPin = pin.trim()
     try {
       const anon = new Api('', tenant)
       const token = await anon.signIn(rsaPin, password)
@@ -76,7 +76,7 @@ export default function Login({ locale, onSession, notice }: Props) {
           <label>
             {t(locale, 'login.rsa_pin')}
             <input value={pin} onChange={(e) => setPin(e.target.value)} autoComplete="username"
-              autoCapitalize="characters" spellCheck={false} required />
+              autoCapitalize="none" spellCheck={false} required />
           </label>
           <label>
             {t(locale, 'login.password')}
