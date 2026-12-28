@@ -42,6 +42,13 @@ export default function Alive({ api, session, locale }: Props) {
 
   useEffect(() => () => stopCamera(), [])
 
+  useEffect(() => {
+    const v = videoRef.current
+    if (stage !== 'camera' || !v || !streamRef.current) return
+    v.srcObject = streamRef.current
+    void v.play().catch(() => setCameraFailed(true))
+  }, [stage])
+
   function stopCamera(): void {
     streamRef.current?.getTracks().forEach((track) => track.stop())
     streamRef.current = null
@@ -55,10 +62,8 @@ export default function Alive({ api, session, locale }: Props) {
         audio: false,
       })
       streamRef.current = stream
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream
-        await videoRef.current.play()
-      }
+      // The <video> only exists once the camera stage renders; the effect
+      // below attaches the stream to it.
       setStage('camera')
     } catch {
       // No camera / permission denied — the file input fallback is shown.

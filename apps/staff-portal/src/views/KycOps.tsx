@@ -87,17 +87,17 @@ function EkycTab({ api }: { api: Api }) {
         <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
           <table className="table" style={{ flex: 1 }}>
             <thead><tr>
-              <Th>ID</Th><Th>Member</Th><Th>State</Th><Th>Decision</Th><Th num>Risk</Th><Th>Flags</Th>
+              <Th>Started</Th><Th>Member</Th><Th>Progress</Th><Th>Result</Th><Th>Reasons</Th>
             </tr></thead>
             <tbody>
               {visible.map(s => (
                 <tr key={s.id} onClick={() => { setSel(s); setNote(''); }}
                   className={sel?.id === s.id ? 'selected' : undefined}
                   style={{ cursor: 'pointer' }}>
-                  <Td>{s.id}</Td><Td>{s.member_id}</Td><Td><Badge label={s.state} /></Td>
-                  <Td><Badge label={s.decision || 'PENDING'} /></Td>
-                  <Td num>{s.risk_score}</Td>
-                  <Td>{(s.risk_flags || []).map(f => <Badge key={f} label={f} tone="err" />)}</Td>
+                  <Td>{new Date(s.created_at).toLocaleString('en-NG', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</Td>
+                  <Td>{s.member_id}</Td><Td><Badge label={plainLabel(s.state)} /></Td>
+                  <Td><Badge label={s.decision ? plainLabel(s.decision) : 'In progress'} /></Td>
+                  <Td>{(s.risk_flags || []).map(f => <Badge key={f} label={plainLabel(f)} tone="warn" />)}</Td>
                 </tr>
               ))}
             </tbody>
@@ -107,39 +107,39 @@ function EkycTab({ api }: { api: Api }) {
           {sel && (
             <aside className="panel" style={{ width: 380, flex: 'none' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-                <h3 style={{ margin: 0 }}>{sel.id}</h3>
+                <h3 style={{ margin: 0 }}>Identity check for {sel.member_id}</h3>
                 <button className="ghost" onClick={() => setSel(null)} aria-label="Close detail">×</button>
               </div>
               <p>
-                {sel.member_id} · <Badge label={sel.state} /> <Badge label={sel.decision || 'PENDING'} />
-                {sel.case_id && <span className="muted"> · case {sel.case_id}</span>}
+                <Badge label={plainLabel(sel.state)} /> <Badge label={sel.decision ? plainLabel(sel.decision) : 'In progress'} />
               </p>
               <p className="muted">
-                Started {new Date(sel.created_at).toLocaleString()}
+                Started {new Date(sel.created_at).toLocaleString('en-NG')}
               </p>
-              <h4>Verification scores</h4>
-              <p className="muted">
-                NIN {sel.nin_verified ? '✅' : '❌'} · BVN {sel.bvn_verified ? '✅' : '❌'} ·
-                Liveness {(sel.liveness_score * 100).toFixed(1)}% · Face cosine {sel.face_score.toFixed(3)} ·
-                Risk {sel.risk_score}
-              </p>
+              <h4>What was checked</h4>
+              <ul className="plain-list" style={{ flexDirection: 'column', gap: 4 }}>
+                <li>NIN: {sel.nin_verified ? 'confirmed with the national identity records' : 'not confirmed'}</li>
+                <li>BVN: {sel.bvn_verified ? 'confirmed' : 'not given'}</li>
+                <li>Live person in front of the camera: {Math.round((sel.liveness_score || 0) * 100)}% sure</li>
+                <li>Selfie matches the ID photo: {Math.round(Math.max(0, sel.face_score || 0) * 100)}% similar</li>
+              </ul>
               {(sel.risk_flags || []).length > 0 && (
                 <p>
-                  {(sel.risk_flags || []).map(f => <Badge key={f} label={f} tone="err" />)}
+                  {(sel.risk_flags || []).map(f => <Badge key={f} label={plainLabel(f)} tone="warn" />)}
                 </p>
               )}
               <h4>History</h4>
               <ul style={{ paddingLeft: 16, margin: '4px 0', maxHeight: 160, overflow: 'auto' }}>
                 {(sel.history || []).map((h, i) => (
                   <li key={i} style={{ fontSize: 12 }}>
-                    {new Date(h.at).toLocaleString()} — <b>{h.actor}</b> {h.action}
-                    {h.detail && <span className="muted"> ({h.detail})</span>}
+                    {new Date(h.at).toLocaleString('en-NG', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })} — {plainLabel(h.action)}
+                    {h.actor && !/^(member-svc|system|ekyc)/.test(h.actor) && <span className="muted"> by {h.actor}</span>}
                   </li>
                 ))}
               </ul>
               {sel.decision === 'MANUAL_REVIEW' && (
                 <>
-                  <h4>Override decision</h4>
+                  <h4>Your decision</h4>
                   <input
                     placeholder="Decision note"
                     value={note}
