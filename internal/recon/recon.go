@@ -17,6 +17,7 @@ import (
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/ledgerswitch"
 	"github.com/munisp/pfaengine/internal/money"
+	"github.com/munisp/pfaengine/internal/persist"
 )
 
 // Receipt is a custodian/PCRS remittance receipt line.
@@ -98,6 +99,7 @@ type Engine struct {
 	// detection per tenant/employer/period.
 	scheduled map[periodKey]money.Kobo
 	remitted  map[periodKey]money.Kobo
+	sink      persist.Sink     // nil in pure in-memory mode (see persist.go)
 	bus       events.Publisher // nil = no-op (SetBus)
 }
 
@@ -195,6 +197,7 @@ func (e *Engine) Reconcile(sched *contribution.Schedule, receipts []Receipt) Mat
 			ex.Received = 0
 		}
 		e.exceptions[ex.ID] = ex
+		e.saveLocked(ex)
 		e.suspense[sched.EmployerID] += ex.Expected - ex.Received
 		res.ExceptionCnt++
 		res.ExceptionIDs = append(res.ExceptionIDs, ex.ID)
@@ -212,6 +215,7 @@ func (e *Engine) Reconcile(sched *contribution.Schedule, receipts []Receipt) Mat
 			Expected: 0, Received: r.Amount, RaisedAt: time.Now().UTC(),
 		}
 		e.exceptions[ex.ID] = ex
+		e.saveLocked(ex)
 		e.suspense[r.EmployerID] += r.Amount
 		res.ExceptionIDs = append(res.ExceptionIDs, ex.ID)
 		envs = append(envs, exceptionRaisedEvent(ex))
@@ -277,6 +281,7 @@ func (e *Engine) resolveLocked(id, resolution, actor string) (*Exception, error)
 	ex.Resolution = resolution
 	ex.ResolvedBy = actor
 	ex.ResolvedAt = time.Now().UTC()
+	e.saveLocked(ex)
 	e.suspense[ex.EmployerID] -= ex.Expected - ex.Received
 	return ex, nil
 }

@@ -870,6 +870,17 @@ func main() {
 				continue
 			}
 			log.Printf("member-svc: ledger journal restored for %s: %d entries", t, n)
+			if d.innovateRepo != nil {
+				if fcs, err := d.innovateRepo.FraudCases(context.Background(), t, false); err == nil {
+					ids := make([]string, len(fcs))
+					for i, c := range fcs {
+						ids[i] = c.ID
+					}
+					d.fraud.ResumeCaseSeq(ids)
+				} else {
+					log.Printf("member-svc: fraud case ids %s: %v", t, err)
+				}
+			}
 		}
 	} else {
 		log.Printf("member-svc: DATABASE_URL unset — ledger is in-memory only (state evaporates on restart)")
@@ -1124,6 +1135,7 @@ func main() {
 		// Wave 4: retiree engine (liveness campaigns, suspension, payroll
 		// runs) survives restarts via the snapshot store.
 		d.retirees.AttachSink(snapRepo)
+		d.recon.AttachSink(snapRepo) // reconciliation exceptions survive restarts
 		d.snapRepo = snapRepo
 		tenantList := httpsrv.Getenv("CASEMGMT_TENANTS", httpsrv.Getenv("DEFAULT_TENANT", "demo"))
 		n := 0
@@ -1154,6 +1166,7 @@ func main() {
 				"regfile": d.regfile.Restore, "esg": d.esg.Restore,
 				"pricing": d.pricing.Restore, "partners": d.partners.Restore,
 				"retiree": d.retirees.Restore,
+				"recon":   d.recon.Restore,
 				// Wave 30 (Track C): App Attest counter registry.
 				"liveness_attest": d.liveness.RestoreAttestation,
 			} {
@@ -1334,6 +1347,7 @@ var apiRoutes = []routeEntry{
 	{"PUT", "/api/v1/members/{id}/locale", func(d *deps) http.HandlerFunc { return d.setLocale }},
 	{"GET", "/api/v1/members/{id}/locale", func(d *deps) http.HandlerFunc { return d.getLocale }},
 	{"GET", "/api/v1/members/{id}/balance", func(d *deps) http.HandlerFunc { return d.balance }},
+	{"POST", "/api/v1/members/{id}/rsa", func(d *deps) http.HandlerFunc { return d.openMemberRSA }},
 	{"POST", "/api/v1/members/{id}/pin/ack", func(d *deps) http.HandlerFunc { return d.ackMemberPIN }},
 	{"GET", "/api/v1/members/{id}/statement", func(d *deps) http.HandlerFunc { return d.statementJSON }},
 	{"POST", "/api/v1/statements/verify", func(d *deps) http.HandlerFunc { return d.verifyStatement }},
