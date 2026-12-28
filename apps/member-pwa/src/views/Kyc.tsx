@@ -255,9 +255,11 @@ function VerificationPanel({ api, session, locale, onRenew }: Props & { onRenew:
                 </div>
               )
             }
-            // Unknown trigger kind: show a calm humanised label, never the raw enum.
+            // Other trigger kinds: plain words, never the system's action name.
             return (
-              <div key={tg.id} className="banner" role="status">{humaniseFlag(tg.action)}</div>
+              <div key={tg.id} className="banner" role="status">
+                {t(locale, tg.action === 'open_ekyc_session' ? 'kyc.verify.started' : 'kyc.verify.other')}
+              </div>
             )
           })}
           {pairing && (

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
 import type { EkycHealth, EkycSession, EmployerRow, KybBiz, KybInput } from '../api';
-import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr, parseApiErr, plainLabel } from '../ui';
+import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr, parseApiErr, plainLabel, statusTone } from '../ui';
 
 // KYC / KYB ops — eKYC session monitoring with AI-sidecar health banner and
 // manual-review overrides, plus KYB business verification submission, screening
@@ -96,7 +96,7 @@ function EkycTab({ api }: { api: Api }) {
                   style={{ cursor: 'pointer' }}>
                   <Td>{new Date(s.created_at).toLocaleString('en-NG', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</Td>
                   <Td>{s.member_id}</Td><Td><Badge label={plainLabel(s.state)} /></Td>
-                  <Td><Badge label={s.decision ? plainLabel(s.decision) : 'In progress'} /></Td>
+                  <Td><Badge label={resultLabel(s)} tone={s.decision ? statusTone(s.decision) : 'muted'} /></Td>
                   <Td>{(s.risk_flags || []).map(f => <Badge key={f} label={plainLabel(f)} tone="warn" />)}</Td>
                 </tr>
               ))}
@@ -111,7 +111,7 @@ function EkycTab({ api }: { api: Api }) {
                 <button className="ghost" onClick={() => setSel(null)} aria-label="Close detail">×</button>
               </div>
               <p>
-                <Badge label={plainLabel(sel.state)} /> <Badge label={sel.decision ? plainLabel(sel.decision) : 'In progress'} />
+                <Badge label={plainLabel(sel.state)} /> <Badge label={resultLabel(sel)} tone={sel.decision ? statusTone(sel.decision) : 'muted'} />
               </p>
               <p className="muted">
                 Started {new Date(sel.created_at).toLocaleString('en-NG')}
@@ -402,4 +402,13 @@ function ScreeningBadges({ screening, name }: { screening: KybBiz['screening']; 
       {!s.pep && !s.sanction_hit && <Badge label="Clear" tone="ok" />}
     </span>
   );
+}
+
+/** resultLabel says who decided: an officer's approval is not automatic. */
+function resultLabel(s: EkycSession): string {
+  if (!s.decision) return 'In progress';
+  const byPerson = (s.history || []).some(h => h.action === 'OVERRIDE');
+  if (byPerson && s.decision === 'AUTO_APPROVE') return 'Approved by a reviewer';
+  if (byPerson && s.decision === 'REJECT') return 'Rejected by a reviewer';
+  return plainLabel(s.decision);
 }

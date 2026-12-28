@@ -93,7 +93,7 @@ const PLAIN: Record<string, string> = {
   KYB: 'Business check',
   KYC: 'Identity check',
   ESCALATED: 'Passed to a senior officer',
-  ACKED: 'Acknowledged',
+  ACKED: 'Seen',
   AMOUNT_MISMATCH: 'Paid amount differs from the schedule',
   UNMATCHED_RECEIPT: 'Money received with no schedule line',
   UNKNOWN_PIN: 'Pension PIN not recognised',

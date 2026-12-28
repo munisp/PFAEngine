@@ -42,11 +42,11 @@ describe('VerificationOps view', () => {
   it('renders the trigger queue with humanised types, states and ages', async () => {
     render(<VerificationOps api={fakeApi()} />);
     await waitFor(() => expect(screen.getByText('mem-1')).toBeTruthy());
-    expect(screen.getByText('open ekyc session')).toBeTruthy();
-    expect(screen.getByText('flag device review')).toBeTruthy();
+    expect(screen.getByText('Identity check started')).toBeTruthy();
+    expect(screen.getByText('Sign-in from a new device')).toBeTruthy();
     // State badges (the filter buttons share the same labels, hence all-by).
     expect(screen.getAllByText('Open').length).toBeGreaterThan(1);
-    expect(screen.getAllByText('Acknowledged').length).toBeGreaterThan(1);
+    expect(screen.getAllByText('Seen').length).toBeGreaterThan(1);
     expect(screen.getByText('2h')).toBeTruthy();
     expect(screen.getByText('1d')).toBeTruthy();
     // Acked rows show who acknowledged them.
@@ -67,13 +67,13 @@ describe('VerificationOps view', () => {
     await waitFor(() => expect(screen.getByText('mem-1')).toBeTruthy());
 
     // No ack is filed until the officer confirms in the dialog.
-    fireEvent.click(screen.getByRole('button', { name: 'Ack' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mark as seen' }));
     const dialog = screen.getByRole('alertdialog');
     expect(dialog).toBeTruthy();
     expect(api.verificationTriggerAck).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText('Acknowledgement note'), { target: { value: 'Doc chase scheduled' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm ack' }));
+    fireEvent.change(screen.getByLabelText('Note'), { target: { value: 'Doc chase scheduled' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
     await waitFor(() => expect(api.verificationTriggerAck).toHaveBeenCalledWith('tr-1', 'Doc chase scheduled'));
     // Dialog closes and the queue refreshes.
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
