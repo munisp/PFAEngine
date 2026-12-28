@@ -42,11 +42,11 @@ describe('VerificationOps view', () => {
   it('renders the trigger queue with humanised types, states and ages', async () => {
     render(<VerificationOps api={fakeApi()} />);
     await waitFor(() => expect(screen.getByText('mem-1')).toBeTruthy());
-    expect(screen.getByText('open ekyc session')).toBeTruthy();
-    expect(screen.getByText('flag device review')).toBeTruthy();
+    expect(screen.getByText('Identity check started')).toBeTruthy();
+    expect(screen.getByText('Sign-in from a new device')).toBeTruthy();
     // State badges (the filter buttons share the same labels, hence all-by).
-    expect(screen.getAllByText('OPEN').length).toBeGreaterThan(1);
-    expect(screen.getAllByText('ACKED').length).toBeGreaterThan(1);
+    expect(screen.getAllByText('Open').length).toBeGreaterThan(1);
+    expect(screen.getAllByText('Seen').length).toBeGreaterThan(1);
     expect(screen.getByText('2h')).toBeTruthy();
     expect(screen.getByText('1d')).toBeTruthy();
     // Acked rows show who acknowledged them.
@@ -57,7 +57,7 @@ describe('VerificationOps view', () => {
     const api = fakeApi();
     render(<VerificationOps api={api} />);
     await waitFor(() => expect(screen.getByText('mem-1')).toBeTruthy());
-    fireEvent.click(screen.getByRole('button', { name: 'OPEN' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Open' }));
     await waitFor(() => expect(api.verificationTriggers).toHaveBeenCalledWith('OPEN'));
   });
 
@@ -67,13 +67,13 @@ describe('VerificationOps view', () => {
     await waitFor(() => expect(screen.getByText('mem-1')).toBeTruthy());
 
     // No ack is filed until the officer confirms in the dialog.
-    fireEvent.click(screen.getByRole('button', { name: 'Ack' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Mark as seen' }));
     const dialog = screen.getByRole('alertdialog');
     expect(dialog).toBeTruthy();
     expect(api.verificationTriggerAck).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getByLabelText('Acknowledgement note'), { target: { value: 'Doc chase scheduled' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm ack' }));
+    fireEvent.change(screen.getByLabelText('Note'), { target: { value: 'Doc chase scheduled' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
     await waitFor(() => expect(api.verificationTriggerAck).toHaveBeenCalledWith('tr-1', 'Doc chase scheduled'));
     // Dialog closes and the queue refreshes.
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
@@ -86,7 +86,7 @@ describe('VerificationOps view', () => {
     fireEvent.click(screen.getByText('mem-1'));
 
     await waitFor(() => expect(screen.getByLabelText(/Verification summary for mem-1/)).toBeTruthy());
-    await waitFor(() => expect(screen.getByText('AUTO_APPROVE')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText('Approved automatically')).toBeTruthy());
     expect(screen.getByText('Ada Ltd')).toBeTruthy();
     // Liveness pairing requirement is visible with the humanised action.
     expect(screen.getByText(/Required before: withdrawal/)).toBeTruthy();

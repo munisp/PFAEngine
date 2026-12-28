@@ -14,7 +14,7 @@ export default function AuditExport({ api }: { api: Api }) {
     setBusy(true); setMsg(''); setOk('');
     try {
       const r = await api.auditExport(a1.trim(), a2.trim());
-      setOk(`Exported ${r.count} hash-chained events for PenCom inspection.`);
+      setOk(`Exported ${r.count} recorded actions for the PenCom inspection.`);
     } catch (e) {
       const err = parseApiErr(e);
       setMsg(/dual|approver|distinct/i.test(err.detail)
@@ -29,7 +29,7 @@ export default function AuditExport({ api }: { api: Api }) {
     <section>
       <h2>Audit export (dual control)</h2>
       <p className="muted">
-        Export the hash-chained audit trail for a PenCom inspection. Two different officers must
+        Export the tamper-proof record of every action for a PenCom inspection. Two different officers must
         approve the export — the button stays pending until the export lands, so it cannot be
         requested twice.
       </p>

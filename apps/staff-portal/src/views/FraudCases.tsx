@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
-import { Empty, ErrMsg, Loading, humanApiErr } from '../ui';
+import { Empty, ErrMsg, Loading, humanApiErr, plainLabel } from '../ui';
 
 // Fraud case workbench: ML + rules flagged transactions queue for
 // investigators (fraud engine, internal/fraud; served by member-svc).
@@ -14,7 +14,7 @@ export default function FraudCases({ api }: { api: Api }) {
   const load = useCallback(() => {
     setLoading(true); setMsg('');
     api.fraudCases(true)
-      .then(r => setCases(r.cases ?? []))
+      .then(r => setCases([...(r.cases ?? [])].sort((a, b) => b.id.localeCompare(a.id))))
       .catch(e => setMsg(humanApiErr(e)))
       .finally(() => setLoading(false));
   }, [api]);
@@ -24,7 +24,7 @@ export default function FraudCases({ api }: { api: Api }) {
     setPendingId(id); setMsg(''); setOk('');
     try {
       await api.fraudResolve(id, status);
-      setOk(`Case ${id} resolved as ${status}.`);
+      setOk(`Case ${id} marked: ${plainLabel(status).toLowerCase()}.`);
       load();
     } catch (e) {
       setMsg(humanApiErr(e));
@@ -34,7 +34,7 @@ export default function FraudCases({ api }: { api: Api }) {
 
   return (
     <section>
-      <h2>Fraud case queue</h2>
+      <h2>Fraud cases</h2>
       <div className="toolbar">
         <button onClick={load} disabled={loading}>{loading ? 'Refreshing…' : 'Refresh'}</button>
       </div>
@@ -42,18 +42,18 @@ export default function FraudCases({ api }: { api: Api }) {
       <ErrMsg msg={msg} />
       {loading && <Loading label="Loading fraud cases…" />}
       {!loading && cases.length === 0 && !msg && (
-        <Empty title="No open cases" hint="ML- and rules-flagged transactions will appear here for investigation." />
+        <Empty title="No open cases" hint="Transactions the checks stop appear here for review." />
       )}
       {!loading && cases.length > 0 && (
         <table className="table">
-          <thead><tr><th>Case</th><th>Member</th><th className="num">Score</th><th>Signals</th><th>Resolve</th></tr></thead>
+          <thead><tr><th>Case</th><th>Member account</th><th className="num">Risk score</th><th>Why it was stopped</th><th>Resolve</th></tr></thead>
           <tbody>
             {cases.map((c: any) => (
               <tr key={c.id}>
                 <td>{c.id}</td>
                 <td>{c.member_id}</td>
                 <td className="num"><strong>{c.score}</strong></td>
-                <td>{(c.signals ?? []).join(', ')}</td>
+                <td>{(c.signals ?? []).map(plainLabel).join(' · ')}</td>
                 <td>
                   <span className="row-actions">
                     <button className="danger" disabled={!!pendingId} onClick={() => void resolve(c.id, 'CONFIRMED_FRAUD')}>

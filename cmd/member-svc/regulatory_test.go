@@ -167,7 +167,11 @@ func TestEKYCFailClosedEndToEnd(t *testing.T) {
 	}
 
 	// staff override approves
-	rr = do(t, h, "POST", "/api/v1/ekyc/sessions/"+sid+"/override", "t1", `{"approve":true,"note":"verified"}`)
+	rr = doRole(t, h, "POST", "/api/v1/ekyc/sessions/"+sid+"/override", "t1", "MEMBER", `{"approve":true,"note":"self"}`)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("member override must be 403, got %d", rr.Code)
+	}
+	rr = doStaff(t, h, "POST", "/api/v1/ekyc/sessions/"+sid+"/override", "t1", "checker@pfa.test", `{"approve":true,"note":"verified"}`)
 	if rr.Code != 200 || !strings.Contains(rr.Body.String(), "AUTO_APPROVE") {
 		t.Fatalf("override: %d %s", rr.Code, rr.Body)
 	}
@@ -175,7 +179,7 @@ func TestEKYCFailClosedEndToEnd(t *testing.T) {
 
 func TestKYBEndToEnd(t *testing.T) {
 	h := newTestDeps().handler()
-	rr := do(t, h, "POST", "/api/v1/kyb/businesses", "t1", `{
+	rr := doStaff(t, h, "POST", "/api/v1/kyb/businesses", "t1", "maker@pfa.test", `{
 		"employer_id":"emp1","name":"Acme Ltd","rc_number":"RC123456","tin":"12345678",
 		"directors":[{"name":"Amara Okafor","dob":"1980-05-05","role":"MD"}],
 		"ubos":[{"name":"Amara Okafor","dob":"1980-05-05","ownership_pct":60}],
@@ -184,13 +188,13 @@ func TestKYBEndToEnd(t *testing.T) {
 		t.Fatalf("kyb submit: %d %s", rr.Code, rr.Body)
 	}
 	// bad RC rejected
-	rr = do(t, h, "POST", "/api/v1/kyb/businesses", "t1",
+	rr = doStaff(t, h, "POST", "/api/v1/kyb/businesses", "t1", "maker@pfa.test",
 		`{"employer_id":"emp2","name":"Bad","rc_number":"XX1","directors":[],"ubos":[]}`)
 	if rr.Code != 400 {
 		t.Fatalf("bad RC must be 400, got %d", rr.Code)
 	}
 	// no UBO >= 25% -> manual review with case
-	rr = do(t, h, "POST", "/api/v1/kyb/businesses", "t1", `{
+	rr = doStaff(t, h, "POST", "/api/v1/kyb/businesses", "t1", "maker@pfa.test", `{
 		"employer_id":"emp3","name":"Fragile Ltd","rc_number":"RC99999",
 		"directors":[{"name":"A B","dob":"1970-01-01"}],
 		"ubos":[{"name":"A B","dob":"1970-01-01","ownership_pct":10},{"name":"C D","dob":"1971-01-01","ownership_pct":10}],
@@ -203,7 +207,13 @@ func TestKYBEndToEnd(t *testing.T) {
 	if biz["status"] != "MANUAL_REVIEW" || biz["case_id"] == "" {
 		t.Fatalf("expected manual review with case: %s", rr.Body)
 	}
-	rr = do(t, h, "POST", "/api/v1/kyb/businesses/"+biz["id"].(string)+"/review", "t1",
+	// The officer who submitted it cannot review it.
+	rr = doStaff(t, h, "POST", "/api/v1/kyb/businesses/"+biz["id"].(string)+"/review", "t1", "maker@pfa.test",
+		`{"approve":true,"note":"self"}`)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("self review must be 403, got %d %s", rr.Code, rr.Body)
+	}
+	rr = doStaff(t, h, "POST", "/api/v1/kyb/businesses/"+biz["id"].(string)+"/review", "t1", "checker@pfa.test",
 		`{"approve":true,"note":"structure confirmed"}`)
 	if rr.Code != 200 || !strings.Contains(rr.Body.String(), "VERIFIED") {
 		t.Fatalf("kyb review: %d %s", rr.Code, rr.Body)
@@ -212,8 +222,18 @@ func TestKYBEndToEnd(t *testing.T) {
 
 func TestKYBRoutesRequireJSON(t *testing.T) {
 	h := newTestDeps().handler()
-	rr := do(t, h, "POST", "/api/v1/kyb/businesses", "t1", `{bad json`)
+	rr := doStaff(t, h, "POST", "/api/v1/kyb/businesses", "t1", "maker@pfa.test", `{bad json`)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", rr.Code)
+	}
+}
+
+func TestKYBRoutesAreStaffOnly(t *testing.T) {
+	h := newTestDeps().handler()
+	for _, rt := range [][2]string{{"GET", "/api/v1/kyb/businesses"}, {"POST", "/api/v1/kyb/businesses"}, {"GET", "/api/v1/kyb/businesses/kb-000001"}} {
+		rr := doRole(t, h, rt[0], rt[1], "t1", "MEMBER", `{}`)
+		if rr.Code != http.StatusForbidden {
+			t.Errorf("%s %s as member: %d", rt[0], rt[1], rr.Code)
+		}
 	}
 }

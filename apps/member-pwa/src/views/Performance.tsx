@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { fundName } from '../fund'
 import type { Api, FundPerf } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
@@ -62,7 +63,7 @@ export default function Performance({ api, locale }: Props) {
       {perf.map((p) => (
         <section className="card" key={p.fund_id}>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'baseline' }}>
-            <h3>Fund {p.fund_id}</h3>
+            <h3>{fundName(p.fund_id)}</h3>
             <span className="muted" style={{ fontSize: 12 }}>
               {t(locale, 'performance.as_of')} {new Date(p.as_of).toLocaleDateString()}
             </span>

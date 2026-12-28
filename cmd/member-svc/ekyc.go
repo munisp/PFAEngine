@@ -9,6 +9,7 @@ package main
 // numbers, TINs, directors and UBOs (25% rule) with sanctions screening.
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/munisp/pfaengine/internal/docupload"
@@ -45,6 +46,9 @@ func (d *deps) ekycGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) ekycList(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	ss := d.ekyc.List(httpsrv.TenantOf(r), r.URL.Query().Get("state"))
 	httpsrv.WriteJSON(w, 200, map[string]any{"sessions": ss})
 }
@@ -116,6 +120,9 @@ func (d *deps) ekycDecide(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) ekycOverride(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	var in struct {
 		Approve bool   `json:"approve"`
 		Note    string `json:"note"`
@@ -145,6 +152,9 @@ func (d *deps) ekycHealth(w http.ResponseWriter, r *http.Request) {
 // ---- KYB business verification -------------------------------------------------
 
 func (d *deps) kybSubmit(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	var in struct {
 		EmployerID string       `json:"employer_id"`
 		Name       string       `json:"name"`
@@ -168,6 +178,9 @@ func (d *deps) kybSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) kybGet(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	b, err := d.kyb.Get(httpsrv.TenantOf(r), r.PathValue("id"))
 	if err != nil {
 		httpsrv.WriteError(w, 404, "NOT_FOUND", err)
@@ -177,11 +190,17 @@ func (d *deps) kybGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *deps) kybList(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	bs := d.kyb.List(httpsrv.TenantOf(r), r.URL.Query().Get("status"))
 	httpsrv.WriteJSON(w, 200, map[string]any{"businesses": bs})
 }
 
 func (d *deps) kybReview(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
 	var in struct {
 		Approve bool   `json:"approve"`
 		Note    string `json:"note"`
@@ -191,6 +210,10 @@ func (d *deps) kybReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	b, err := d.kyb.Review(httpsrv.TenantOf(r), r.PathValue("id"), in.Approve, actorOf(r), in.Note)
+	if errors.Is(err, kyb.ErrSelfReview) {
+		httpsrv.WriteError(w, http.StatusForbidden, "SELF_REVIEW", err)
+		return
+	}
 	if err != nil {
 		httpsrv.WriteError(w, 400, "BAD_REQUEST", err)
 		return

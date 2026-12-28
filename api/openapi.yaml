@@ -15,6 +15,10 @@ paths:
       summary: Create member profile; returns person_id; triggers KYC workflow
       tags: [Onboarding & KYC]
       responses: { '201': { description: Created } }
+    get:
+      summary: Staff list of members, newest first, with their fund
+      tags: [Onboarding & KYC]
+      responses: { '200': { description: "{members: []}" }, '403': { description: STAFF_REQUIRED } }
   /v1/kyc/nin/verify:
     post:
       summary: NIN verification via NIMC-licensed aggregator (tokenized)
@@ -54,6 +58,19 @@ paths:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses: { '201': { description: RSA opened } }
+  /v1/members/{id}/login:
+    post:
+      summary: Staff create the member's sign-in (member types their own password); needs an open RSA
+      tags: [Onboarding & KYC]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Sign-in created }, '403': { description: STAFF_REQUIRED }, '409': { description: NO_ACCOUNT or LOGIN_EXISTS } }
+  /v1/signup:
+    post:
+      summary: Public member self sign-up (rate-limited); verifies NIN, refuses a NIN already registered, opens the RSA by age and a member-only sign-in
+      tags: [Onboarding & KYC]
+      security: []
+      responses: { '201': { description: Member, RSA and sign-in created }, '409': { description: ALREADY_REGISTERED }, '429': { description: RATE_LIMITED } }
   /v1/consents:
     post:
       summary: NDPA consent capture per purpose with wording version
@@ -64,10 +81,36 @@ paths:
       tags: [Onboarding & KYC]
       responses: { '200': { description: Consents } }
   /v1/employers:
+    get:
+      summary: Staff list of the tenant's registered employers, newest first
+      tags: [Contributions & Employers]
+      responses: { '200': { description: "{employers: Employer[]}" }, '403': { description: STAFF_REQUIRED } }
     post:
       summary: Register employer (RC number, contacts, remittance terms)
       tags: [Contributions & Employers]
       responses: { '201': { description: Registered } }
+  /v1/employers/{id}/onboarding:
+    get:
+      summary: Staff view of an employer's onboarding checklist and approval state
+      tags: [Contributions & Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{employer, case}" }, '403': { description: STAFF_REQUIRED } }
+  /v1/employers/{id}/steps/{step}:
+    post:
+      summary: Staff complete an onboarding step (group-life evidence is checked against the 3x rule)
+      tags: [Contributions & Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: step, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Case }, '403': { description: STAFF_REQUIRED }, '422': { description: GLIP_INVALID } }
+  /v1/employers/{id}/approve:
+    post:
+      summary: Second officer approves the employer (must differ from the officer who registered it); employer becomes compliant
+      tags: [Contributions & Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Approved }, '403': { description: STAFF_REQUIRED } }
   /v1/employers/{id}/schedules:
     post:
       summary: Upload contribution schedule (CSV/XLSX or JSON) with PIN validation
@@ -291,7 +334,31 @@ paths:
         '403': { description: Staff role required }
         '502': { description: OpenSearch round-trip failed mid-pass (chain unaffected) }
         '503': { description: OPENSEARCH_UNCONFIGURED — OPENSEARCH_URL unset/unreachable; the durable chain stays authoritative (fail-soft) }
+  /v1/analytics/overview:
+    get:
+      summary: Headline figures from the analytics marts (staff only; 503 ANALYTICS_NOT_READY before the first pipeline run)
+      tags: [Statements & Reporting]
+      responses: { '200': { description: Overview }, '403': { description: STAFF_REQUIRED }, '503': { description: ANALYTICS_NOT_READY } }
+  /v1/analytics/timeseries:
+    get:
+      summary: One metric over time (metric=member_growth | contribution_monthly)
+      tags: [Statements & Reporting]
+      responses: { '200': { description: "{points: [...]}" }, '403': { description: STAFF_REQUIRED }, '503': { description: ANALYTICS_NOT_READY } }
+  /v1/analytics/employers/health:
+    get:
+      summary: Employer remittance health
+      tags: [Statements & Reporting]
+      responses: { '200': { description: "{employers: [...]}" }, '403': { description: STAFF_REQUIRED }, '503': { description: ANALYTICS_NOT_READY } }
+  /v1/analytics/funds/aum:
+    get:
+      summary: Assets under management per fund
+      tags: [Statements & Reporting]
+      responses: { '200': { description: "{funds: [...]}" }, '403': { description: STAFF_REQUIRED }, '503': { description: ANALYTICS_NOT_READY } }
   /v1/claims:
+    get:
+      summary: Staff work queue of the tenant's claims, newest first
+      tags: [Benefits & Transfers]
+      responses: { '200': { description: "{claims: Claim[]}" }, '403': { description: STAFF_REQUIRED } }
     post:
       summary: Benefit application (lump sum, programmed withdrawal, annuity handoff, invalidity, death)
       tags: [Benefits & Transfers]

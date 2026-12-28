@@ -183,6 +183,19 @@ func (e *Engine) CommissionTotal(tenantID, agentID string) money.Kobo {
 	return total
 }
 
+// Names maps a tenant's agent ids to their display names.
+func (e *Engine) Names(tenantID string) map[string]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := map[string]string{}
+	for _, a := range e.agents {
+		if a.TenantID == tenantID {
+			out[a.ID] = a.Name
+		}
+	}
+	return out
+}
+
 // Leaderboard ranks agents by enrolment count for a tenant.
 func (e *Engine) Leaderboard(tenantID string) map[string]int {
 	e.mu.Lock()

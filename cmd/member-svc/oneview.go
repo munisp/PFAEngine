@@ -49,7 +49,7 @@ var standardFundNames = map[string]string{
 
 func fundName(fundID string) string {
 	if fundID == "" {
-		return "UNASSIGNED" // person has no RSA opened yet
+		return "Account not opened yet" // person has no RSA opened yet
 	}
 	if n, ok := standardFundNames[fundID]; ok {
 		return n
@@ -123,8 +123,7 @@ func (d *deps) retirementView(w http.ResponseWriter, r *http.Request) {
 		"legacy":            lines,
 		"nsitf_credit_kobo": nsitf,
 		"total_kobo":        total,
-		"total_note": "Naira-denominated items only (RSA + legacy AES/CPFA/ABS entitlements + NSITF credit). " +
-			"The Fund VII FCY (USD) balance is EXCLUDED from the total: foreign-currency value is held end-to-end " +
-			"in USD and is never converted at a notional rate (PenCom Sep-2025 FCY guidelines).",
+		"total_note": "The total is in naira: your retirement savings account plus any older pension entitlements. " +
+			"Savings held in US dollars are shown separately, in dollars, and are not added to this total.",
 	})
 }

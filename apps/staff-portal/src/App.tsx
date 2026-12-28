@@ -20,19 +20,22 @@ import LegacyIngest from './views/LegacyIngest';
 import EmployerCompliance from './views/EmployerCompliance';
 import AccruedRights from './views/AccruedRights';
 import IspoAdmin from './views/IspoAdmin';
+import NewMember from './views/NewMember';
+import EmployerOnboarding from './views/EmployerOnboarding';
 import SectionBoundary from './SectionBoundary';
 
 // The map pulls in MapLibre (~1 MB); load it only when the Map section opens.
 const BranchMap = lazy(() => import('./views/BranchMap'));
 
-type View = 'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'verification' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap' | 'legingest' | 'empcomp' | 'accrued' | 'ispo';
+type View = 'recon' | 'claims' | 'audit' | 'fraud' | 'agents' | 'compliance' | 'cases' | 'crm' | 'kycops' | 'verification' | 'docreview' | 'content' | 'branches' | 'fundsnav' | 'analytics' | 'branchmap' | 'legingest' | 'empcomp' | 'accrued' | 'ispo' | 'newmember' | 'emponb';
 
 // Sections grouped by the job staff are doing, in plain words.
 const NAV_GROUPS: { title: string; items: { id: View; label: string }[] }[] = [
   { title: 'Members', items: [
+    { id: 'newmember', label: 'New member' },
     { id: 'cases', label: 'Cases' },
     { id: 'crm', label: 'CRM' },
-    { id: 'kycops', label: 'Identity checks (KYC/KYB)' },
+    { id: 'kycops', label: 'Identity checks' },
     { id: 'verification', label: 'Verification' },
     { id: 'docreview', label: 'Documents' },
   ] },
@@ -44,6 +47,7 @@ const NAV_GROUPS: { title: string; items: { id: View; label: string }[] }[] = [
     { id: 'ispo', label: 'Standing payment orders' },
   ] },
   { title: 'Employers', items: [
+    { id: 'emponb', label: 'Employer onboarding' },
     { id: 'empcomp', label: 'Employer compliance' },
     { id: 'legingest', label: 'Legacy data import' },
   ] },
@@ -222,6 +226,8 @@ export default function App() {
       <Suspense fallback={<Loading label="Loading the map…" />}>
       {view === 'cases' && <Cases api={api} />}
       {view === 'crm' && <CRM api={api} />}
+      {view === 'newmember' && <NewMember api={api} />}
+      {view === 'emponb' && <EmployerOnboarding api={api} />}
       {view === 'kycops' && <KycOps api={api} />}
       {view === 'verification' && <VerificationOps api={api} />}
       {view === 'docreview' && <DocReview api={api} />}

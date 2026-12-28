@@ -1,6 +1,10 @@
 // Typed API client for the member PWA — tenant-scoped (X-Tenant-ID, §6),
 // talking to cmd/member-svc (/api/v1/*).
 
+export interface SignUpRequest {
+  full_name: string; dob: string; phone: string; email?: string; nin: string; password: string; consent: boolean;
+}
+export interface SignUpResponse { member_id: string; full_name: string; fund_id: string; fund_name: string; username: string }
 export interface OnboardRequest {
   full_name: string;
   dob: string;
@@ -157,6 +161,17 @@ export class Api {
     const data = (await res.json()) as T;
     return { data, fromCache };
   }
+  /** Public self sign-up: NIN checked, pension account opened by age,
+      member-only sign-in created with the password the member chose. */
+  async signUp(input: SignUpRequest): Promise<SignUpResponse> {
+    const res = await fetch(this.base + '/api/v1/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) throw new ApiError(res.status, await res.text());
+    return (await res.json()) as SignUpResponse;
+  }
   onboard(input: OnboardRequest) {
     return this.req<OnboardResponse>('POST', '/api/v1/members', input);
   }
@@ -171,7 +186,7 @@ export class Api {
     return this.req<VerifyResponse>('POST', '/api/v1/statements/verify', input);
   }
   submitAliveProof(memberId: string, proof: AliveProof) {
-    return this.req<{ accepted: boolean }>('POST', `/api/v1/members/${memberId}/alive`, proof);
+    return this.req<{ status: string; next_due?: string; retries_left?: number }>('POST', `/api/v1/members/${memberId}/alive`, proof);
   }
 
   // ---- Tranche 19: innovation engines ----
@@ -332,12 +347,46 @@ export class Api {
   // framework; coded against the agreed contract — endpoint lands with the
   // member-svc event-trigger work). One read: eKYC session state, KYB
   // business states, open triggers and liveness pairing requirements.
-  verificationStatus(memberId: string) {
-    return this.req<VerificationStatus>(
+  async verificationStatus(memberId: string): Promise<ApiResult<VerificationStatus>> {
+    const r = await this.req<unknown>(
       'GET',
       `/api/v1/members/${encodeURIComponent(memberId)}/verification/status`,
     );
+    return { ...r, data: normaliseVerificationStatus(r.data, memberId) };
   }
+}
+
+type RawSession = { id?: string; state?: string; decision?: string; case_id?: string };
+type RawStatus = {
+  member_id?: string;
+  kyc?: VerificationStatus['kyc'];
+  ekyc?: { sessions?: RawSession[] | null; active_session_id?: string } | null;
+  kyb?: VerificationKyb[] | { businesses?: VerificationKyb[] | null } | null;
+  triggers?: VerificationTrigger[] | { open?: VerificationTrigger[] | null; acked?: VerificationTrigger[] | null } | null;
+  liveness?: Partial<LivenessRequirement> | null;
+};
+
+/** normaliseVerificationStatus maps the member-svc reply onto the page's
+    shape. The server sends ekyc.sessions + active_session_id, kyb.businesses and
+    triggers.{open,acked}; the page reads kyc, kyb[] and triggers[]. A flat
+    reply in the page's own shape passes through unchanged. */
+export function normaliseVerificationStatus(raw: unknown, memberId: string): VerificationStatus {
+  const r = (raw ?? {}) as RawStatus;
+  let kyc = r.kyc ?? null;
+  if (!kyc && r.ekyc) {
+    const sessions = r.ekyc.sessions ?? [];
+    const s = sessions.find((x) => x.id === r.ekyc?.active_session_id) ?? sessions[sessions.length - 1];
+    if (s?.state) kyc = { session_id: s.id, state: s.state, decision: s.decision || undefined, case_id: s.case_id };
+  }
+  const kyb = Array.isArray(r.kyb) ? r.kyb : (r.kyb?.businesses ?? []);
+  const triggers = Array.isArray(r.triggers)
+    ? r.triggers
+    : [...(r.triggers?.open ?? []), ...(r.triggers?.acked ?? [])];
+  const liveness: LivenessRequirement = {
+    pairing_required: r.liveness?.pairing_required === true,
+    actions: r.liveness?.actions ?? null,
+  };
+  return { member_id: r.member_id ?? memberId, kyc, kyb, triggers, liveness };
 }
 
 export interface MemberCase {

@@ -46,6 +46,19 @@ type Case struct {
 	OpenedAt time.Time  `json:"opened_at"`
 }
 
+// ResumeCaseSeq moves the case counter past already-stored case ids
+// (fc-000042 -> 42) so a restarted process never reuses one.
+func (e *Engine) ResumeCaseSeq(ids []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, id := range ids {
+		var n int
+		if _, err := fmt.Sscanf(id, "fc-%d", &n); err == nil && n > e.caseSeq {
+			e.caseSeq = n
+		}
+	}
+}
+
 // ScoreThreshold is the score at/above which a case opens automatically.
 const ScoreThreshold = 60
 

@@ -21,6 +21,11 @@ const MAX_CONTRIB = 500000
 export default function Project({ api, session, locale }: Props) {
   const [monthly, setMonthly] = useState(25000)
   const [years, setYears] = useState(20)
+  // The member's age comes back with the first projection (year 1 = age + 1).
+  // Until the member picks a horizon, default to retiring at 60 and hide
+  // horizons that would mean retiring after 70 (a 59-year-old saw "20 years").
+  const [age, setAge] = useState<number | null>(null)
+  const [picked, setPicked] = useState(false)
   const [result, setResult] = useState<RetirementProjection | null>(null)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
@@ -32,12 +37,25 @@ export default function Project({ api, session, locale }: Props) {
     setErr('')
     const timer = setTimeout(() => {
       api.retirementProjection(session.memberId, monthly * 100, years)
-        .then((r) => setResult(r.data))
+        .then((r) => {
+          setResult(r.data)
+          const first = r.data.projection?.[0]
+          if (age === null && first && first.age > 0) {
+            const a = first.age - 1
+            setAge(a)
+            const target = Math.min(30, Math.max(1, 60 - a))
+            if (!picked && target !== years) setYears(target)
+          }
+        })
         .catch(() => setErr(t(locale, 'error.load')))
         .finally(() => setBusy(false))
     }, 350)
     return () => clearTimeout(timer)
-  }, [api, session.memberId, monthly, years, locale])
+  }, [api, session.memberId, monthly, years, locale, age, picked])
+
+  const presets = age === null
+    ? YEAR_PRESETS
+    : [...new Set([...YEAR_PRESETS.filter((y) => age + y <= 70), Math.min(30, Math.max(1, 60 - age))])].sort((a, b) => a - b)
 
   return (
     <main className="view">
@@ -72,12 +90,12 @@ export default function Project({ api, session, locale }: Props) {
 
         <h3>{t(locale, 'project.years')}</h3>
         <div className="chip-row" role="group" aria-label={t(locale, 'project.years')}>
-          {YEAR_PRESETS.map((y) => (
+          {presets.map((y) => (
             <button
               key={y}
               type="button"
               className={y === years ? 'chip active' : 'chip'}
-              onClick={() => setYears(y)}
+              onClick={() => { setPicked(true); setYears(y) }}
             >
               {y}
             </button>
@@ -93,8 +111,9 @@ export default function Project({ api, session, locale }: Props) {
         </section>
       )}
 
-      {result && !busy && (
-        <section className="card balance-card" aria-live="polite">
+      {result && (
+        <section className="card balance-card" aria-live="polite" aria-busy={busy}
+          style={busy ? { opacity: 0.6, transition: 'opacity 150ms' } : undefined}>
           <span className="label">{t(locale, 'project.result_label')}</span>
           <span className="amount">{formatNaira(result.sustainable_monthly_kobo)}</span>
           <span className="sub">
@@ -106,6 +125,7 @@ export default function Project({ api, session, locale }: Props) {
             {(result.assumptions.real_return_bps / 100).toLocaleString('en-NG')}% {t(locale, 'project.real_return')} ·{' '}
             {t(locale, 'project.disclaimer')}
           </p>
+          <p className="muted">{t(locale, 'project.nominal')}</p>
         </section>
       )}
     </main>

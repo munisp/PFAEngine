@@ -457,6 +457,15 @@ func (e *Engine) SetClock(f func() time.Time) { e.mu.Lock(); e.now = f; e.mu.Unl
 // Start opens a new verification session for a member.
 func (e *Engine) Start(tenantID, memberID, actor string) Session {
 	e.mu.Lock()
+	// One open check per member: a session already waiting for its first
+	// document (e.g. opened automatically at registration) is reused.
+	for _, old := range e.sessions {
+		if old.TenantID == tenantID && old.MemberID == memberID && old.State == StateDocumentCapture && old.Decision == "" {
+			out := *old
+			e.mu.Unlock()
+			return out
+		}
+	}
 	e.seq++
 	s := &Session{
 		ID:       fmt.Sprintf("ky-%06d", e.seq),
@@ -647,7 +656,9 @@ func (e *Engine) VerifyIdentity(tenantID, id, nin, bvn, name, dob, phone, actor 
 			e.logLocked(s, actor, "NIN_FAIL", err.Error())
 		default:
 			s.NINVerified = true
-			if dup != "" {
+			// The member's own earlier check (sign-up, branch) binds the
+			// NIN to them; only a different member is a duplicate.
+			if dup != "" && dup != s.MemberID {
 				s.DuplicateOf = dup
 				e.flagLocked(s, "duplicate_identity", wDuplicateIdentity)
 			}

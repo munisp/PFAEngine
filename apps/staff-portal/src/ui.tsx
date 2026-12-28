@@ -76,9 +76,83 @@ export function statusTone(status: string): Tone {
   return TONES[status.toUpperCase()] ?? 'muted';
 }
 
+// Codes whose plain wording is not just the code spelled out.
+const PLAIN: Record<string, string> = {
+  DOC_ANALYSIS: 'Checking document',
+  DOCUMENT_CAPTURE: 'Waiting for document',
+  IDENTITY_CHECK: 'Checking identity',
+  MANUAL_REVIEW: 'Needs a person',
+  AUTO_APPROVE: 'Approved automatically',
+  REJECT: 'Rejected',
+  NO_DOCUMENT_IMAGE: 'No document photo',
+  DUPLICATE_IDENTITY: 'Same ID as another member',
+  NIN_MISMATCH: 'NIN details differ',
+  BVN_MISMATCH: 'BVN details differ',
+  FACE_MISMATCH: 'Face does not match',
+  LOW_LIVENESS: 'Live-person check failed',
+  KYB: 'Business check',
+  KYC: 'Identity check',
+  ESCALATED: 'Passed to a senior officer',
+  ACKED: 'Seen',
+  AMOUNT_MISMATCH: 'Paid amount differs from the schedule',
+  UNMATCHED_RECEIPT: 'Money received with no schedule line',
+  UNKNOWN_PIN: 'Pension PIN not recognised',
+  AMOUNT_OUTLIER_5X: 'Much larger than usual',
+  VELOCITY_SPIKE: 'Many transactions in a short time',
+  CHANNEL_FLIP: 'Different channel from usual',
+  GEO_JUMP: 'Different state from usual',
+  DORMANT_THEN_LARGE: 'Large amount after a long quiet spell',
+  CONFIRMED_FRAUD: 'Confirmed fraud',
+  CLEARED: 'Cleared',
+  RECON_BREAK: 'Payment mismatch',
+  KYC_REVIEW: 'Identity document',
+  RECORD_UPDATE: 'Record update',
+  PASSPORT_PHOTO: 'Passport photo',
+  NIN_SLIP: 'NIN slip',
+  HIGH_VALUE: 'High balance',
+  MICRO_PENSION: 'Micro pension',
+  PRE_RETIREMENT: 'Close to retirement',
+  NEW_MEMBER: 'New member',
+  AT_RISK: 'At risk of leaving',
+  WHATSAPP: 'WhatsApp',
+  SMS: 'SMS',
+  USSD: 'USSD',
+  EMAIL: 'E-mail',
+  IN_APP: 'In the app',
+  PENCOM: 'PenCom',
+  PCC: 'PCC',
+  RSA: 'RSA',
+  NIN: 'NIN',
+  DOC_INTEL_UNAVAILABLE: 'Automatic document check is off',
+  BIOMETRICS_UNAVAILABLE: 'Automatic face check is off',
+  BVN: 'BVN',
+};
+
+/** plainLabel turns a raw code (IDENTITY_CHECK, no_document_image) into
+ * words a pension officer reads; ordinary text is left alone. */
+export function plainLabel(raw: string): string {
+  if (!raw) return raw;
+  const key = raw.toUpperCase();
+  if (PLAIN[key]) return PLAIN[key];
+  // Only rewrite things that look like codes: one token, caps or snake_case.
+  if (!/^[A-Za-z0-9]+(_[A-Za-z0-9]+)*$/.test(raw) || (raw !== key && !raw.includes('_'))) return raw;
+  const words = raw.replace(/_/g, ' ').toLowerCase();
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** plainText rewrites code-like words inside a sentence (KYC_REVIEW, PASSPORT_PHOTO)
+ * and drops internal reference ids such as "exc-1" from subjects. */
+export function plainText(s: string): string {
+  if (!s) return s;
+  return s
+    .replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g, m => plainLabel(m).toLowerCase())
+    .replace(/^Recon break exc-\d+ /, 'Payment mismatch ')
+    .replace(/^KYC document review:/, 'Identity document to review:');
+}
+
 /** Badge: the one status pill. Unknown statuses fall back to muted. */
 export function Badge({ label, tone }: { label: string; tone?: Tone }) {
-  return <span className={`badge badge-${tone ?? statusTone(label)}`}>{label || '—'}</span>;
+  return <span className={`badge badge-${tone ?? statusTone(label)}`}>{plainLabel(label) || '—'}</span>;
 }
 
 /** Bool: a YES/NO badge for evidence-pack facts (CLEAR/VALID etc.). */

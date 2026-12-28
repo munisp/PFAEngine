@@ -13,6 +13,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -65,6 +66,9 @@ func main() {
 		defer db.Close()
 		onbRepo = store.NewOnboardingRepo(db)
 		log.Printf("employer-portal: DATABASE_URL set — onboarding persists to Postgres")
+		empRepo := store.NewSnapshotRepo(db)
+		empSink = empRepo
+		restoreEmployers(empRepo, appx.Env("CASEMGMT_TENANTS", appx.Env("DEFAULT_TENANT", "demo")))
 	}
 	onb = onboarding.NewPersistentStore(onboarding.NewStore(aud), onbRepo)
 
@@ -105,6 +109,7 @@ func main() {
 		employers[e.ID] = &e
 		caseByEmployer[e.ID] = c.ID
 		mu.Unlock()
+		saveEmployer(e.ID)
 		_ = onb.LinkRef(r.Context(), tenant, c.ID, e.ID)
 		aud.Append(audit.Record{TenantID: e.TenantID, Actor: "employer-portal", Action: "employer.registered", EntityType: "employer", EntityID: e.ID, After: map[string]any{"employer": e, "case_id": c.ID}})
 		// Wave 30: employer.registered auto-opens the KYB business review
@@ -117,6 +122,10 @@ func main() {
 	// FR-520: advance an employer case step. glip_evidence validates the
 	// FR-515 3x-emolument GLIP rule before the step completes.
 	mux.HandleFunc("POST /v1/employers/{id}/steps/{step}", func(w http.ResponseWriter, r *http.Request) {
+		if !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+			return
+		}
 		emp, caseID, ok := lookupEmployer(appx.Path(r, "id"))
 		if !ok {
 			appx.Err(w, 404, "NOT_FOUND", errS("employer not found"))
@@ -156,6 +165,10 @@ func main() {
 	// FR-520 maker-checker approval: the approver (X-Actor) must differ
 	// from the case submitter. On ACTIVE the employer becomes COMPLIANT.
 	mux.HandleFunc("POST /v1/employers/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
+		if !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+			return
+		}
 		emp, caseID, ok := lookupEmployer(appx.Path(r, "id"))
 		if !ok {
 			appx.Err(w, 404, "NOT_FOUND", errS("employer not found"))
@@ -173,12 +186,17 @@ func main() {
 		mu.Lock()
 		emp.Compliance = "COMPLIANT"
 		mu.Unlock()
+		saveEmployer(emp.ID)
 		aud.Append(audit.Record{TenantID: emp.TenantID, Actor: approver, Action: "employer.activated", EntityType: "employer", EntityID: emp.ID, After: map[string]any{"case_id": caseID, "compliance_state": "COMPLIANT"}})
 		c, _ := onb.Get(r.Context(), emp.TenantID, caseID)
 		appx.JSON(w, 200, map[string]any{"employer_id": emp.ID, "compliance_state": emp.Compliance, "case": c})
 	})
 
 	mux.HandleFunc("POST /v1/employers/{id}/reject", func(w http.ResponseWriter, r *http.Request) {
+		if !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+			return
+		}
 		emp, caseID, ok := lookupEmployer(appx.Path(r, "id"))
 		if !ok {
 			appx.Err(w, 404, "NOT_FOUND", errS("employer not found"))
@@ -203,6 +221,47 @@ func main() {
 		aud.Append(audit.Record{TenantID: emp.TenantID, Actor: approver, Action: "employer.rejected", EntityType: "employer", EntityID: emp.ID, After: map[string]any{"case_id": caseID, "reason": in.Reason}})
 		c, _ := onb.Get(r.Context(), emp.TenantID, caseID)
 		appx.JSON(w, 200, c)
+	})
+
+	// Staff picker: the tenant's registered employers, newest first. The
+	// role header is set by the api-gateway only from a verified token
+	// (client-sent copies are stripped at the edge).
+	mux.HandleFunc("GET /v1/employers", func(w http.ResponseWriter, r *http.Request) {
+		if !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+			return
+		}
+		tenant := appx.TenantOf(r)
+		mu.Lock()
+		out := make([]Employer, 0, len(employers))
+		for _, e := range employers {
+			if e.TenantID == tenant {
+				out = append(out, *e)
+			}
+		}
+		mu.Unlock()
+		sort.Slice(out, func(i, j int) bool { return out[i].RegisteredAt.After(out[j].RegisteredAt) })
+		appx.JSON(w, 200, map[string]any{"employers": out})
+	})
+
+	// Staff view of an employer's onboarding checklist (steps done, who
+	// submitted, approval state) so a second officer can review it.
+	mux.HandleFunc("GET /v1/employers/{id}/onboarding", func(w http.ResponseWriter, r *http.Request) {
+		if !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+			return
+		}
+		emp, caseID, ok := lookupEmployer(appx.Path(r, "id"))
+		if !ok {
+			appx.Err(w, 404, "NOT_FOUND", errS("employer not found"))
+			return
+		}
+		c, found := onb.Get(r.Context(), emp.TenantID, caseID)
+		if !found {
+			appx.Err(w, 404, "NOT_FOUND", errS("onboarding case not found"))
+			return
+		}
+		appx.JSON(w, 200, map[string]any{"employer": emp, "case": c})
 	})
 
 	mux.HandleFunc("GET /v1/employers/{id}/compliance", func(w http.ResponseWriter, r *http.Request) {
@@ -351,3 +410,14 @@ func itoa(i int) string {
 type errS string
 
 func (e errS) Error() string { return string(e) }
+
+// staffRoleHeader reports whether the gateway-set role list names a staff role.
+func staffRoleHeader(h string) bool {
+	for _, r := range strings.Split(h, ",") {
+		switch strings.TrimSpace(r) {
+		case "TENANT_ADMIN", "OPS", "COMPLIANCE", "AUDITOR", "ADMIN", "STAFF":
+			return true
+		}
+	}
+	return false
+}

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Api, naira } from '../api';
 import type { Campaign, Member360 } from '../api';
-import { Badge, Empty, ErrMsg, Td, Th, humanApiErr } from '../ui';
+import { Badge, Empty, ErrMsg, Td, Th, humanApiErr, plainLabel } from '../ui';
 
 // CRM — member 360 single-pane view, segment explorer, campaign manager
 // and the PenCom quarterly complaints register (Tranche 20).
@@ -51,11 +51,11 @@ export default function CRM({ api }: { api: Api }) {
 
   return (
     <section>
-      <h2>CRM — member 360</h2>
+      <h2>Member overview</h2>
       <div className="toolbar">
         <input placeholder="Member ID" value={memberId} onChange={e => setMemberId(e.target.value)} style={{ width: 220 }} />
         <button className="primary" onClick={() => void load360()} disabled={busy !== '' || !memberId.trim()}>
-          {busy === '360' ? 'Loading…' : 'Load 360'}
+          {busy === '360' ? 'Loading…' : 'Show member'}
         </button>
       </div>
       <ErrMsg msg={err} />
@@ -76,7 +76,7 @@ export default function CRM({ api }: { api: Api }) {
           <ul style={{ paddingLeft: 16, maxHeight: 180, overflow: 'auto' }}>
             {(v.timeline || []).map(ix => (
               <li key={ix.id} style={{ fontSize: 13 }}>
-                {new Date(ix.at).toLocaleString()} — <b>{ix.channel}</b> {ix.direction === 'OUTBOUND' ? '→' : '←'} {ix.summary}
+                {new Date(ix.at).toLocaleString()} — <b>{plainLabel(ix.channel)}</b> {ix.direction === 'OUTBOUND' ? '→' : '←'} {ix.summary}
                 {ix.case_id && <span className="muted"> ({ix.case_id})</span>}
               </li>
             ))}
@@ -89,10 +89,10 @@ export default function CRM({ api }: { api: Api }) {
       <div className="toolbar">
         <input placeholder="Campaign name" value={cmp.name} onChange={e => setCmp({ ...cmp, name: e.target.value })} />
         <select value={cmp.segment} onChange={e => setCmp({ ...cmp, segment: e.target.value })} aria-label="Segment">
-          {['DORMANT', 'HIGH_VALUE', 'MICRO_PENSION', 'DIASPORA', 'PRE_RETIREMENT', 'NEW_MEMBER', 'AT_RISK', 'ACTIVE'].map(s => <option key={s}>{s}</option>)}
+          {['DORMANT', 'HIGH_VALUE', 'MICRO_PENSION', 'DIASPORA', 'PRE_RETIREMENT', 'NEW_MEMBER', 'AT_RISK', 'ACTIVE'].map(s => <option key={s} value={s}>{plainLabel(s)}</option>)}
         </select>
         <select value={cmp.channel} onChange={e => setCmp({ ...cmp, channel: e.target.value })} aria-label="Channel">
-          {['SMS', 'WHATSAPP', 'EMAIL', 'USSD'].map(c => <option key={c}>{c}</option>)}
+          {['SMS', 'WHATSAPP', 'EMAIL', 'USSD'].map(c => <option key={c} value={c}>{plainLabel(c)}</option>)}
         </select>
         <input placeholder="Message" value={cmp.message} onChange={e => setCmp({ ...cmp, message: e.target.value })} style={{ width: 260 }} />
         <button onClick={() => void createCampaign()} disabled={busy !== '' || !cmp.name || !cmp.message}>
@@ -104,7 +104,7 @@ export default function CRM({ api }: { api: Api }) {
         <tbody>
           {campaigns.map(c => (
             <tr key={c.id}>
-              <Td>{c.name}</Td><Td>{c.segment}</Td><Td>{c.channel}</Td>
+              <Td>{c.name}</Td><Td>{plainLabel(c.segment)}</Td><Td>{plainLabel(c.channel)}</Td>
               <Td><Badge label={c.status} /></Td><Td num>{c.recipients}</Td>
               <Td>{c.status === 'DRAFT' && (
                 <button className="primary" onClick={() => void launch(c.id)} disabled={busy !== ''}>

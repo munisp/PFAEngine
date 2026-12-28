@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { fundName } from '../fund'
 import type { Api, GlidepathMember, GlidepathSwitch } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
@@ -66,7 +67,7 @@ export default function Funds({ api, session, locale }: Props) {
       )}
       {member && (
         <section className="card">
-          <p>{t(locale, 'funds.current')}: <strong>Fund {member.fund}</strong> · {t(locale, 'funds.age_label')} {member.age_years}</p>
+          <p>{t(locale, 'funds.current')}: <strong>{fundName(member.fund)}</strong> · {t(locale, 'funds.age_label')} {member.age_years}</p>
           <div className="fund-picker" role="group" aria-label="Fund election">
             {FUNDS.map((f) => (
               <button key={f} type="button" disabled={busy || f === member.fund}
@@ -85,7 +86,7 @@ export default function Funds({ api, session, locale }: Props) {
           <h3>{t(locale, 'funds.history')}</h3>
           <ul>
             {switches.map((s) => (
-              <li key={s.id}>Fund {s.from} → Fund {s.to} · {new Date(s.at).toLocaleDateString()}</li>
+              <li key={s.id}>{fundName(s.from)} → {fundName(s.to)} · {new Date(s.at).toLocaleDateString()}</li>
             ))}
           </ul>
         </section>

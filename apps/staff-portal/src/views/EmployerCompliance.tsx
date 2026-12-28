@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import type { Api, GroupLifeCoverage, GroupLifePolicy, GroupLifeRegisterInput, PCCApplication, PenaltySettleResult } from '../api';
+import { useEffect, useState } from 'react';
+import type { Api, EmployerRow, GroupLifeCoverage, GroupLifePolicy, GroupLifeRegisterInput, PCCApplication, PenaltySettleResult } from '../api';
 import { naira } from '../api';
 import { Badge, Empty, ErrMsg, parseApiErr } from '../ui';
 
@@ -9,13 +9,19 @@ import { Badge, Empty, ErrMsg, parseApiErr } from '../ui';
 // the pack.pdf download) and the PRA 2014 s.4(5) group-life register
 // (current + history, register, staff verify, statutory 3x coverage
 // check). The employer-portal derives the staff identity from the
-// X-Actor header, so the actor is an explicit input here.
+// X-Actor header, which the gateway sets from the signed-in officer.
 // Default period year for a new application (hoisted: stable across renders).
 const defaultPeriodYear = new Date().getFullYear().toString();
 
 export default function EmployerCompliance({ api }: { api: Api }) {
   const [employerId, setEmployerId] = useState('');
-  const [actor, setActor] = useState('staff-1');
+  // The gateway replaces X-Actor with the signed-in officer, so no
+  // actor is typed here.
+  const actor = '';
+  const [employers, setEmployers] = useState<EmployerRow[]>();
+  useEffect(() => {
+    api.employers().then(r => setEmployers(r.employers ?? [])).catch(() => setEmployers([]));
+  }, [api]);
   const [apps, setApps] = useState<PCCApplication[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState<PCCApplication>();
@@ -90,20 +96,20 @@ export default function EmployerCompliance({ api }: { api: Api }) {
   const listOutstanding = apps.reduce((m, a) => Math.max(m, a.penalties_outstanding_kobo ?? 0), 0);
   return (
     <section>
-      <h2>Employer compliance — PCC &amp; group life</h2>
+      <h2>Employer compliance</h2>
       <p className="muted">
-        PenCom Pension Clearance Certificate evidence packs (remittance record + PRA s.4(5)
-        group life) and the group-life register. Reviews run under dual control — the
-        checker must differ from the submitter.
+        Pension clearance certificate applications, with their evidence (remittances and group
+        life cover), and the group life register. A second officer reviews every application.
       </p>
       <div className="toolbar">
         <label>
-          Employer ID:{' '}
-          <input value={employerId} onChange={e => setEmployerId(e.target.value)} placeholder="emp-1" />
-        </label>
-        <label>
-          Staff actor:{' '}
-          <input value={actor} onChange={e => setActor(e.target.value)} style={{ width: 120 }} />
+          Employer:{' '}
+          <select value={employerId} onChange={e => setEmployerId(e.target.value)}>
+            <option value="">{employers === undefined ? 'Loading employers…' : employers.length ? 'Choose an employer' : 'No employers registered'}</option>
+            {(employers ?? []).map(e => (
+              <option key={e.id} value={e.id}>{e.name}{e.rc_number ? ` (RC ${e.rc_number})` : ''}</option>
+            ))}
+          </select>
         </label>
         <button className="primary" disabled={busy || !employerId.trim()} onClick={() => void loadAll()}>
           {pending === 'load' ? 'Loading…' : 'Load'}
@@ -119,14 +125,14 @@ export default function EmployerCompliance({ api }: { api: Api }) {
 
       {apps.length > 0 && (
         <>
-          <h3>PCC applications</h3>
+          <h3>Clearance certificate applications</h3>
           <div className="toolbar">
             <label>
               New application, period year:{' '}
               <input value={year} onChange={e => setYear(e.target.value)} style={{ width: 80 }} inputMode="numeric" />
             </label>
             <button disabled={busy} onClick={() => void pccAction('create', () => api.pccCreate(employerId, actor, parseInt(year, 10)))}>
-              {pending === 'create' ? 'Opening…' : 'Open DRAFT'}
+              {pending === 'create' ? 'Opening…' : 'Start a new application'}
             </button>
           </div>
           <table className="table">
@@ -242,7 +248,7 @@ export default function EmployerCompliance({ api }: { api: Api }) {
 
       {gl && (
         <>
-          <h3>Penalty settlement (PRA 2014 s.11)</h3>
+          <h3>Late-payment penalties</h3>
           <PenaltySettleForm
             busy={busy}
             employerId={employerId}
@@ -257,7 +263,7 @@ export default function EmployerCompliance({ api }: { api: Api }) {
 
       {gl && (
         <>
-          <h3>Group life register (PRA 2014 s.4(5))</h3>
+          <h3>Group life cover</h3>
           <GroupLifeRegisterForm
             busy={busy}
             onRegister={body => void guard(async () => {
@@ -295,13 +301,17 @@ export default function EmployerCompliance({ api }: { api: Api }) {
           )}
           {coverage && (
             <p>
-              Statutory 3x coverage: annual emolument {naira(coverage.annual_emolument_kobo)},
-              required {naira(coverage.required_kobo)} —{' '}
-              {coverage.covered
-                ? <Badge label="COVERED" />
-                : <Badge label={`SHORTFALL ${naira(coverage.shortfall_kobo)}`} tone="err" />}
-              {coverage.data_gap && <span className="muted"> (no payroll emolument data — fails closed)</span>}
-              {' '}· employer compliance: <Badge label={coverage.compliance_state} />
+              {coverage.data_gap ? (
+                <>Cover must be at least three times each employee's yearly pay. This check runs once the
+                  employer's payroll figures are in; until then it is not marked as passed.</>
+              ) : (
+                <>Cover must be at least three times each employee's yearly pay: yearly pay
+                  {' '}{naira(coverage.annual_emolument_kobo)}, cover needed {naira(coverage.required_kobo)} —{' '}
+                  {coverage.covered
+                    ? <Badge label="Enough cover" tone="ok" />
+                    : <Badge label={`Short by ${naira(coverage.shortfall_kobo)}`} tone="err" />}</>
+              )}
+              {' '}· employer status: <Badge label={coverage.compliance_state} />
             </p>
           )}
           {gl.history.length > 0 && (
@@ -395,11 +405,11 @@ function PenaltySettleForm({ busy, employerId, actor, api, evidenceOutstanding, 
         setStatus({
           kind: 'error',
           text: expected
-            ? `Amount mismatch — the server expects ${naira(Number(expected[1]))} (full settlement only); you entered ${naira(amountKobo)}.`
+            ? `The amount due is ${naira(Number(expected[1]))}, paid in full; you entered ${naira(amountKobo)}.`
             : `Amount mismatch: ${err.detail}`,
         });
       } else if (err.status === 503 || err.code === 'SETTLEMENT_UNAVAILABLE') {
-        setStatus({ kind: 'error', text: 'Penalty settlement is unavailable: the durable ledger (DATABASE_URL) is not configured — no money can move. Contact the platform operator.' });
+        setStatus({ kind: 'error', text: 'Penalties cannot be settled right now, and no money has moved. Please contact support.' });
       } else if (err.code === 'NO_OUTSTANDING_CHARGE') {
         setStatus({ kind: 'info', text: `Nothing to settle: ${err.detail}.` });
       } else {
@@ -414,24 +424,24 @@ function PenaltySettleForm({ busy, employerId, actor, api, evidenceOutstanding, 
   return (
     <div className="panel">
       <p style={{ marginTop: 0 }}>
-        Outstanding penalty figure:{' '}
+        Penalties owed:{' '}
         {evidenceOutstanding !== undefined ? (
-          <><strong>{naira(evidenceOutstanding)}</strong> (selected evidence pack)</>
+          <><strong>{naira(evidenceOutstanding)}</strong> (from the selected application)</>
         ) : (
-          <><strong>{naira(listOutstanding)}</strong> (PCC applications list — refresh an application for the live netting)</>
+          <><strong>{naira(listOutstanding)}</strong> (open an application above for the latest figure)</>
         )}
         {' '}
         <button type="button" onClick={() => setAmount(String(evidenceOutstanding ?? listOutstanding))}>
           Use as amount
         </button>
-        . <span className="muted">The server recomputes the true outstanding total from the ledger — a short
-        amount is rejected with the exact expected figure (full settlement only).</span>
+        . <span className="muted">Penalties are settled in full: the amount is checked against the
+        employer's account, and a part payment is refused with the exact amount due.</span>
       </p>
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-        <input placeholder="Period YYYY-MM" value={period} onChange={e => setPeriod(e.target.value)} style={{ width: 110 }} />
+        <input placeholder="Period, e.g. 2026-11" value={period} onChange={e => setPeriod(e.target.value)} style={{ width: 110 }} />
         <input placeholder="Month (optional)" type="number" min={1} max={120} value={month} onChange={e => setMonth(e.target.value)} style={{ width: 130 }} title="Leave blank to settle the whole period" />
-        <input placeholder="Amount (kobo)" type="number" min={1} value={amount} onChange={e => setAmount(e.target.value)} style={{ width: 140 }} />
-        <input placeholder="Bank payment ref" value={bankRef} onChange={e => setBankRef(e.target.value)} style={{ width: 200 }} />
+        <input placeholder="Amount in kobo (₦1 = 100)" type="number" min={1} value={amount} onChange={e => setAmount(e.target.value)} style={{ width: 140 }} />
+        <input placeholder="Bank payment reference" value={bankRef} onChange={e => setBankRef(e.target.value)} style={{ width: 200 }} />
         <button className="primary" disabled={disabled} onClick={() => void settle()}>
           {running ? 'Settling…' : 'Settle penalties'}
         </button>

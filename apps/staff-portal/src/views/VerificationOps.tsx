@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
 import type { VerificationStatus, VerificationTrigger } from '../api';
-import { Badge, Empty, ErrMsg, Loading, Td, Th, humanApiErr } from '../ui';
+import { Badge, Empty, ErrMsg, Loading, Td, Th, humanApiErr, plainLabel } from '../ui';
 
 // Verification ops — the Wave 30 event-trigger queue. Officers see every
 // open verification ask (re-verification due, new-device review, …), filter
@@ -51,22 +51,22 @@ export default function VerificationOps({ api }: { api: Api }) {
 
   return (
     <section>
-      <h2>Verification triggers</h2>
-      <div className="toolbar" role="group" aria-label="Filter triggers by state">
+      <h2>Verification</h2>
+      <div className="toolbar" role="group" aria-label="Filter by state">
         <button onClick={() => setFilter('')} className={filter === '' ? 'primary' : undefined}>All</button>
         {STATE_FILTERS.map(f => (
           <button key={f} onClick={() => setFilter(filter === f ? '' : f)}
-            className={filter === f ? 'primary' : undefined}>{f}</button>
+            className={filter === f ? 'primary' : undefined}>{plainLabel(f)}</button>
         ))}
       </div>
       <ErrMsg msg={err} />
 
-      {loading && <Loading label="Loading verification triggers…" />}
+      {loading && <Loading label="Loading…" />}
       {!loading && (
         <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
           <table className="table" style={{ flex: 1 }}>
             <thead><tr>
-              <Th>Member</Th><Th>Trigger</Th><Th>State</Th><Th>Age</Th><Th>Opened</Th><Th>Actions</Th>
+              <Th>Member</Th><Th>What needs checking</Th><Th>State</Th><Th>Age</Th><Th>Opened</Th><Th>Actions</Th>
             </tr></thead>
             <tbody>
               {triggers.map(t => (
@@ -83,7 +83,7 @@ export default function VerificationOps({ api }: { api: Api }) {
                       <span className="row-actions">
                         <button className="primary" disabled={pending !== ''}
                           onClick={() => beginAck(t)}>
-                          {pending === `ack-${t.id}` ? 'Acknowledging…' : 'Ack'}
+                          {pending === `ack-${t.id}` ? 'Saving…' : 'Mark as seen'}
                         </button>
                       </span>
                     )}
@@ -95,30 +95,30 @@ export default function VerificationOps({ api }: { api: Api }) {
               ))}
             </tbody>
           </table>
-          {triggers.length === 0 && <Empty title="No triggers match" hint="Try a different state filter." />}
+          {triggers.length === 0 && <Empty title="Nothing to check here" hint="Try a different state filter." />}
 
           {confirming && (
-            <div className="panel" role="alertdialog" aria-label="Acknowledge trigger"
+            <div className="panel" role="alertdialog" aria-label="Mark as seen"
               style={{ width: 340, flex: 'none' }}>
-              <h3 style={{ marginTop: 0 }}>Acknowledge {humanise(confirming.action)}?</h3>
+              <h3 style={{ marginTop: 0 }}>Mark as seen: {humanise(confirming.action)}?</h3>
               <p className="muted">
                 {confirming.subject_id} · opened {new Date(confirming.created_at).toLocaleString()}
                 {confirming.detail && <span> — {confirming.detail}</span>}
               </p>
               <p className="muted">
-                Acknowledging records that you have seen this trigger and taken (or scheduled) the
-                required action. The member-facing nudge clears once the underlying check completes.
+                This records that you have seen it and acted, or planned to. The reminder in the
+                member's app goes away once the check itself is finished.
               </p>
               <input
-                placeholder="Acknowledgement note (optional)"
+                placeholder="Note (optional)"
                 value={ackNote}
                 onChange={e => setAckNote(e.target.value)}
                 style={{ width: '100%', marginBottom: 8 }}
-                aria-label="Acknowledgement note"
+                aria-label="Note"
               />
               <div style={{ display: 'flex', gap: 8 }}>
                 <button className="primary" disabled={pending !== ''} onClick={() => void ack()}>
-                  {pending === `ack-${confirming.id}` ? 'Acknowledging…' : 'Confirm ack'}
+                  {pending === `ack-${confirming.id}` ? 'Saving…' : 'Confirm'}
                 </button>
                 <button className="ghost" disabled={pending !== ''}
                   onClick={() => { setConfirming(null); setAckNote(''); }}>
@@ -142,9 +142,18 @@ export default function VerificationOps({ api }: { api: Api }) {
 
 const STATE_FILTERS = ['OPEN', 'ACKED', 'RESOLVED'];
 
-/** humanise turns a machine trigger action into readable words. */
+// Plain words for each kind of check the system opens.
+const ACTION_LABEL: Record<string, string> = {
+  open_ekyc_session: 'Identity check started',
+  open_kyb_review: 'Business check waiting for review',
+  flag_device_review: 'Sign-in from a new device',
+  flag_employment_change: 'Change of employer',
+  flag_kyb_rescreen: 'Business needs checking again',
+};
+
+/** humanise turns a trigger action into plain words. */
 function humanise(raw: string): string {
-  return raw.replace(/_/g, ' ').toLowerCase();
+  return ACTION_LABEL[raw] ?? plainLabel(raw);
 }
 
 /** ageLabel renders how long a trigger has been open (recon-style aging). */
@@ -190,13 +199,13 @@ function MemberSummary({ api, memberId, trigger, onAck, onClose }: {
         <button className="ghost" onClick={onClose} aria-label="Close summary">×</button>
       </div>
       <p className="muted">
-        Selected trigger: {humanise(trigger.action)} · <Badge label={trigger.state} />
+        Selected: {humanise(trigger.action)} · <Badge label={trigger.state} />
       </p>
       {loading && <Loading rows={3} label="Loading member verification…" />}
       {!loading && err && <ErrMsg msg={err} />}
       {!loading && !err && status && (
         <>
-          <h4>eKYC</h4>
+          <h4>Identity check</h4>
           {status.kyc ? (
             <p className="muted">
               <Badge label={status.kyc.decision || status.kyc.state} />
@@ -205,20 +214,20 @@ function MemberSummary({ api, memberId, trigger, onAck, onClose }: {
           ) : (
             <p className="muted">No eKYC session on record.</p>
           )}
-          <h4>KYB businesses</h4>
+          <h4>Business checks</h4>
           {(status.kyb ?? []).length === 0 && <p className="muted">None on record.</p>}
           {(status.kyb ?? []).map(b => (
             <p key={b.employer_id || b.name} className="muted">
               {b.name} <Badge label={b.status} />
             </p>
           ))}
-          <h4>Liveness pairing</h4>
+          <h4>Live selfie before sensitive changes</h4>
           <p className="muted">
             {status.liveness?.pairing_required
-              ? `Required before: ${(status.liveness.actions ?? []).map(humanise).join(', ') || 'high-value actions'}`
+              ? `Required before: ${(status.liveness.actions ?? []).map(a => plainLabel(a).toLowerCase()).join(', ') || 'high-value actions'}`
               : 'Not required.'}
           </p>
-          <h4>Open triggers</h4>
+          <h4>Open reasons to check again</h4>
           {(status.triggers ?? []).filter(t => t.state === 'OPEN').length === 0 && (
             <p className="muted">None open.</p>
           )}

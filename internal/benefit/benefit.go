@@ -7,6 +7,7 @@ package benefit
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -427,6 +428,20 @@ func (s *Service) transition(id string, from, to ClaimState) error {
 	c.State = to
 	persist.Save(s.sink, kindClaim, c.TenantID, c.ID, *c)
 	return nil
+}
+
+// List returns a tenant's claims, newest first (staff work queue).
+func (s *Service) List(tenantID string) []Claim {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Claim, 0, len(s.claims))
+	for _, c := range s.claims {
+		if tenantID == "" || c.TenantID == tenantID {
+			out = append(out, *c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SubmittedAt.After(out[j].SubmittedAt) })
+	return out
 }
 
 func (s *Service) Get(id string) (*Claim, bool) {

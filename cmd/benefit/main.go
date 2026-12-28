@@ -453,6 +453,13 @@ func newMux(svc *benefit.Service, aud *audit.Store, lg *ledger.Ledger, dth *deat
 	// rsa_id convention (dev bridge, RSA-PIN-subject tokens) is kept by
 	// authn.OwnsRSA. Members with no resolved linkage get NO rsa_ids and
 	// fail closed (403) — access is never silently widened.
+	// Staff work queue: every claim for the caller's tenant, newest first.
+	mux.HandleFunc("GET /v1/claims", func(w http.ResponseWriter, r *http.Request) {
+		if !requireStaff(w, r) {
+			return
+		}
+		appx.JSON(w, 200, map[string]any{"claims": svc.List(appx.TenantOf(r))})
+	})
 	mux.HandleFunc("GET /v1/claims/{id}", func(w http.ResponseWriter, r *http.Request) {
 		c, ok := svc.Get(appx.Path(r, "id"))
 		if !ok {

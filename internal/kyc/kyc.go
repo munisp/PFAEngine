@@ -205,13 +205,28 @@ func (s *Service) VerifyNIN(tenantID, personID, nin, name, dob string) (NINRecor
 	}
 	h := s.hashID("NIN:" + nin)
 	dupOf := s.identityIndex[h]
-	s.identityIndex[h] = personID
+	// Keep the first owner: a second person presenting the same NIN is
+	// reported as a duplicate, never re-bound in the first owner's place.
+	if dupOf == "" {
+		s.identityIndex[h] = personID
+	} else if dupOf == personID {
+		dupOf = ""
+	}
 	rec := NINRecord{
 		PersonID: personID, Token: res.Token, ProviderRef: res.ProviderRef,
 		EvidenceRef: res.EvidenceRef, NINHash: h, VerifiedAt: time.Now().UTC(),
 	}
 	s.nin[personID] = rec
 	return rec, dupOf, nil
+}
+
+// NINOwner returns the member a NIN is already bound to, or "" when it is
+// not bound. It is a read-only check, used before onboarding so a second
+// person can never take over an identity that is already registered.
+func (s *Service) NINOwner(nin string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.identityIndex[s.hashID("NIN:"+nin)]
 }
 
 // ValidateBVN persists only a salted hash and binds the OTP phone (FR-102).

@@ -36,6 +36,7 @@ var gatewayPublicPaths = map[string]bool{
 	"POST /api/v1/webhooks/instant-rails": true, // vendor instant-rail settlement webhooks (HMAC-verified service-side)
 	"GET /webhooks/whatsapp":              true, // Meta Cloud API subscription challenge
 	"POST /webhooks/whatsapp":             true, // Meta Cloud API inbound deliveries
+	"POST /api/v1/signup":                 true, // member self sign-up (rate-limited, NIN-verified, member-only sign-in; tenant fixed service-side)
 }
 
 func isGatewayPublic(r *http.Request) bool {

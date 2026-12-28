@@ -117,6 +117,11 @@ var backendSpecs = []backendSpec{
 	{"member-svc", "GET /api/v1/audit/export", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/funds/performance", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/funds/{id}/nav/series", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	// Fund prices are published to member-svc, whose registry feeds performance,
+	// nav/series, projections and holdings; under the /api/v1/funds subtree they
+	// went to fund-pricing and never reached those reads.
+	{"member-svc", "POST /api/v1/funds/{id}/nav", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
+	{"member-svc", "POST /api/v1/signup", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/members", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/recon", true, false, "RECON_SERVICE_URL", "http://member-svc:8096"},
 	{"member-svc", "/api/v1/onboarding", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
@@ -203,6 +208,9 @@ var backendSpecs = []backendSpec{
 	{"member-svc", "/api/v1/tenancy", true, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	// ---- cmd/member (RSA registry; native /v1 mounts → strip /api) ----
 	{"member", "/api/v1/members/{id}", false, true, "MEMBER_CORE_SERVICE_URL", "http://member:8083"},
+	// Opening an account goes to member-svc, whose registry the member
+	// screens read (it re-checks the NIN before opening).
+	{"member-svc", "POST /api/v1/members/{id}/rsa", false, false, "MEMBER_SERVICE_URL", "http://member-svc:8096"},
 	{"member", "/api/v1/members/{id}/rsa", false, true, "MEMBER_CORE_SERVICE_URL", "http://member:8083"},
 	{"member", "/api/v1/rsa", true, true, "MEMBER_CORE_SERVICE_URL", "http://member:8083"},
 	{"member", "/api/v1/rsas", true, true, "MEMBER_CORE_SERVICE_URL", "http://member:8083"},
@@ -231,6 +239,8 @@ var backendSpecs = []backendSpec{
 	{"benefit", "/api/v1/death-claims", true, true, "BENEFIT_SERVICE_URL", "http://benefit:8092"},
 	// ---- cmd/transfer ----
 	{"transfer", "/api/v1/transfers", true, true, "TRANSFER_SERVICE_URL", "http://transfer:8093"},
+	// ---- cmd/analytics-svc (read-only marts; staff only, checked there) ----
+	{"analytics-svc", "/api/v1/analytics", true, true, "ANALYTICS_SERVICE_URL", "http://analytics-svc:8097"},
 	// ---- cmd/fund-pricing ----
 	{"fund-pricing", "/api/v1/funds", true, true, "FUND_PRICING_SERVICE_URL", "http://fund-pricing:8094"},
 	{"fund-pricing", "/api/v1/rsas/{id}/value", false, true, "FUND_PRICING_SERVICE_URL", "http://fund-pricing:8094"},

@@ -255,9 +255,11 @@ function VerificationPanel({ api, session, locale, onRenew }: Props & { onRenew:
                 </div>
               )
             }
-            // Unknown trigger kind: show a calm humanised label, never the raw enum.
+            // Other trigger kinds: plain words, never the system's action name.
             return (
-              <div key={tg.id} className="banner" role="status">{humaniseFlag(tg.action)}</div>
+              <div key={tg.id} className="banner" role="status">
+                {t(locale, tg.action === 'open_ekyc_session' ? 'kyc.verify.started' : 'kyc.verify.other')}
+              </div>
             )
           })}
           {pairing && (
@@ -655,9 +657,9 @@ export default function Kyc({ api, session, locale }: Props) {
                 {t(locale, 'kyc.result.rejected')}
               </span>
               <p className="muted">{t(locale, 'kyc.result.rejected_body')}</p>
-              {ekyc.risk_flags.length > 0 && (
+              {(ekyc.risk_flags ?? []).length > 0 && (
                 <p className="muted">
-                  {t(locale, 'kyc.result.flags')}: {ekyc.risk_flags.map(humaniseFlag).join(', ')}
+                  {t(locale, 'kyc.result.flags')}: {(ekyc.risk_flags ?? []).map(humaniseFlag).join(', ')}
                 </p>
               )}
               <h3>{t(locale, 'kyc.result.next_steps')}</h3>

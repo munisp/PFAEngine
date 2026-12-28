@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { ApiError } from '../api'
 import type { Api } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
@@ -11,7 +12,7 @@ interface Props {
   locale: Locale;
 }
 
-type Stage = 'ready' | 'camera' | 'preview' | 'success' | 'scheduled'
+type Stage = 'ready' | 'camera' | 'preview' | 'success' | 'review' | 'failed' | 'scheduled'
 
 const QUEUE_KEY = 'pfa.alive.queue';
 
@@ -34,11 +35,19 @@ export default function Alive({ api, session, locale }: Props) {
   const [stage, setStage] = useState<Stage>('ready')
   const [image, setImage] = useState('')
   const [busy, setBusy] = useState(false)
+  const [nextDue, setNextDue] = useState('')
   const [cameraFailed, setCameraFailed] = useState(false)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
 
   useEffect(() => () => stopCamera(), [])
+
+  useEffect(() => {
+    const v = videoRef.current
+    if (stage !== 'camera' || !v || !streamRef.current) return
+    v.srcObject = streamRef.current
+    void v.play().catch(() => setCameraFailed(true))
+  }, [stage])
 
   function stopCamera(): void {
     streamRef.current?.getTracks().forEach((track) => track.stop())
@@ -53,10 +62,8 @@ export default function Alive({ api, session, locale }: Props) {
         audio: false,
       })
       streamRef.current = stream
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream
-        await videoRef.current.play()
-      }
+      // The <video> only exists once the camera stage renders; the effect
+      // below attaches the stream to it.
       setStage('camera')
     } catch {
       // No camera / permission denied — the file input fallback is shown.
@@ -91,22 +98,33 @@ export default function Alive({ api, session, locale }: Props) {
   async function submit(): Promise<void> {
     setBusy(true)
     try {
-      await api.submitAliveProof(session.memberId, {
+      const { data } = await api.submitAliveProof(session.memberId, {
         selfie_ref: image,
         consent: true,
       })
-      setStage('success')
-      haptic([10, 40, 10])
-    } catch {
-      // Stub endpoint not live yet (or offline): queue and report scheduled.
-      enqueue(session.memberId, image)
-      setStage('scheduled')
+      if (data.status === 'MANUAL_REVIEW') {
+        setStage('review')
+      } else {
+        setNextDue(data.next_due ?? '')
+        setStage('success')
+        haptic([10, 40, 10])
+      }
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 422 || e.status === 429)) {
+        setStage('failed')
+      } else {
+        // Offline or the service is down: keep the photo and send it later.
+        enqueue(session.memberId, image)
+        setStage('scheduled')
+      }
     } finally {
       setBusy(false)
     }
   }
 
-  if (stage === 'success' || stage === 'scheduled') {
+  if (stage === 'success' || stage === 'review' || stage === 'failed' || stage === 'scheduled') {
+    const msg = stage === 'success' ? 'i_am_alive.success' : stage === 'review' ? 'i_am_alive.review'
+      : stage === 'failed' ? 'i_am_alive.failed' : 'i_am_alive.scheduled'
     return (
       <div className="card">
         <h2 className="page-title">{t(locale, 'i_am_alive')}</h2>
@@ -117,7 +135,10 @@ export default function Alive({ api, session, locale }: Props) {
           </Celebrate>
         )}
         <div className={`banner ${stage === 'success' ? 'ok' : ''}`} role="status">
-          {t(locale, stage === 'success' ? 'i_am_alive.success' : 'i_am_alive.scheduled')}
+          {t(locale, msg)}
+          {stage === 'success' && nextDue && (
+            <> {t(locale, 'i_am_alive.next')} {new Date(nextDue).toLocaleDateString(locale === 'en' ? 'en-NG' : 'en-NG', { day: 'numeric', month: 'long', year: 'numeric' })}.</>
+          )}
         </div>
         <button className="secondary" type="button" onClick={() => { setImage(''); setStage('ready') }}>
           {t(locale, 'i_am_alive.retake')}
@@ -125,6 +146,7 @@ export default function Alive({ api, session, locale }: Props) {
       </div>
     )
   }
+
 
   return (
     <div className="card">
