@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
 import type { CaseRow, CaseStats } from '../api';
-import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr } from '../ui';
+import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr, plainLabel, plainText } from '../ui';
 
 // Cases workbench — the unified operational queue (Tranche 20). Filters by
 // queue/type/status, SLA breach sweep, and a detail panel with comments,
@@ -86,7 +86,7 @@ export default function Cases({ api }: { api: Api }) {
                   className={sel?.id === c.id ? 'selected' : c.sla_breached ? 'flag' : undefined}
                   style={{ cursor: 'pointer' }}
                 >
-                  <Td>{c.id}</Td><Td>{c.type}</Td><Td>{c.subject}</Td>
+                  <Td>{c.id}</Td><Td>{plainLabel(c.type)}</Td><Td>{plainText(c.subject)}</Td>
                   <Td>{c.priority}</Td><Td><Badge label={c.status} /></Td><Td>{c.assignee || '—'}</Td>
                   <Td>{new Date(c.due_at).toLocaleDateString()}</Td>
                 </tr>
@@ -126,7 +126,7 @@ function CaseDetail({ api, c, busy, onAct, onClose }: { api: Api; c: CaseRow; bu
         <h3 style={{ margin: 0 }}>{c.id}</h3>
         <button className="ghost" onClick={onClose} aria-label="Close detail">×</button>
       </div>
-      <p><b>{c.subject}</b></p>
+      <p><b>{plainText(c.subject)}</b></p>
       <p className="muted">{c.description}</p>
       <p>
         <Badge label={c.type} tone="info" /> <Badge label={c.priority} tone="muted" />{' '}

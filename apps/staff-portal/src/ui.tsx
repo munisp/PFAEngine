@@ -105,6 +105,10 @@ const PLAIN: Record<string, string> = {
   CONFIRMED_FRAUD: 'Confirmed fraud',
   CLEARED: 'Cleared',
   RECON_BREAK: 'Payment mismatch',
+  KYC_REVIEW: 'Identity document',
+  RECORD_UPDATE: 'Record update',
+  PASSPORT_PHOTO: 'Passport photo',
+  NIN_SLIP: 'NIN slip',
   HIGH_VALUE: 'High balance',
   MICRO_PENSION: 'Micro pension',
   PRE_RETIREMENT: 'Close to retirement',
@@ -132,6 +136,16 @@ export function plainLabel(raw: string): string {
   if (!/^[A-Za-z0-9]+(_[A-Za-z0-9]+)*$/.test(raw) || (raw !== key && !raw.includes('_'))) return raw;
   const words = raw.replace(/_/g, ' ').toLowerCase();
   return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** plainText rewrites code-like words inside a sentence (KYC_REVIEW, PASSPORT_PHOTO)
+ * and drops internal reference ids such as "exc-1" from subjects. */
+export function plainText(s: string): string {
+  if (!s) return s;
+  return s
+    .replace(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g, m => plainLabel(m).toLowerCase())
+    .replace(/^Recon break exc-\d+ /, 'Payment mismatch ')
+    .replace(/^KYC document review:/, 'Identity document to review:');
 }
 
 /** Badge: the one status pill. Unknown statuses fall back to muted. */

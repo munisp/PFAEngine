@@ -95,7 +95,7 @@ export default function ClaimsQueue({ api }: { api: Api }) {
       {sel && (
         <div className="panel">
           <h3>Decide {sel.id}</h3>
-          <p>{plain(TYPE_LABEL, sel.type)} of {naira(sel.amount_kobo)} for {sel.rsa_id}, submitted by {sel.submitted_by}.</p>
+          <p>{plain(TYPE_LABEL, sel.type)} of {naira(sel.amount_kobo)} for {sel.rsa_id}, submitted by {sel.submitted_by.replace(/^acct-[a-z]+-/, "")}.</p>
           <div className="toolbar">
             <input aria-label="Reason" placeholder="Reason (optional)" value={reason} onChange={e => setReason(e.target.value)} />
             <button className="primary" disabled={busy !== ''} onClick={() => void decide(true)}>

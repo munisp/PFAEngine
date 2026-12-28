@@ -96,11 +96,10 @@ export default function EmployerCompliance({ api }: { api: Api }) {
   const listOutstanding = apps.reduce((m, a) => Math.max(m, a.penalties_outstanding_kobo ?? 0), 0);
   return (
     <section>
-      <h2>Employer compliance — PCC &amp; group life</h2>
+      <h2>Employer compliance</h2>
       <p className="muted">
-        PenCom Pension Clearance Certificate evidence packs (remittance record + PRA s.4(5)
-        group life) and the group-life register. Reviews run under dual control — the
-        checker must differ from the submitter.
+        Pension clearance certificate applications, with their evidence (remittances and group
+        life cover), and the group life register. A second officer reviews every application.
       </p>
       <div className="toolbar">
         <label>
@@ -126,14 +125,14 @@ export default function EmployerCompliance({ api }: { api: Api }) {
 
       {apps.length > 0 && (
         <>
-          <h3>PCC applications</h3>
+          <h3>Clearance certificate applications</h3>
           <div className="toolbar">
             <label>
               New application, period year:{' '}
               <input value={year} onChange={e => setYear(e.target.value)} style={{ width: 80 }} inputMode="numeric" />
             </label>
             <button disabled={busy} onClick={() => void pccAction('create', () => api.pccCreate(employerId, actor, parseInt(year, 10)))}>
-              {pending === 'create' ? 'Opening…' : 'Open DRAFT'}
+              {pending === 'create' ? 'Opening…' : 'Start a new application'}
             </button>
           </div>
           <table className="table">
@@ -249,7 +248,7 @@ export default function EmployerCompliance({ api }: { api: Api }) {
 
       {gl && (
         <>
-          <h3>Penalty settlement (PRA 2014 s.11)</h3>
+          <h3>Late-payment penalties</h3>
           <PenaltySettleForm
             busy={busy}
             employerId={employerId}
@@ -264,7 +263,7 @@ export default function EmployerCompliance({ api }: { api: Api }) {
 
       {gl && (
         <>
-          <h3>Group life register (PRA 2014 s.4(5))</h3>
+          <h3>Group life cover</h3>
           <GroupLifeRegisterForm
             busy={busy}
             onRegister={body => void guard(async () => {
@@ -302,13 +301,17 @@ export default function EmployerCompliance({ api }: { api: Api }) {
           )}
           {coverage && (
             <p>
-              Statutory 3x coverage: annual emolument {naira(coverage.annual_emolument_kobo)},
-              required {naira(coverage.required_kobo)} —{' '}
-              {coverage.covered
-                ? <Badge label="COVERED" />
-                : <Badge label={`SHORTFALL ${naira(coverage.shortfall_kobo)}`} tone="err" />}
-              {coverage.data_gap && <span className="muted"> (no payroll emolument data — fails closed)</span>}
-              {' '}· employer compliance: <Badge label={coverage.compliance_state} />
+              {coverage.data_gap ? (
+                <>Cover must be at least three times each employee's yearly pay. This check runs once the
+                  employer's payroll figures are in; until then it is not marked as passed.</>
+              ) : (
+                <>Cover must be at least three times each employee's yearly pay: yearly pay
+                  {' '}{naira(coverage.annual_emolument_kobo)}, cover needed {naira(coverage.required_kobo)} —{' '}
+                  {coverage.covered
+                    ? <Badge label="Enough cover" tone="ok" />
+                    : <Badge label={`Short by ${naira(coverage.shortfall_kobo)}`} tone="err" />}</>
+              )}
+              {' '}· employer status: <Badge label={coverage.compliance_state} />
             </p>
           )}
           {gl.history.length > 0 && (
@@ -437,7 +440,7 @@ function PenaltySettleForm({ busy, employerId, actor, api, evidenceOutstanding, 
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
         <input placeholder="Period YYYY-MM" value={period} onChange={e => setPeriod(e.target.value)} style={{ width: 110 }} />
         <input placeholder="Month (optional)" type="number" min={1} max={120} value={month} onChange={e => setMonth(e.target.value)} style={{ width: 130 }} title="Leave blank to settle the whole period" />
-        <input placeholder="Amount (kobo)" type="number" min={1} value={amount} onChange={e => setAmount(e.target.value)} style={{ width: 140 }} />
+        <input placeholder="Amount in kobo (₦1 = 100)" type="number" min={1} value={amount} onChange={e => setAmount(e.target.value)} style={{ width: 140 }} />
         <input placeholder="Bank payment ref" value={bankRef} onChange={e => setBankRef(e.target.value)} style={{ width: 200 }} />
         <button className="primary" disabled={disabled} onClick={() => void settle()}>
           {running ? 'Settling…' : 'Settle penalties'}

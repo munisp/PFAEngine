@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { fundName } from '../fund'
 import { formatNaira, formatUsd } from '../api'
 import type { Api, BalanceResponse, FcyBalance, RetirementView, StatementPayload } from '../api'
 import type { Session } from '../session'
@@ -129,7 +130,7 @@ export default function Dashboard({ api, session, locale, onNavigate }: Props) {
           <SkeletonBalance />
         ) : (
           <>
-            {fundCode && <span className="badge">{t(locale, 'fund.badge')} {fundCode}</span>}
+            {fundCode && <span className="badge">{fundName(fundCode)}</span>}
             <span className="label">{t(locale, 'balance')}</span>
             <span className="amount" aria-live="polite">
               {balance ? formatNaira(balance.balance_kobo) : '—'}

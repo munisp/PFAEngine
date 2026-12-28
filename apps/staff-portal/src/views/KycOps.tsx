@@ -12,8 +12,8 @@ export default function KycOps({ api }: { api: Api }) {
     <section>
       <h2>Identity checks</h2>
       <nav className="toolbar" aria-label="KYC ops tabs">
-        <button onClick={() => setTab('ekyc')} className={tab === 'ekyc' ? 'primary' : undefined}>eKYC sessions</button>
-        <button onClick={() => setTab('kyb')} className={tab === 'kyb' ? 'primary' : undefined}>KYB businesses</button>
+        <button onClick={() => setTab('ekyc')} className={tab === 'ekyc' ? 'primary' : undefined}>Members</button>
+        <button onClick={() => setTab('kyb')} className={tab === 'kyb' ? 'primary' : undefined}>Businesses</button>
       </nav>
       {tab === 'ekyc' ? <EkycTab api={api} /> : <KybTab api={api} />}
     </section>
@@ -82,7 +82,7 @@ function EkycTab({ api }: { api: Api }) {
       </div>
       <ErrMsg msg={err} />
 
-      {loading && <Loading label="Loading eKYC sessions…" />}
+      {loading && <Loading label="Loading identity checks…" />}
       {!loading && (
         <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
           <table className="table" style={{ flex: 1 }}>
