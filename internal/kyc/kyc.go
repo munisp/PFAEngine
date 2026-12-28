@@ -205,7 +205,13 @@ func (s *Service) VerifyNIN(tenantID, personID, nin, name, dob string) (NINRecor
 	}
 	h := s.hashID("NIN:" + nin)
 	dupOf := s.identityIndex[h]
-	s.identityIndex[h] = personID
+	// Keep the first owner: a second person presenting the same NIN is
+	// reported as a duplicate, never re-bound in the first owner's place.
+	if dupOf == "" {
+		s.identityIndex[h] = personID
+	} else if dupOf == personID {
+		dupOf = ""
+	}
 	rec := NINRecord{
 		PersonID: personID, Token: res.Token, ProviderRef: res.ProviderRef,
 		EvidenceRef: res.EvidenceRef, NINHash: h, VerifiedAt: time.Now().UTC(),

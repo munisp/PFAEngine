@@ -65,8 +65,9 @@ export default function EmployerOnboarding({ api }: { api: Api }) {
     setBusy('approve'); setMsg(''); setOk('');
     try {
       await api.approveEmployer(onb.employer.id);
-      setOk(`${onb.employer.name} is approved and can now send contributions.`);
+      const name = onb.employer.name;
       await load(); await open(onb.employer.id);
+      setOk(`${name} is approved and can now send contributions.`);
     } catch (err) {
       const x = parseApiErr(err);
       setMsg(/maker|checker|submitter|same/i.test(x.detail) ? 'You registered this employer, so another officer has to approve it.'

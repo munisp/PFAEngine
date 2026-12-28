@@ -120,8 +120,8 @@ function EkycTab({ api }: { api: Api }) {
               <ul className="plain-list" style={{ flexDirection: 'column', gap: 4 }}>
                 <li>NIN: {sel.nin_verified ? 'confirmed with the national identity records' : 'not confirmed'}</li>
                 <li>BVN: {sel.bvn_verified ? 'confirmed' : 'not given'}</li>
-                <li>Live person in front of the camera: {Math.round((sel.liveness_score || 0) * 100)}% sure</li>
-                <li>Selfie matches the ID photo: {Math.round(Math.max(0, sel.face_score || 0) * 100)}% similar</li>
+                <li>Live person in front of the camera: {sel.liveness_score ? `${Math.round(sel.liveness_score * 100)}% sure` : 'not checked automatically, so a person decides'}</li>
+                <li>Selfie matches the ID photo: {sel.face_score > 0 ? `${Math.round(sel.face_score * 100)}% similar` : 'not checked automatically, so a person decides'}</li>
               </ul>
               {(sel.risk_flags || []).length > 0 && (
                 <p>

@@ -52,10 +52,10 @@ export default function ReconQueue({ api }: { api: Api }) {
                 <td>
                   <span className="row-actions">
                     <button disabled={!!pendingId} onClick={() => void resolve(e.id, 'RECLASSIFY')}>
-                      {pendingId === e.id ? 'Working…' : 'Reclassify'}
+                      {pendingId === e.id ? 'Working…' : 'Credit the member'}
                     </button>
                     <button disabled={!!pendingId} onClick={() => void resolve(e.id, 'REFUND')}>
-                      {pendingId === e.id ? 'Working…' : 'Refund'}
+                      {pendingId === e.id ? 'Working…' : 'Return to employer'}
                     </button>
                   </span>
                 </td>

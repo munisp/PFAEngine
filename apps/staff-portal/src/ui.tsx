@@ -123,6 +123,8 @@ const PLAIN: Record<string, string> = {
   PCC: 'PCC',
   RSA: 'RSA',
   NIN: 'NIN',
+  DOC_INTEL_UNAVAILABLE: 'Automatic document check is off',
+  BIOMETRICS_UNAVAILABLE: 'Automatic face check is off',
   BVN: 'BVN',
 };
 

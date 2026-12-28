@@ -90,3 +90,19 @@ func TestConsentLifecycle(t *testing.T) {
 		t.Fatal("withdrawal not persisted")
 	}
 }
+
+func TestNINKeepsFirstOwner(t *testing.T) {
+	s := NewService("salt", MockProvider{ProviderName: "p"})
+	if _, dup, err := s.VerifyNIN("t", "m1", "70000000001", "A", "1990-01-01"); err != nil || dup != "" {
+		t.Fatalf("first: %v %q", err, dup)
+	}
+	if _, dup, _ := s.VerifyNIN("t", "m1", "70000000001", "A", "1990-01-01"); dup != "" {
+		t.Fatalf("same member again reported as duplicate of %q", dup)
+	}
+	if _, dup, _ := s.VerifyNIN("t", "m2", "70000000001", "B", "1990-01-01"); dup != "m1" {
+		t.Fatalf("second member: dup = %q, want m1", dup)
+	}
+	if o := s.NINOwner("70000000001"); o != "m1" {
+		t.Fatalf("owner = %q after a second claim, want m1", o)
+	}
+}

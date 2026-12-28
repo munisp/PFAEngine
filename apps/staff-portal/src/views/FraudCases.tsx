@@ -14,7 +14,7 @@ export default function FraudCases({ api }: { api: Api }) {
   const load = useCallback(() => {
     setLoading(true); setMsg('');
     api.fraudCases(true)
-      .then(r => setCases(r.cases ?? []))
+      .then(r => setCases([...(r.cases ?? [])].sort((a, b) => b.id.localeCompare(a.id))))
       .catch(e => setMsg(humanApiErr(e)))
       .finally(() => setLoading(false));
   }, [api]);
