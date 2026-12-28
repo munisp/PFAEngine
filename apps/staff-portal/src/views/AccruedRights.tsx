@@ -134,7 +134,7 @@ export default function AccruedRights({ api }: { api: Api }) {
 
   return (
     <section>
-      <h2>Accrued rights — actuarial valuation</h2>
+      <h2>Accrued rights: valuing pensions earned before 2004</h2>
       <Notice tone="danger">
         <strong>An actuary must review these figures.</strong>
         <p style={{ margin: '6px 0 0' }}>

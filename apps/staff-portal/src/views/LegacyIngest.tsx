@@ -38,7 +38,7 @@ export default function LegacyIngest({ api }: { api: Api }) {
 
   return (
     <section>
-      <h2>Legacy entitlement ingestion</h2>
+      <h2>Bring in old pension records</h2>
       <p className="muted">
         Paste a batch of legacy rows (source_ref is the idempotency anchor per tenant).
         Row kinds: <code>entitlement</code> (scheme AES|CPFA|ABS) and{' '}

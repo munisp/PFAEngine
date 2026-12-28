@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { plainCode, plainSubject } from '../plain'
 import type { Api, MemberCase } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
@@ -86,16 +87,16 @@ export default function Support({ api, session, locale }: Props) {
             <li key={c.id}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
                 <div>
-                  <b>{c.subject}</b>
+                  <b>{plainSubject(c.subject)}</b>
                   <div style={{ fontSize: 12, opacity: 0.75 }}>
-                    {c.id} · {c.type} · {new Date(c.created_at).toLocaleDateString()}
+                    {c.id} · {plainCode(c.type)} · {new Date(c.created_at).toLocaleDateString()}
                   </div>
                 </div>
                 <span style={{
                   alignSelf: 'center', fontSize: 12, padding: '2px 8px', borderRadius: 10,
                   background: c.status === 'RESOLVED' || c.status === 'CLOSED' ? 'var(--ok-soft)' : c.sla_breached ? 'var(--warn-soft)' : 'var(--accent-soft)',
                 }}>
-                  {c.status}{c.sla_breached && c.status !== 'RESOLVED' && c.status !== 'CLOSED' ? ' ⚠' : ''}
+                  {plainCode(c.status)}{c.sla_breached && c.status !== 'RESOLVED' && c.status !== 'CLOSED' ? ' ⚠' : ''}
                 </span>
               </div>
               {c.resolution && (

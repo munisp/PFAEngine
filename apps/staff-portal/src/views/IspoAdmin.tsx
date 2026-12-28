@@ -57,7 +57,7 @@ export default function IspoAdmin({ api }: { api: Api }) {
 
   return (
     <section>
-      <h2>ISPO — standing payment orders</h2>
+      <h2>Standing payment orders</h2>
       <p className="muted">
         Irrevocable Standing Payment Orders deduct pension contributions at source from employer
         allocations. One ACTIVE instrument per employer; a new registration supersedes (revokes)

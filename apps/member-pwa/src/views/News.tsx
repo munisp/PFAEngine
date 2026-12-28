@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { plainCode } from '../plain'
 import type { Api, Article, Disclosure } from '../api'
 import type { Session } from '../session'
 import type { Locale } from '../i18n'
@@ -105,7 +106,7 @@ export default function News({ api, locale }: Props) {
                 <div>
                   <b>{d.title}</b>
                   <div style={{ fontSize: 12, opacity: 0.75 }}>
-                    {d.kind} · {d.period} · {new Date(d.published_at).toLocaleDateString()}
+                    {plainCode(d.kind)} · {d.period} · {new Date(d.published_at).toLocaleDateString()}
                   </div>
                 </div>
                 <a

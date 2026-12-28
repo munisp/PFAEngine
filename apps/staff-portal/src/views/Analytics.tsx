@@ -82,13 +82,9 @@ export default function Analytics({ api }: { api: Api }) {
   if (notReady) {
     return (
       <section>
-        <h2>Analytics &amp; lakehouse</h2>
+        <h2>Reports</h2>
         <Notice tone="warn">
-          The analytics schema is not populated yet (503 ANALYTICS_NOT_READY).
-          Run the lakehouse pipeline first:&nbsp;
-          <code>docker compose -f deploy/docker-compose.yml run analytics-run</code>
-          &nbsp;(or <code>python3 analytics/run.py --dsn … --lake ./lake</code>),
-          then refresh. See docs/ANALYTICS.md.
+          The reports are not ready yet. They are rebuilt every night, so please check back later.
         </Notice>
         <button onClick={() => void load()}>Retry</button>
       </section>
@@ -97,7 +93,7 @@ export default function Analytics({ api }: { api: Api }) {
 
   return (
     <section>
-      <h2>Analytics &amp; lakehouse</h2>
+      <h2>Reports</h2>
       <ErrMsg msg={err} />
       {loading && <Loading rows={6} label="Loading analytics…" />}
 
@@ -123,14 +119,14 @@ export default function Analytics({ api }: { api: Api }) {
             ? <Bars points={contrib.map(p => ({ x: p.label.slice(0, 7), y: p.value }))} money />
             : <Empty title="No contribution data." />}
 
-          <h3>KYC funnel</h3>
+          <h3>How far members get with identity checks</h3>
           <Funnel stages={overview.kyc_funnel} />
         </>
       )}
 
       {!loading && (
         <>
-          <h3>Fund AUM</h3>
+          <h3>Money in each fund</h3>
           {funds.length > 0 ? (
             <table className="table">
               <thead><tr><Th>Fund</Th><Th>As of</Th><Th num>NAV</Th><Th num>Units</Th><Th num>AUM</Th></tr></thead>
