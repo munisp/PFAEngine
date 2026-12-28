@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api, naira } from '../api';
 import type { ReconException } from '../api';
-import { Empty, ErrMsg, Loading, humanApiErr } from '../ui';
+import { Empty, ErrMsg, Loading, humanApiErr, plainLabel } from '../ui';
 
 // Reconciliation exception queue with aging buckets (FR-303, §4).
 export default function ReconQueue({ api }: { api: Api }) {
@@ -32,22 +32,22 @@ export default function ReconQueue({ api }: { api: Api }) {
 
   return (
     <section>
-      <h2>Exceptions ({data?.exceptions?.length ?? 0})</h2>
+      <h2>Payments to check ({data?.exceptions?.length ?? 0})</h2>
       <p className="muted">
-        Aging: {data ? Object.entries(data.aged_buckets).map(([k, v]) => `${k}d: ${v}`).join(' · ') : '…'}
+        Open for: {data ? Object.entries(data.aged_buckets).map(([k, v]) => `${k} days: ${v}`).join(' · ') : '…'}
       </p>
       <ErrMsg msg={msg} />
       {loading && <Loading label="Loading exceptions…" />}
       {!loading && data && data.exceptions.length === 0 && (
-        <Empty title="No open exceptions" hint="Recon breaks will appear here as they are raised." />
+        <Empty title="Nothing to check" hint="Payments that do not match an employer schedule appear here." />
       )}
       {!loading && data && data.exceptions.length > 0 && (
         <table className="table">
-          <thead><tr><th>PIN</th><th>Reason</th><th className="num">Expected</th><th className="num">Received</th><th>Resolve</th></tr></thead>
+          <thead><tr><th>Member account</th><th>What is wrong</th><th className="num">Expected</th><th className="num">Received</th><th>Resolve</th></tr></thead>
           <tbody>
             {data.exceptions.map(e => (
               <tr key={e.id}>
-                <td>{e.rsa_pin}</td><td>{e.reason}</td>
+                <td>{e.rsa_pin}</td><td>{plainLabel(e.reason)}</td>
                 <td className="num">{naira(e.expected_kobo)}</td><td className="num">{naira(e.received_kobo)}</td>
                 <td>
                   <span className="row-actions">
