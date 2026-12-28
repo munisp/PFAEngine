@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Api } from '../api';
-import type { EkycHealth, EkycSession, KybBiz, KybInput } from '../api';
-import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr, plainLabel } from '../ui';
+import type { EkycHealth, EkycSession, EmployerRow, KybBiz, KybInput } from '../api';
+import { Badge, Empty, ErrMsg, Loading, Notice, Td, Th, humanApiErr, parseApiErr, plainLabel } from '../ui';
 
 // KYC / KYB ops — eKYC session monitoring with AI-sidecar health banner and
 // manual-review overrides, plus KYB business verification submission, screening
@@ -168,57 +168,92 @@ function EkycTab({ api }: { api: Api }) {
 type DirectorRow = { name: string; dob: string; role: string };
 type UboRow = { name: string; dob: string; ownership_pct: string };
 
+const KYB_STATUS: Record<string, string> = {
+  PENDING: 'Checking', VERIFIED: 'Verified', MANUAL_REVIEW: 'Needs a second officer', REJECTED: 'Rejected',
+};
+const KYB_TONE: Record<string, 'ok' | 'warn' | 'err' | undefined> = { VERIFIED: 'ok', MANUAL_REVIEW: 'warn', REJECTED: 'err' };
+const DOCS = ['Certificate of incorporation', 'Memorandum and articles of association', "Directors' ID cards", 'Proof of business address'];
+function flagText(f: string): string {
+  const [k, who] = f.split(':');
+  switch (k) {
+    case 'no_ubo_25pct': return 'No single owner holds 25% or more';
+    case 'ownership_exceeds_100pct': return 'Ownership adds up to more than 100%';
+    case 'no_directors': return 'No directors listed';
+    case 'missing_corporate_docs': return 'No company documents received';
+    case 'pep': return `Holds or held public office: ${who}`;
+    case 'sanction_hit': return `On a sanctions list: ${who}`;
+    default: return f.replace(/_/g, ' ');
+  }
+}
+const fmtWhen = (s?: string) => (s ? new Date(s).toLocaleString('en-NG', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '');
+
 function KybTab({ api }: { api: Api }) {
   const [biz, setBiz] = useState<KybBiz[]>([]);
+  const [employers, setEmployers] = useState<EmployerRow[]>([]);
   const [showForm, setShowForm] = useState(false);
   const [sel, setSel] = useState<KybBiz | null>(null);
   const [note, setNote] = useState('');
   const [err, setErr] = useState('');
+  const [ok, setOk] = useState('');
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState('');
-  const [form, setForm] = useState({ employer_id: '', name: '', rc_number: '', tin: '', doc_refs: '' });
+  const [form, setForm] = useState({ employer_id: '', name: '', rc_number: '', tin: '' });
+  const [docs, setDocs] = useState<string[]>([]);
   const [directors, setDirectors] = useState<DirectorRow[]>([{ name: '', dob: '', role: 'Director' }]);
   const [ubos, setUbos] = useState<UboRow[]>([{ name: '', dob: '', ownership_pct: '' }]);
 
   const refresh = useCallback(async () => {
-    try { setBiz((await api.kybList()).businesses); setErr(''); }
+    try { setBiz((await api.kybList()).businesses ?? []); setErr(''); }
     catch (e) { setErr(humanApiErr(e)); }
     finally { setLoading(false); }
   }, [api]);
 
   useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => { if (showForm) void api.employers().then(r => setEmployers(r.employers ?? []), () => setEmployers([])); }, [showForm, api]);
+
+  const pickEmployer = (id: string) => {
+    const e = employers.find(x => x.id === id);
+    setForm({ ...form, employer_id: id, name: e?.name ?? form.name, rc_number: e?.rc_number ?? form.rc_number });
+  };
 
   const submit = async () => {
     const body: KybInput = {
       employer_id: form.employer_id,
-      name: form.name,
-      rc_number: form.rc_number,
-      tin: form.tin,
-      directors: directors.filter(d => d.name).map(d => ({ name: d.name, dob: d.dob, role: d.role })),
-      ubos: ubos.filter(u => u.name).map(u => ({ name: u.name, dob: u.dob, ownership_pct: Number(u.ownership_pct) || 0 })),
-      doc_refs: form.doc_refs.split(',').map(s => s.trim()).filter(Boolean),
+      name: form.name.trim(),
+      rc_number: form.rc_number.trim(),
+      tin: form.tin.trim(),
+      directors: directors.filter(d => d.name).map(d => ({ name: d.name.trim(), dob: d.dob, role: d.role })),
+      ubos: ubos.filter(u => u.name).map(u => ({ name: u.name.trim(), dob: u.dob, ownership_pct: Number(u.ownership_pct) || 0 })),
+      doc_refs: docs,
     };
-    setBusy('submit');
+    setBusy('submit'); setOk('');
     try {
-      await api.kybSubmit(body);
-      setForm({ employer_id: '', name: '', rc_number: '', tin: '', doc_refs: '' });
+      const b = await api.kybSubmit(body);
+      setForm({ employer_id: '', name: '', rc_number: '', tin: '' });
+      setDocs([]);
       setDirectors([{ name: '', dob: '', role: 'Director' }]);
       setUbos([{ name: '', dob: '', ownership_pct: '' }]);
       setShowForm(false);
       setErr('');
+      setOk(b.status === 'MANUAL_REVIEW' ? `${b.name} needs a second officer to review it.` : `${b.name}: ${KYB_STATUS[b.status] ?? b.status}.`);
       await refresh();
+      setSel(b);
     } catch (e) { setErr(humanApiErr(e)); }
     finally { setBusy(''); }
   };
 
   const review = async (id: string, approve: boolean) => {
-    setBusy(id);
+    setBusy(id); setOk('');
     try {
-      await api.kybReview(id, approve, note);
+      const b = await api.kybReview(id, approve, note);
       setNote(''); setErr('');
+      setOk(`${b.name}: ${KYB_STATUS[b.status] ?? b.status}.`);
       await refresh();
-      if (sel?.id === id) setSel(null);
-    } catch (e) { setErr(humanApiErr(e)); }
+      setSel(b);
+    } catch (e) {
+      const x = parseApiErr(e);
+      setErr(x.code === 'SELF_REVIEW' ? 'You submitted this business, so another officer has to review it.' : humanApiErr(e));
+    }
     finally { setBusy(''); }
   };
 
@@ -226,40 +261,56 @@ function KybTab({ api }: { api: Api }) {
     <>
       <div className="toolbar" style={{ justifyContent: 'space-between' }}>
         <h3 style={{ margin: 0 }}>Businesses</h3>
-        <button onClick={() => setShowForm(!showForm)}>{showForm ? 'Hide form' : 'New verification'}</button>
+        <button onClick={() => setShowForm(!showForm)}>{showForm ? 'Close' : 'Check a business'}</button>
       </div>
+      <p className="muted">We check the company, its directors and its owners against sanctions and public-office lists. Anything unusual goes to a second officer.</p>
+      {ok && <p className="ok" role="status">{ok}</p>}
       {showForm && (
         <div className="panel">
-          <div className="toolbar">
-            <input placeholder="Employer ID" value={form.employer_id} onChange={e => setForm({ ...form, employer_id: e.target.value })} />
-            <input placeholder="Business name" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} />
-            <input placeholder="RC number" value={form.rc_number} onChange={e => setForm({ ...form, rc_number: e.target.value })} />
-            <input placeholder="TIN" value={form.tin} onChange={e => setForm({ ...form, tin: e.target.value })} />
-            <input placeholder="Doc refs (comma-separated)" value={form.doc_refs} onChange={e => setForm({ ...form, doc_refs: e.target.value })} style={{ width: 220 }} />
+          <div className="form-grid">
+            <label>Employer
+              <select value={form.employer_id} onChange={e => pickEmployer(e.target.value)}>
+                <option value="">Choose an employer</option>
+                {employers.map(e => <option key={e.id} value={e.id}>{e.name}</option>)}
+              </select>
+            </label>
+            <label>Business name<input value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} /></label>
+            <label>Company registration number (RC)<input value={form.rc_number} onChange={e => setForm({ ...form, rc_number: e.target.value })} /></label>
+            <label>Tax ID (TIN)<input inputMode="numeric" value={form.tin} onChange={e => setForm({ ...form, tin: e.target.value })} /></label>
           </div>
           <h4>Directors</h4>
           {directors.map((d, i) => (
-            <div key={i} style={{ display: 'flex', gap: 6, marginBottom: 4 }}>
-              <input placeholder="Name" value={d.name} onChange={e => setDirectors(directors.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} />
-              <input placeholder="DOB (YYYY-MM-DD)" value={d.dob} onChange={e => setDirectors(directors.map((x, j) => j === i ? { ...x, dob: e.target.value } : x))} />
-              <input placeholder="Role" value={d.role} onChange={e => setDirectors(directors.map((x, j) => j === i ? { ...x, role: e.target.value } : x))} />
-              <button onClick={() => setDirectors(directors.filter((_, j) => j !== i))} disabled={directors.length === 1} aria-label="Remove director">×</button>
+            <div key={i} className="form-grid" style={{ marginBottom: 6 }}>
+              <label>Full name<input value={d.name} onChange={e => setDirectors(directors.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} /></label>
+              <label>Date of birth<input type="date" value={d.dob} onChange={e => setDirectors(directors.map((x, j) => j === i ? { ...x, dob: e.target.value } : x))} /></label>
+              <label>Position<input value={d.role} onChange={e => setDirectors(directors.map((x, j) => j === i ? { ...x, role: e.target.value } : x))} /></label>
+              <div className="toolbar"><button onClick={() => setDirectors(directors.filter((_, j) => j !== i))} disabled={directors.length === 1}>Remove</button></div>
             </div>
           ))}
-          <button onClick={() => setDirectors([...directors, { name: '', dob: '', role: 'Director' }])}>+ director</button>
-          <h4>UBOs</h4>
+          <button onClick={() => setDirectors([...directors, { name: '', dob: '', role: 'Director' }])}>Add a director</button>
+          <h4>Owners</h4>
+          <p className="muted">List everyone who owns part of the business and their share.</p>
           {ubos.map((u, i) => (
-            <div key={i} style={{ display: 'flex', gap: 6, marginBottom: 4 }}>
-              <input placeholder="Name" value={u.name} onChange={e => setUbos(ubos.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} />
-              <input placeholder="DOB (YYYY-MM-DD)" value={u.dob} onChange={e => setUbos(ubos.map((x, j) => j === i ? { ...x, dob: e.target.value } : x))} />
-              <input placeholder="Ownership %" type="number" value={u.ownership_pct} onChange={e => setUbos(ubos.map((x, j) => j === i ? { ...x, ownership_pct: e.target.value } : x))} style={{ width: 110 }} />
-              <button onClick={() => setUbos(ubos.filter((_, j) => j !== i))} disabled={ubos.length === 1} aria-label="Remove UBO">×</button>
+            <div key={i} className="form-grid" style={{ marginBottom: 6 }}>
+              <label>Full name<input value={u.name} onChange={e => setUbos(ubos.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} /></label>
+              <label>Date of birth<input type="date" value={u.dob} onChange={e => setUbos(ubos.map((x, j) => j === i ? { ...x, dob: e.target.value } : x))} /></label>
+              <label>Share owned (%)<input type="number" min={0} max={100} value={u.ownership_pct} onChange={e => setUbos(ubos.map((x, j) => j === i ? { ...x, ownership_pct: e.target.value } : x))} /></label>
+              <div className="toolbar"><button onClick={() => setUbos(ubos.filter((_, j) => j !== i))} disabled={ubos.length === 1}>Remove</button></div>
             </div>
           ))}
-          <button onClick={() => setUbos([...ubos, { name: '', dob: '', ownership_pct: '' }])}>+ UBO</button>
-          <div style={{ marginTop: 8 }}>
+          <button onClick={() => setUbos([...ubos, { name: '', dob: '', ownership_pct: '' }])}>Add an owner</button>
+          <h4>Documents received</h4>
+          <div className="form-grid">
+            {DOCS.map(d => (
+              <label key={d} className="check-row">
+                <input type="checkbox" checked={docs.includes(d)} onChange={e => setDocs(e.target.checked ? [...docs, d] : docs.filter(x => x !== d))} />
+                {d}
+              </label>
+            ))}
+          </div>
+          <div style={{ marginTop: 12 }}>
             <button className="primary" onClick={() => void submit()} disabled={busy !== '' || !form.employer_id || !form.name}>
-              {busy === 'submit' ? 'Submitting…' : 'Submit verification'}
+              {busy === 'submit' ? 'Checking…' : 'Run the checks'}
             </button>
           </div>
         </div>
@@ -268,19 +319,20 @@ function KybTab({ api }: { api: Api }) {
       {loading && <Loading label="Loading businesses…" />}
       {!loading && (
         <>
+          <p className="muted">Newest first.</p>
           <table className="table">
-            <thead><tr><Th>Business</Th><Th>RC</Th><Th>TIN</Th><Th num>Risk</Th><Th>Status</Th><Th>Actions</Th></tr></thead>
+            <thead><tr><Th>Business</Th><Th>RC</Th><Th>Submitted</Th><Th>Status</Th><Th>Actions</Th></tr></thead>
             <tbody>
               {biz.map(b => (
                 <tr key={b.id} onClick={() => { setSel(sel?.id === b.id ? null : b); setNote(''); }}
                   className={sel?.id === b.id ? 'selected' : undefined}
                   style={{ cursor: 'pointer' }}>
-                  <Td>{b.name}</Td><Td>{b.rc_number}</Td><Td>{b.tin}</Td><Td num>{b.risk_score}</Td>
-                  <Td><Badge label={b.status} /></Td>
+                  <Td>{b.name}</Td><Td>{b.rc_number}</Td><Td>{fmtWhen(b.created_at)}</Td>
+                  <Td><Badge label={KYB_STATUS[b.status] ?? b.status} tone={KYB_TONE[b.status]} /></Td>
                   <td onClick={e => e.stopPropagation()}>
                     {b.status === 'MANUAL_REVIEW' && (
                       <span className="row-actions">
-                        <input placeholder="Note" value={note} onChange={e => setNote(e.target.value)} style={{ width: 120 }} aria-label="Review note" />
+                        <input placeholder="Note" value={note} onChange={e => setNote(e.target.value)} style={{ width: 140 }} aria-label="Review note" />
                         <button className="primary" disabled={busy !== ''} onClick={() => void review(b.id, true)}>
                           {busy === b.id ? 'Working…' : 'Approve'}
                         </button>
@@ -294,23 +346,24 @@ function KybTab({ api }: { api: Api }) {
               ))}
             </tbody>
           </table>
-          {biz.length === 0 && <Empty title="No businesses submitted" hint="Submit a KYB verification above." />}
+          {biz.length === 0 && <Empty title="No businesses checked yet" hint="Press Check a business to start." />}
 
           {sel && (
             <div className="panel">
-              <h3 style={{ marginTop: 0 }}>{sel.name} <Badge label={sel.status} /></h3>
+              <h3 style={{ marginTop: 0 }}>{sel.name} <Badge label={KYB_STATUS[sel.status] ?? sel.status} tone={KYB_TONE[sel.status]} /></h3>
               <p className="muted">
-                {sel.employer_id} · RC {sel.rc_number} · TIN {sel.tin} · Risk {sel.risk_score}
-                {sel.case_id && <span> · case {sel.case_id}</span>}
+                RC {sel.rc_number}{sel.tin ? ` · TIN ${sel.tin}` : ''}
+                {sel.submitted_by ? ` · submitted by ${sel.submitted_by}` : ''}
+                {sel.reviewed_by ? ` · reviewed by ${sel.reviewed_by}` : ''}
               </p>
               {(sel.risk_flags || []).length > 0 && (
-                <p>
-                  {(sel.risk_flags || []).map(f => <Badge key={f} label={f} tone="err" />)}
-                </p>
+                <ul className="plain-list">
+                  {(sel.risk_flags || []).map(f => <li key={f}><Badge label={flagText(f)} tone="warn" /></li>)}
+                </ul>
               )}
-              <h4>Directors &amp; UBOs</h4>
+              <h4>Directors and owners</h4>
               <table className="table">
-                <thead><tr><Th>Name</Th><Th>DOB</Th><Th>Role / Ownership</Th><Th>Screening</Th></tr></thead>
+                <thead><tr><Th>Name</Th><Th>Date of birth</Th><Th>Position or share</Th><Th>List checks</Th></tr></thead>
                 <tbody>
                   {(sel.directors || []).map((d, i) => (
                     <tr key={`d-${i}`}>
@@ -320,14 +373,14 @@ function KybTab({ api }: { api: Api }) {
                   ))}
                   {(sel.ubos || []).map((u, i) => (
                     <tr key={`u-${i}`}>
-                      <Td>{u.name}</Td><Td>{u.dob}</Td><Td>UBO {u.ownership_pct}%</Td>
+                      <Td>{u.name}</Td><Td>{u.dob}</Td><Td>Owns {u.ownership_pct}%</Td>
                       <Td><ScreeningBadges screening={sel.screening} name={u.name} /></Td>
                     </tr>
                   ))}
                 </tbody>
               </table>
               {(sel.doc_refs || []).length > 0 && (
-                <p className="muted" style={{ fontSize: 12 }}>Docs: {(sel.doc_refs || []).join(', ')}</p>
+                <p className="muted">Documents received: {(sel.doc_refs || []).join(', ')}</p>
               )}
             </div>
           )}
@@ -344,9 +397,9 @@ function ScreeningBadges({ screening, name }: { screening: KybBiz['screening']; 
   if (!s) return <span className="muted" style={{ fontSize: 12 }}>—</span>;
   return (
     <span style={{ fontSize: 12 }}>
-      {s.pep && <Badge label="PEP" tone="warn" />}
-      {s.sanction_hit && <> <Badge label="SANCTION" tone="err" /></>}
-      {!s.pep && !s.sanction_hit && <Badge label="clear" tone="ok" />}
+      {s.pep && <Badge label="Public office" tone="warn" />}
+      {s.sanction_hit && <> <Badge label="Sanctions list" tone="err" /></>}
+      {!s.pep && !s.sanction_hit && <Badge label="Clear" tone="ok" />}
     </span>
   );
 }

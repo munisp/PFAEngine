@@ -10,7 +10,13 @@ export interface ReconException {
   resolved_by?: string; ledger_entries?: string[];
 }
 export interface Claim { id: string; rsa_id: string; type: string; amount_kobo: number; state: string; submitted_by: string; submitted_at?: string; decided_by?: string; decision_reason?: string }
-export interface EmployerRow { id: string; name: string; rc_number: string; compliance_state: string; registered_at: string }
+export interface EmployerRow { id: string; name: string; rc_number: string; compliance_state: string; registered_at: string; contact?: string; remittance_terms?: string }
+export interface OnbStep { name: string; required: boolean; done: boolean; at?: string }
+export interface OnbCase { id: string; status: string; steps: OnbStep[]; submitted_by: string; approved_by?: string; reject_reason?: string; created_at: string }
+export interface NewMemberInput { full_name: string; dob: string; phone: string; email?: string; nin: string; bvn?: string }
+export interface NewMemberResult { member_id: string; full_name: string; nin_verified: boolean; bvn_verified: boolean; duplicate_of?: string }
+export interface MemberRow { id: string; full_name: string; phone: string; created_at: string; fund_id?: string; fund_name?: string; pin?: string }
+export interface RsaRow { id: string; person_id: string; fund_id: string; status: string; pin?: string }
 export interface Transfer { id: string; rsa_id: string; direction: string; value_kobo: number; state: string; quarter: string }
 
 export class Api {
@@ -68,6 +74,30 @@ export class Api {
   }
   employers() {
     return this.req<{ employers: EmployerRow[] }>('GET', '/api/v1/employers');
+  }
+  registerEmployer(body: { name: string; rc_number: string; contact: string; remittance_terms: string }) {
+    return this.req<{ employer: EmployerRow; case_id: string }>('POST', '/api/v1/employers', body);
+  }
+  employerOnboarding(id: string) {
+    return this.req<{ employer: EmployerRow; case: OnbCase }>('GET', `/api/v1/employers/${id}/onboarding`);
+  }
+  employerStep(id: string, step: string, body: unknown = {}) {
+    return this.req<OnbCase>('POST', `/api/v1/employers/${id}/steps/${step}`, body);
+  }
+  approveEmployer(id: string) {
+    return this.req<{ employer_id: string; compliance_state: string }>('POST', `/api/v1/employers/${id}/approve`, {});
+  }
+  members() {
+    return this.req<{ members: MemberRow[] }>('GET', '/api/v1/members');
+  }
+  newMember(body: NewMemberInput) {
+    return this.req<NewMemberResult>('POST', '/api/v1/members', body);
+  }
+  openRsa(memberId: string, fundId: string, nin: string) {
+    return this.req<RsaRow>('POST', `/api/v1/members/${memberId}/rsa`, { fund_id: fundId, nin });
+  }
+  memberLogin(memberId: string, password: string) {
+    return this.req<{ username: string }>('POST', `/api/v1/members/${memberId}/login`, { password });
   }
   decideClaim(id: string, approver: string, approve: boolean, reason: string) {
     return this.req<Claim>('POST', `/api/v1/claims/${id}/decision`, { approver, approve, reason });
@@ -573,7 +603,7 @@ export interface KybBiz {
   directors: KybPrincipal[]; ubos: KybPrincipal[]; doc_refs: string[];
   screening: KybScreening[]; risk_score: number; risk_flags: string[];
   status: 'PENDING' | 'VERIFIED' | 'MANUAL_REVIEW' | 'REJECTED';
-  case_id?: string; created_at: string;
+  case_id?: string; created_at: string; submitted_by?: string; reviewed_by?: string; review_note?: string;
 }
 export interface KybInput {
   employer_id: string; name: string; rc_number: string; tin: string;

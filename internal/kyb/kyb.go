@@ -27,6 +27,7 @@ var (
 	ErrBadRC            = errors.New("kyb: invalid CAC RC number (expected RC followed by 5-7 digits)")
 	ErrBadTIN           = errors.New("kyb: invalid TIN (expected 8-13 digits)")
 	ErrBadTransition    = errors.New("kyb: action not allowed in current status")
+	ErrSelfReview       = errors.New("kyb: the officer who submitted a business cannot review it")
 )
 
 var (
@@ -76,6 +77,10 @@ type Business struct {
 	RiskFlags []string `json:"risk_flags,omitempty"`
 	Status    Status   `json:"status"`
 	CaseID    string   `json:"case_id,omitempty"`
+
+	SubmittedBy string `json:"submitted_by,omitempty"`
+	ReviewedBy  string `json:"reviewed_by,omitempty"`
+	ReviewNote  string `json:"review_note,omitempty"`
 
 	CreatedAt time.Time `json:"created_at"`
 	DecidedAt time.Time `json:"decided_at,omitempty"`
@@ -180,8 +185,9 @@ func (e *Engine) Submit(tenantID, employerID, name, rc, tin string, directors []
 		TenantID: tenantID, EmployerID: employerID,
 		Name: name, RCNumber: rc, TIN: tin,
 		Directors: directors, UBOs: ubos, DocRefs: docRefs,
-		Status:    StatusPending,
-		CreatedAt: e.now(),
+		Status:      StatusPending,
+		SubmittedBy: actor,
+		CreatedAt:   e.now(),
 	}
 
 	// --- UBO 25% rule (CBN/SCUML beneficial-ownership threshold) ---
@@ -353,6 +359,10 @@ func (e *Engine) Review(tenantID, id string, approve bool, actor, note string) (
 	if b.Status != StatusManualReview {
 		return Business{}, ErrBadTransition
 	}
+	if actor != "" && b.SubmittedBy != "" && actor == b.SubmittedBy {
+		return Business{}, ErrSelfReview
+	}
+	b.ReviewedBy, b.ReviewNote = actor, note
 	if approve {
 		b.Status = StatusVerified
 	} else {

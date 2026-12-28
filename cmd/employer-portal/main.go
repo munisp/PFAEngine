@@ -122,6 +122,10 @@ func main() {
 	// FR-520: advance an employer case step. glip_evidence validates the
 	// FR-515 3x-emolument GLIP rule before the step completes.
 	mux.HandleFunc("POST /v1/employers/{id}/steps/{step}", func(w http.ResponseWriter, r *http.Request) {
+		if !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+			return
+		}
 		emp, caseID, ok := lookupEmployer(appx.Path(r, "id"))
 		if !ok {
 			appx.Err(w, 404, "NOT_FOUND", errS("employer not found"))
@@ -161,6 +165,10 @@ func main() {
 	// FR-520 maker-checker approval: the approver (X-Actor) must differ
 	// from the case submitter. On ACTIVE the employer becomes COMPLIANT.
 	mux.HandleFunc("POST /v1/employers/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
+		if !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+			return
+		}
 		emp, caseID, ok := lookupEmployer(appx.Path(r, "id"))
 		if !ok {
 			appx.Err(w, 404, "NOT_FOUND", errS("employer not found"))
@@ -185,6 +193,10 @@ func main() {
 	})
 
 	mux.HandleFunc("POST /v1/employers/{id}/reject", func(w http.ResponseWriter, r *http.Request) {
+		if !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+			return
+		}
 		emp, caseID, ok := lookupEmployer(appx.Path(r, "id"))
 		if !ok {
 			appx.Err(w, 404, "NOT_FOUND", errS("employer not found"))
@@ -230,6 +242,26 @@ func main() {
 		mu.Unlock()
 		sort.Slice(out, func(i, j int) bool { return out[i].RegisteredAt.After(out[j].RegisteredAt) })
 		appx.JSON(w, 200, map[string]any{"employers": out})
+	})
+
+	// Staff view of an employer's onboarding checklist (steps done, who
+	// submitted, approval state) so a second officer can review it.
+	mux.HandleFunc("GET /v1/employers/{id}/onboarding", func(w http.ResponseWriter, r *http.Request) {
+		if !staffRoleHeader(r.Header.Get("X-Actor-Role")) {
+			appx.Err(w, 403, "STAFF_REQUIRED", errS("authenticated staff identity required"))
+			return
+		}
+		emp, caseID, ok := lookupEmployer(appx.Path(r, "id"))
+		if !ok {
+			appx.Err(w, 404, "NOT_FOUND", errS("employer not found"))
+			return
+		}
+		c, found := onb.Get(r.Context(), emp.TenantID, caseID)
+		if !found {
+			appx.Err(w, 404, "NOT_FOUND", errS("onboarding case not found"))
+			return
+		}
+		appx.JSON(w, 200, map[string]any{"employer": emp, "case": c})
 	})
 
 	mux.HandleFunc("GET /v1/employers/{id}/compliance", func(w http.ResponseWriter, r *http.Request) {

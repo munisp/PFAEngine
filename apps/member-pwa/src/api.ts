@@ -1,6 +1,10 @@
 // Typed API client for the member PWA — tenant-scoped (X-Tenant-ID, §6),
 // talking to cmd/member-svc (/api/v1/*).
 
+export interface SignUpRequest {
+  full_name: string; dob: string; phone: string; email?: string; nin: string; password: string; consent: boolean;
+}
+export interface SignUpResponse { member_id: string; full_name: string; fund_id: string; fund_name: string; username: string }
 export interface OnboardRequest {
   full_name: string;
   dob: string;
@@ -156,6 +160,17 @@ export class Api {
     }
     const data = (await res.json()) as T;
     return { data, fromCache };
+  }
+  /** Public self sign-up: NIN checked, pension account opened by age,
+      member-only sign-in created with the password the member chose. */
+  async signUp(input: SignUpRequest): Promise<SignUpResponse> {
+    const res = await fetch(this.base + '/api/v1/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) throw new ApiError(res.status, await res.text());
+    return (await res.json()) as SignUpResponse;
   }
   onboard(input: OnboardRequest) {
     return this.req<OnboardResponse>('POST', '/api/v1/members', input);

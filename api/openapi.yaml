@@ -15,6 +15,10 @@ paths:
       summary: Create member profile; returns person_id; triggers KYC workflow
       tags: [Onboarding & KYC]
       responses: { '201': { description: Created } }
+    get:
+      summary: Staff list of members, newest first, with their fund
+      tags: [Onboarding & KYC]
+      responses: { '200': { description: "{members: []}" }, '403': { description: STAFF_REQUIRED } }
   /v1/kyc/nin/verify:
     post:
       summary: NIN verification via NIMC-licensed aggregator (tokenized)
@@ -54,6 +58,19 @@ paths:
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses: { '201': { description: RSA opened } }
+  /v1/members/{id}/login:
+    post:
+      summary: Staff create the member's sign-in (member types their own password); needs an open RSA
+      tags: [Onboarding & KYC]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '201': { description: Sign-in created }, '403': { description: STAFF_REQUIRED }, '409': { description: NO_ACCOUNT or LOGIN_EXISTS } }
+  /v1/signup:
+    post:
+      summary: Public member self sign-up (rate-limited); verifies NIN, refuses a NIN already registered, opens the RSA by age and a member-only sign-in
+      tags: [Onboarding & KYC]
+      security: []
+      responses: { '201': { description: Member, RSA and sign-in created }, '409': { description: ALREADY_REGISTERED }, '429': { description: RATE_LIMITED } }
   /v1/consents:
     post:
       summary: NDPA consent capture per purpose with wording version
@@ -72,6 +89,28 @@ paths:
       summary: Register employer (RC number, contacts, remittance terms)
       tags: [Contributions & Employers]
       responses: { '201': { description: Registered } }
+  /v1/employers/{id}/onboarding:
+    get:
+      summary: Staff view of an employer's onboarding checklist and approval state
+      tags: [Contributions & Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: "{employer, case}" }, '403': { description: STAFF_REQUIRED } }
+  /v1/employers/{id}/steps/{step}:
+    post:
+      summary: Staff complete an onboarding step (group-life evidence is checked against the 3x rule)
+      tags: [Contributions & Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: step, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Case }, '403': { description: STAFF_REQUIRED }, '422': { description: GLIP_INVALID } }
+  /v1/employers/{id}/approve:
+    post:
+      summary: Second officer approves the employer (must differ from the officer who registered it); employer becomes compliant
+      tags: [Contributions & Employers]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses: { '200': { description: Approved }, '403': { description: STAFF_REQUIRED } }
   /v1/employers/{id}/schedules:
     post:
       summary: Upload contribution schedule (CSV/XLSX or JSON) with PIN validation

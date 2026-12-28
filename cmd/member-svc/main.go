@@ -111,6 +111,12 @@ import (
 
 // deps bundles the domain stores the handlers operate on.
 type deps struct {
+	// Member sign-in accounts (signup.go): identity client, public sign-up
+	// limiter and the tenant public sign-ups join.
+	logins       loginMaker
+	signupLimit  *signupLimiter
+	signupTenant string
+
 	kyc     *kyc.Service
 	members *member.Registry
 	ledger  *ledger.Ledger
@@ -511,19 +517,22 @@ func main() {
 		log.Printf("member-svc: live vendors: %s", strings.Join(ven.Summary(), ", "))
 	}
 	d := &deps{
-		kyc:         kyc.NewService(salt, kycProviders...),
-		members:     member.NewRegistry(),
-		ledger:      ledger.New(),
-		recon:       recon.NewEngine(),
-		audit:       aud,
-		authn:       authn.NewServiceWithStore(signingSecret, authStore),
-		devMode:     devMode,
-		retirees:    retiree.NewRegister(),
-		prefs:       prefs.NewPersistentStore(prefs.NewStore(), prefsRepo),
-		alive:       newAliveTracker(),
-		onb:         onboarding.NewPersistentStore(onboarding.NewStore(aud), onbRepo),
-		onbPayloads: map[string]onboardPayload{},
-		micro:       map[string]*micropension.Account{},
+		logins:       newIdentityLogins(),
+		signupLimit:  newSignupLimiter(),
+		signupTenant: httpsrv.Getenv("DEFAULT_TENANT", "demo"),
+		kyc:          kyc.NewService(salt, kycProviders...),
+		members:      member.NewRegistry(),
+		ledger:       ledger.New(),
+		recon:        recon.NewEngine(),
+		audit:        aud,
+		authn:        authn.NewServiceWithStore(signingSecret, authStore),
+		devMode:      devMode,
+		retirees:     retiree.NewRegister(),
+		prefs:        prefs.NewPersistentStore(prefs.NewStore(), prefsRepo),
+		alive:        newAliveTracker(),
+		onb:          onboarding.NewPersistentStore(onboarding.NewStore(aud), onbRepo),
+		onbPayloads:  map[string]onboardPayload{},
+		micro:        map[string]*micropension.Account{},
 		// --- Wave 13 Track B: PPP + child RSA ---
 		microSplitPct: microSplitPct,
 		microRepo:     microRepo,
@@ -1342,12 +1351,14 @@ type routeEntry struct {
 // route table (OpenAPI contract test).
 var apiRoutes = []routeEntry{
 	{"POST", "/api/v1/members", func(d *deps) http.HandlerFunc { return d.createMember }},
+	{"GET", "/api/v1/members", func(d *deps) http.HandlerFunc { return d.listMembers }},
 	{"POST", "/api/v1/members/{id}/alive", func(d *deps) http.HandlerFunc { return d.submitAlive }},
 	{"GET", "/api/v1/members/{id}/alive", func(d *deps) http.HandlerFunc { return d.aliveStatus }},
 	{"PUT", "/api/v1/members/{id}/locale", func(d *deps) http.HandlerFunc { return d.setLocale }},
 	{"GET", "/api/v1/members/{id}/locale", func(d *deps) http.HandlerFunc { return d.getLocale }},
 	{"GET", "/api/v1/members/{id}/balance", func(d *deps) http.HandlerFunc { return d.balance }},
 	{"POST", "/api/v1/members/{id}/rsa", func(d *deps) http.HandlerFunc { return d.openMemberRSA }},
+	{"POST", "/api/v1/members/{id}/login", func(d *deps) http.HandlerFunc { return d.createMemberLoginStaff }},
 	{"POST", "/api/v1/members/{id}/pin/ack", func(d *deps) http.HandlerFunc { return d.ackMemberPIN }},
 	{"GET", "/api/v1/members/{id}/statement", func(d *deps) http.HandlerFunc { return d.statementJSON }},
 	{"POST", "/api/v1/statements/verify", func(d *deps) http.HandlerFunc { return d.verifyStatement }},
@@ -1881,6 +1892,12 @@ func (d *deps) handler() http.Handler {
 	h = d.authzMiddleware(h) // no-op passthrough unless Permify is configured
 	h = httpsrv.Tenant(h)
 	h = httpsrv.RequireAuth(d.authn, d.devMode, memberPublicPath)(h)
+	// Public member self sign-up sits outside the tenant/auth chain: the
+	// caller has no token yet, and the tenant is fixed server-side.
+	outer := http.NewServeMux()
+	outer.Handle("/", h)
+	outer.HandleFunc("POST /api/v1/signup", d.signup)
+	h = outer
 	h = httpsrv.MaxBody(15 << 20)(h) // Gap-7: 10MB decoded upload cap + ~4/3 base64 inflation headroom (10MB decodes from ~13.3MB on the wire)
 	h = httpsrv.RateLimit(100, 200)(h)
 	h = httpsrv.SecurityHeaders(h)

@@ -40,12 +40,14 @@ import (
 func newTestDeps() *deps {
 	ce := casemgmt.New(nil)
 	d := &deps{
-		kyc:     kyc.NewService("test-salt", kyc.MockProvider{ProviderName: "mock-nimc"}),
-		members: member.NewRegistry(),
-		ledger:  ledger.New(),
-		recon:   recon.NewEngine(),
-		audit:   audit.NewStore(),
-		authn:   authn.NewService("test-signing-secret-0123456789"),
+		signupLimit:  newSignupLimiter(),
+		signupTenant: "t1",
+		kyc:          kyc.NewService("test-salt", kyc.MockProvider{ProviderName: "mock-nimc"}),
+		members:      member.NewRegistry(),
+		ledger:       ledger.New(),
+		recon:        recon.NewEngine(),
+		audit:        audit.NewStore(),
+		authn:        authn.NewService("test-signing-secret-0123456789"),
 		// Tests exercise the header-based flow: dev mode reifies the legacy
 		// identity headers into claims (strict mode is covered separately in
 		// authz_test.go).

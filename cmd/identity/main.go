@@ -196,6 +196,10 @@ func main() {
 		for i, ro := range in.Roles {
 			roles[i] = authn.Role(ro)
 		}
+		if !mayCreateAccount(authn.ClaimsOf(r), roles) {
+			appx.Err(w, 403, "FORBIDDEN", errString("not allowed to create this account"))
+			return
+		}
 		a, err := auth.CreateAccount(appx.TenantOf(r), in.Email, in.Password, roles...)
 		if err != nil {
 			appx.Err(w, 409, "ACCOUNT_EXISTS", err)
@@ -368,6 +372,10 @@ func main() {
 		for i, ro := range in.Roles {
 			roles[i] = authn.Role(ro)
 		}
+		if !mayCreateAccount(authn.ClaimsOf(r), roles) {
+			appx.Err(w, 403, "FORBIDDEN", errString("not allowed to create this account"))
+			return
+		}
 		a, err := auth.CreateAccount(appx.TenantOf(r), in.Email, in.Password, roles...)
 		if err != nil {
 			appx.Err(w, 409, "ACCOUNT_EXISTS", err)
@@ -442,6 +450,30 @@ func main() {
 	// route except the anonymous allowlist (token issuance). Tenant
 	// resolution stays outermost, matching the member-svc chain order.
 	appx.Serve("identity", appx.Env("PORT", "8081"), secure(auth, devMode, mux))
+}
+
+// mayCreateAccount decides who may create which sign-in accounts: a tenant
+// admin may create any account; other staff (and service callers, which
+// carry a staff role) may create member accounts only; members and
+// unauthenticated callers may create none.
+func mayCreateAccount(c *authn.Claims, roles []authn.Role) bool {
+	if c == nil || len(roles) == 0 {
+		return false
+	}
+	for _, r := range c.Roles {
+		if r == authn.RoleTenantAdmin {
+			return true
+		}
+	}
+	if !c.HasStaffRole() {
+		return false
+	}
+	for _, r := range roles {
+		if r != authn.RoleMember {
+			return false
+		}
+	}
+	return true
 }
 
 // identityPublicPath is the anonymous allowlist: login (token issuance)

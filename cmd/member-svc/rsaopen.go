@@ -3,7 +3,9 @@ package main
 import (
 	"errors"
 	"net/http"
+	"sort"
 	"strings"
+	"time"
 
 	"github.com/munisp/pfaengine/internal/audit"
 	"github.com/munisp/pfaengine/internal/httpsrv"
@@ -59,4 +61,32 @@ func (d *deps) openMemberRSA(w http.ResponseWriter, r *http.Request) {
 	}
 	d.audit.Append(audit.Record{TenantID: tenant, Actor: "member-svc", Action: "rsa.opened", EntityType: "rsa", EntityID: rsa.ID, After: rsa})
 	httpsrv.WriteJSON(w, http.StatusCreated, rsa)
+}
+
+// listMembers handles GET /api/v1/members (staff only): the tenant's
+// members, newest first, with the fund their account is in.
+func (d *deps) listMembers(w http.ResponseWriter, r *http.Request) {
+	if !requireStaff(w, r) {
+		return
+	}
+	type row struct {
+		ID        string    `json:"id"`
+		FullName  string    `json:"full_name"`
+		Phone     string    `json:"phone"`
+		CreatedAt time.Time `json:"created_at"`
+		FundID    string    `json:"fund_id,omitempty"`
+		FundName  string    `json:"fund_name,omitempty"`
+		PIN       string    `json:"pin,omitempty"`
+	}
+	ps := d.members.ListPersons(httpsrv.TenantOf(r))
+	out := make([]row, 0, len(ps))
+	for _, p := range ps {
+		x := row{ID: p.ID, FullName: p.FullName, Phone: p.Phone, CreatedAt: p.CreatedAt}
+		if rsa, ok := d.members.RSAByPerson(p.ID); ok {
+			x.FundID, x.FundName, x.PIN = rsa.FundID, fundName(rsa.FundID), rsa.PIN
+		}
+		out = append(out, x)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	httpsrv.WriteJSON(w, http.StatusOK, map[string]any{"members": out})
 }

@@ -333,3 +333,15 @@ details > summary {
   .skel { animation: none; background: var(--neutral-soft); }
 }
 button.link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font: inherit; }
+
+/* Multi-step forms (new member, employer onboarding). */
+.steps { display: flex; flex-wrap: wrap; gap: var(--space-2); list-style: none; padding: 0; margin: 0 0 var(--space-3); font-size: var(--text-sm); color: var(--muted); }
+.steps li { padding: var(--space-1) var(--space-2); border-bottom: 2px solid transparent; }
+.steps li.current { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: var(--space-3); align-items: end; }
+.form-grid > label { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-1); }
+.form-grid > p, .form-grid > .toolbar { grid-column: 1 / -1; margin: 0; }
+.checklist { list-style: none; padding: 0; margin: 0 0 var(--space-3); }
+.checklist li { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; justify-content: space-between; padding: var(--space-2) 0; border-bottom: 1px solid var(--border); }
+.check-row { flex-direction: row; align-items: center; }
+.plain-list { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: var(--space-2); }
