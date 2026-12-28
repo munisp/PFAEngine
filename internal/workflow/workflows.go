@@ -107,10 +107,18 @@ func TransferWorkflow(ctx workflow.Context, ti TransferInput) (string, error) {
 		return "SLA_BREACHED", fmt.Errorf("transfer %s exceeded RTS SLA", ti.TransferID)
 	}
 
-	state = "SETTLED"
+	state = "SETTLING"
 	if err := workflow.ExecuteActivity(ao, "SettleTransferValue", ti.TenantID, ti.TransferID, ti.ValueKobo).Get(ctx, nil); err != nil {
-		return state, err
+		// Wave 32 (saga completeness): a failed settlement after the RTS
+		// confirmed receipt is an ambiguous money state — the value may
+		// or may not have moved between the PFAs. Never leave it silent:
+		// compensate (ops alert + transfer flagged for reconciliation)
+		// before surfacing the failure. The compensation is best-effort;
+		// the workflow error is the durable alarm.
+		_ = workflow.ExecuteActivity(ao, "CompensateTransferSettlement", ti.TenantID, ti.TransferID).Get(ctx, nil)
+		return "SETTLEMENT_FAILED_COMPENSATED", err
 	}
+	state = "SETTLED"
 	state = "NOTIFIED"
 	_ = workflow.ExecuteActivity(ao, "NotifyMember", ti.TenantID, ti.TransferID).Get(ctx, nil)
 	return state, nil
@@ -331,9 +339,14 @@ func DeathClaimWorkflow(ctx workflow.Context, di DeathClaimInput) (string, error
 	}
 	state = "PENCOM_APPROVED"
 
-	// Payout to beneficiaries, then notify the next-of-kin.
+	// Payout to beneficiaries, then notify the next-of-kin. On payout
+	// failure the money state is ambiguous (the activity may have moved
+	// funds partially), so compensate — alert ops to verify and reverse
+	// — before the error surfaces (Wave 32 saga completeness; same
+	// convention as ClaimWorkflow's CompensateClaimApproval).
 	if err := workflow.ExecuteActivity(ao, "PayDeathBenefit", di.TenantID, di.ClaimID, di.AmountKobo).Get(ctx, nil); err != nil {
-		return "PAYOUT_FAILED", err
+		_ = workflow.ExecuteActivity(ao, "CompensateClaimApproval", di.TenantID, di.ClaimID).Get(ctx, nil)
+		return "PAYOUT_FAILED_COMPENSATED", err
 	}
 	state = "PAID"
 	_ = workflow.ExecuteActivity(ao, "NotifyNOK", di.TenantID, di.NOKID, di.ClaimID).Get(ctx, nil)

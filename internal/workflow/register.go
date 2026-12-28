@@ -14,6 +14,7 @@ func ActivityRegistry(a Activities) map[string]any {
 		"ValidateTransfer": a.ValidateTransfer, "AwaitRTSWindow": a.AwaitRTSWindow,
 		"SubmitToRTS": a.SubmitToRTS, "RaiseSLAAlarm": a.RaiseSLAAlarm,
 		"SettleTransferValue": a.SettleTransferValue, "NotifyMember": a.NotifyMember,
+		"CompensateTransferSettlement": a.CompensateTransferSettlement,
 		"EscalateClaim": a.EscalateClaim, "InstructCustodianPayment": a.InstructCustodianPayment,
 		"CompensateClaimApproval": a.CompensateClaimApproval,
 		"SendLivenessReminder":    a.SendLivenessReminder, "SuspendRetiree": a.SuspendRetiree,

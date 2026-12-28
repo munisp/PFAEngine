@@ -30,8 +30,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"time"
 
+	"github.com/munisp/pfaengine/internal/events"
 	"github.com/munisp/pfaengine/internal/ledger"
 	"github.com/munisp/pfaengine/internal/money"
 )
@@ -94,8 +97,124 @@ func (r *LedgerRepo) SaveEntry(ctx context.Context, tenantID string, e ledger.En
 				return err
 			}
 		}
+		// Wave 32 (transactional outbox): queue the ledger.entry.posted
+		// event in the SAME transaction as the journal commit. If this
+		// commit succeeds the event is durably queued; a rollback leaves
+		// no phantom event. The payload is the single canonical shape
+		// (ledger.PostedEventPayload) the direct bus publish also uses;
+		// the outbox relay (internal/stream.OutboxRelay) drains it to the
+		// event backbone at-least-once and marks published_at after the
+		// broker acknowledges. ON CONFLICT DO NOTHING keeps SaveEntry's
+		// idempotent-replay contract: re-saving an entry re-queues nothing.
+		payload, err := json.Marshal(ledger.PostedEventPayload(e))
+		if err != nil {
+			return fmt.Errorf("outbox payload marshal: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO ledger_outbox (tenant_id, entry_id, topic, payload)
+			 VALUES ($1,$2,$3,$4)
+			 ON CONFLICT (entry_id) DO NOTHING`,
+			tenantID, e.ID, events.TopicLedgerPosted, payload); err != nil {
+			return err
+		}
 		return nil
 	})
+}
+
+// ---------- transactional outbox (Wave 32) ---------------------------------
+//
+// The query side of the outbox written inside SaveEntry's journal
+// transaction. The relay (internal/stream.OutboxRelay) uses these three
+// methods; keeping them here keeps all ledger SQL in one file.
+
+// OutboxRow is one queued event awaiting publication.
+type OutboxRow struct {
+	ID        int64
+	TenantID  string
+	EntryID   string
+	Topic     string
+	Payload   json.RawMessage
+	CreatedAt time.Time
+	Attempts  int
+}
+
+// FetchUnpublishedOutbox returns up to limit unpublished outbox rows in
+// insertion order (the partial index ledger_outbox_pending_idx makes this
+// a tail scan). No locking: the relay is a singleton per cluster and
+// MarkOutboxPublished's guard makes a duplicate publish harmless
+// (at-least-once; consumers dedupe on aggregate_id = entry id).
+func (r *LedgerRepo) FetchUnpublishedOutbox(ctx context.Context, limit int) ([]OutboxRow, error) {
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	rows, err := r.db.sql.QueryContext(ctx,
+		`SELECT id, tenant_id, entry_id, topic, payload, created_at, attempts
+		   FROM ledger_outbox WHERE published_at IS NULL ORDER BY id LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OutboxRow
+	for rows.Next() {
+		var row OutboxRow
+		if err := rows.Scan(&row.ID, &row.TenantID, &row.EntryID, &row.Topic,
+			&row.Payload, &row.CreatedAt, &row.Attempts); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// MarkOutboxPublished stamps a row published after the broker
+// acknowledged it. The WHERE published_at IS NULL guard keeps a racing
+// second publisher from double-stamping (the publish itself may still
+// duplicate — at-least-once is the contract).
+func (r *LedgerRepo) MarkOutboxPublished(ctx context.Context, id int64) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	_, err := r.db.sql.ExecContext(ctx,
+		`UPDATE ledger_outbox SET published_at = now(), last_error = NULL
+		  WHERE id = $1 AND published_at IS NULL`, id)
+	return err
+}
+
+// MarkOutboxFailed records a failed publish attempt (attempts++ and the
+// error text for ops triage). The row stays unpublished; the next relay
+// tick retries it. Attempt history is bookkeeping, not payload, so the
+// payload-freeze trigger permits it.
+func (r *LedgerRepo) MarkOutboxFailed(ctx context.Context, id int64, pubErr error) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	msg := "unknown"
+	if pubErr != nil {
+		msg = pubErr.Error()
+		if len(msg) > 500 {
+			msg = msg[:500]
+		}
+	}
+	_, err := r.db.sql.ExecContext(ctx,
+		`UPDATE ledger_outbox SET attempts = attempts + 1, last_error = $2
+		  WHERE id = $1 AND published_at IS NULL`, id, msg)
+	return err
+}
+
+// CountUnpublishedOutbox is the relay-lag health signal: a growing count
+// means events are queuing faster than the backbone drains them (broker
+// down or relay stopped) — alert on it, the journal is unaffected.
+func (r *LedgerRepo) CountUnpublishedOutbox(ctx context.Context) (int64, error) {
+	if r == nil || r.db == nil {
+		return 0, nil
+	}
+	var n int64
+	err := r.db.sql.QueryRowContext(ctx,
+		`SELECT count(*) FROM ledger_outbox WHERE published_at IS NULL`).Scan(&n)
+	return n, err
 }
 
 // SavePosting persists a single posting idempotently by (entry_id,

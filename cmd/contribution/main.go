@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 
 	"context"
@@ -17,7 +20,6 @@ import (
 	"github.com/munisp/pfaengine/internal/money"
 	"github.com/munisp/pfaengine/internal/store"
 	"log"
-	"os"
 	"strings"
 )
 
@@ -53,6 +55,17 @@ func main() {
 		st.ledger.AttachAccountRecorder(acctRepo)
 		ledger.OnError = func(err error) { log.Printf("[contribution] ledger write-through: %v", err) }
 		log.Printf("[contribution] ledger write-through to Postgres enabled (single ledger authority)")
+		// Wave 32 (fund-flow atomicity): retry transient write-through
+		// failures in the background; LEDGER_PERSIST_MODE=fail_closed
+		// makes Post fail rather than accept money into a memory-only
+		// journal (this engine is always the primary — no TB switch here).
+		retryCtx, stopRetry := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopRetry()
+		st.ledger.StartPersistRetry(retryCtx, 2*time.Second)
+		if os.Getenv("LEDGER_PERSIST_MODE") == "fail_closed" {
+			st.ledger.SetPersistFailClosed(true)
+			log.Printf("[contribution] LEDGER_PERSIST_MODE=fail_closed — money never enters a memory-only journal")
+		}
 		// Wave 25 (live-found in Wave 25 temporal verification, fixed in
 		// cmd/benefit first): the registry wrote through but was never read
 		// back — a fresh process had a process-local chart of accounts.

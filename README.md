@@ -18,13 +18,13 @@ cmd/                 service binaries + ops tooling (§4 of the Architecture Rep
 internal/            domain packages — all business logic, unit-tested
 ledger-core/         Rust hot path: deterministic double-entry (AR-11)
 api/openapi.yaml     API contract (§6 API inventory)
-db/migrations/       PostgreSQL schema — tenant-scoped, no floats (§5, DA-01..07; 0043 latest)
+db/migrations/       PostgreSQL schema — tenant-scoped, no floats (§5, DA-01..07; 0044 latest)
 deploy/              docker-compose full stack + k8s base (§3.2, NFR-11)
 rules/               versioned rule packs (NFR-19, SCM-15, REG-08)
 docs/                traceability matrix, scorecard, runbooks, live-verification transcripts
 ```
 
-## Current status (Wave 31)
+## Current status (Wave 32)
 
 The platform is **production-shaped and production-honest**: every
 component is scored in [docs/PRODUCTION-READINESS.md](docs/PRODUCTION-READINESS.md)
@@ -58,6 +58,14 @@ Highlights:
   live end-to-end (NIN slips digit-exact, CAC PDF tables intact,
   transcript in-repo); VLM cross-validation rule — VLM output never
   accepted unless corroborated by OCR.
+- **Fund-flow atomicity (Wave 32)**: audited every money path across
+  Postgres/TigerBeetle/Kafka/Dapr/Temporal and closed the three real gaps
+  found — transactional outbox (migration 0044: the ledger.entry.posted
+  event now commits atomically with the journal and drains at-least-once
+  via a relay), background durability retry + opt-in
+  LEDGER_PERSIST_MODE=fail_closed (money never strands in a memory-only
+  journal), and saga compensation for inter-PFA settlement and
+  death-benefit payout failures. See [docs/FUND-FLOW-ATOMICITY.md](docs/FUND-FLOW-ATOMICITY.md).
 - **Performance (Wave 31)**: measured pass across the money and data
   paths — O(1) ledger projections (~62–236×), O(1) dual-backend posts,
   28k entries/s batched PG write-through (live), 210k t/s TigerBeetle

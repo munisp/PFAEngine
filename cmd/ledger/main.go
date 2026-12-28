@@ -6,6 +6,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
+	"syscall"
+	"os/signal"
 	"sort"
 
 	"github.com/munisp/pfaengine/internal/appx"
@@ -37,6 +40,18 @@ func main() {
 		lg.AttachAccountRecorder(acctRepo)
 		ledger.OnError = func(err error) { log.Printf("[ledger] durable write-through: %v", err) }
 		log.Printf("[ledger] PostgreSQL ledger authority enabled (write-through + restore)")
+		// Wave 32 (fund-flow atomicity): retry transient write-through
+		// failures in the background instead of stranding entries in RAM;
+		// LEDGER_PERSIST_MODE=fail_closed makes Post fail rather than
+		// accept money into a memory-only journal (this service is always
+		// the primary — no TB switch here).
+		retryCtx, stopRetry := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopRetry()
+		lg.StartPersistRetry(retryCtx, 2*time.Second)
+		if os.Getenv("LEDGER_PERSIST_MODE") == "fail_closed" {
+			lg.SetPersistFailClosed(true)
+			log.Printf("[ledger] LEDGER_PERSIST_MODE=fail_closed — money never enters a memory-only journal")
+		}
 	} else {
 		log.Printf("[ledger] DATABASE_URL unset — in-memory ledger only (state evaporates on restart)")
 	}

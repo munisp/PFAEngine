@@ -885,6 +885,29 @@ func main() {
 	ledgerswitch.OnError = func(err error) { log.Printf("member-svc: ledger shadow write-through: %v", err) }
 	log.Printf("member-svc: ledger backend mode=%s primary_ok=%t shadow_lag=%d",
 		backend.Status().Mode, backend.Status().PrimaryOK, backend.Status().ShadowLag)
+	// Wave 32 (fund-flow atomicity): durable-write hardening.
+	// 1) Background retry: a transient Postgres outage no longer strands
+	//    posted entries in RAM — StartPersistRetry flushes them until the
+	//    journal acknowledges them (SaveEntry is idempotent by content,
+	//    so the ambiguous commit-then-error case is a clean no-op).
+	// 2) LEDGER_PERSIST_MODE=fail_closed (recommended for production in
+	//    postgres mode): Post fails instead of accepting money into a
+	//    memory-only journal. Applied ONLY when this engine is the
+	//    primary (mode=postgres) — in dual mode the PG side is the shadow
+	//    and fail-open lag is its design contract (parity job is the net).
+	if ledgerRepo != nil {
+		persistCtx, stopPersist := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopPersist()
+		d.ledger.StartPersistRetry(persistCtx, 2*time.Second)
+		if httpsrv.Getenv("LEDGER_PERSIST_MODE", "") == "fail_closed" {
+			if backend.Status().Mode == ledgerswitch.ModePostgres {
+				d.ledger.SetPersistFailClosed(true)
+				log.Printf("member-svc: LEDGER_PERSIST_MODE=fail_closed — money never enters a memory-only journal")
+			} else {
+				log.Printf("member-svc: LEDGER_PERSIST_MODE=fail_closed ignored in %s mode (shadow stays fail-open by design)", backend.Status().Mode)
+			}
+		}
+	}
 	// Lead wiring (Wave 16): durable PG journal feed for the parity job
 	// (Track C); the TB feed is wired inside newTBEngine when a cluster
 	// is configured.
@@ -1054,6 +1077,19 @@ func main() {
 			consumerCtx, stopConsumers := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stopConsumers()
 			d.subscribeKafkaEvents(consumerCtx, stream.NewConsumer(brokers))
+			// Wave 32 (transactional outbox): the direct publish above is
+			// fire-and-forget by design (a Kafka outage must never break a
+			// money path), so committed postings could lose their events.
+			// The journal commit now also writes ledger_outbox in the same
+			// transaction, and this relay drains it at-least-once. One
+			// relay per cluster: all four ledger-writing services share
+			// this journal database, so member-svc drains for everyone.
+			if ledgerRepo != nil {
+				relay := stream.NewOutboxRelay(ledgerRepo, stream.KafkaOutboxPublisher(kp),
+					1*time.Second, 500)
+				go relay.Run(consumerCtx)
+				log.Printf("member-svc: ledger outbox relay running (at-least-once, dedupe on aggregate_id)")
+			}
 		} else {
 			log.Printf("member-svc: event backbone: in-process bus (set KAFKA_BROKERS for Kafka)")
 		}

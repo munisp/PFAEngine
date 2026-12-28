@@ -1,4 +1,4 @@
-# PRODUCTION-READINESS — final scorecard (Wave 31)
+# PRODUCTION-READINESS — final scorecard (Wave 32)
 
 This is the current, authoritative component scorecard. It supersedes the
 Wave-17 review ([docs/INFRA-TUNING.md](INFRA-TUNING.md)) and the T18
@@ -72,6 +72,18 @@ TigerBeetle on the ledger hot path (measured 210k t/s here on one sandbox node;
 upstream publishes ~1M t/s on production hardware) + batched PG write-through +
 Kafka partitioning + Temporal horizontal workers. What this wave removed are the
 O(N²)/per-row pathologies that would have capped every vertical box.
+
+## Wave 32 — fund-flow atomicity audit + hardening
+
+Full audit of every money path across Postgres, TigerBeetle, Kafka,
+Dapr, Temporal and Redis ([FUND-FLOW-ATOMICITY.md](FUND-FLOW-ATOMICITY.md)).
+Three real gaps found and closed, all live-verified against Postgres 15:
+
+| Gap (confidence-destroying scenario) | Fix | Verification |
+|---|---|---|
+| Committed posting could lose its Kafka/Dapr event (fire-and-forget publish after commit) | Transactional outbox: event row commits in the SAME tx (migration 0044) + at-least-once relay | live: row atomic with commit, idempotent re-save, relay bookkeeping, payload-freeze + no-delete triggers enforced |
+| PG outage stranded posted money in RAM only (fail-open write-through) | Background durability retry queue + health signals + opt-in fail-closed mode | unit: queue/flush/collision-escalation/fail-closed lockstep; race-clean |
+| Settlement/payout failure after upstream confirmation returned a bare error (ambiguous money state) | Saga compensation: CompensateTransferSettlement + death-claim payout compensation | Temporal test-env: compensation runs, state markers correct |
 
 ## Tier 2 — SIMULATOR / HERMETIC-VERIFIED
 

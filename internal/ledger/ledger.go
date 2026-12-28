@@ -82,6 +82,26 @@ type Ledger struct {
 	repo     Repo
 	recorder AccountRecorder  // nil = no-op (AttachAccountRecorder)
 	bus      events.Publisher // nil = no-op (SetBus)
+	// Wave 32 (fund-flow atomicity): persistence hardening.
+	// failClosed makes Post return the Repo error and NOT append the
+	// entry when the durable write-through fails — in-memory and Postgres
+	// can never diverge silently. Default false keeps the NFR-10 fail-open
+	// hot path (entry stays in memory + retryQ). Wired from
+	// LEDGER_PERSIST_MODE=fail_closed; meaningful only in postgres mode
+	// (the ledgerswitch shadow keeps fail-open by design — lag is its
+	// documented contract and the parity job catches it).
+	failClosed bool
+	// retryQ holds entries whose durable write-through failed on a
+	// transient error, drained by StartPersistRetry. It closes the
+	// crash-window of the fail-open model for the common case (PG
+	// blip, pool exhaustion): the entry is retried until durable instead
+	// of living only in RAM until the next restart.
+	retryQ []Entry
+	// persistFailures counts write-through failures (monotonic, for
+	// metrics/alerting); retryPending is len(retryQ).
+	persistFailures int64
+	// retryStarted makes StartPersistRetry idempotent.
+	retryStarted bool
 }
 
 func New() *Ledger {
@@ -135,17 +155,28 @@ func (l *Ledger) post(tenantID, memo, reference string, postings []Posting, reve
 	if err != nil || bus == nil {
 		return e, err
 	}
+	bus.Publish(events.New(events.TopicLedgerPosted, e.TenantID, e.ID, "ledger", PostedEventPayload(e)))
+	return e, nil
+}
+
+// PostedEventPayload builds the canonical ledger.entry.posted payload.
+// It is the SINGLE definition of the event shape: the direct bus publish
+// (post above) and the transactional outbox row written inside the
+// journal commit (store.LedgerRepo.SaveEntry, Wave 32) both serialize
+// exactly this, so a relayed replay is indistinguishable from the
+// happy-path publish and consumers can dedupe on (topic, aggregate_id)
+// where aggregate_id = entry id.
+func PostedEventPayload(e Entry) map[string]any {
 	ps := make([]map[string]any, 0, len(e.Postings))
 	for _, p := range e.Postings {
 		ps = append(ps, map[string]any{
 			"account_id": p.AccountID, "debit_kobo": int64(p.Debit), "credit_kobo": int64(p.Credit),
 		})
 	}
-	bus.Publish(events.New(events.TopicLedgerPosted, e.TenantID, e.ID, "ledger", map[string]any{
+	return map[string]any{
 		"entry_id": e.ID, "reference": e.Reference, "postings": ps,
 		"posted_at": e.PostedAt, "reversal_of": e.ReversalOf,
-	}))
-	return e, nil
+	}
 }
 
 func (l *Ledger) postLocked(tenantID, memo, reference string, postings []Posting, reversalOf string) (Entry, error) {
@@ -170,7 +201,13 @@ func (l *Ledger) postLocked(tenantID, memo, reference string, postings []Posting
 		ReversalOf: reversalOf,
 	}
 	if l.repo != nil {
-		_ = l.persistLocked(&e) // failure reported via OnError; hot path holds
+		if err := l.persistLocked(&e); err != nil && l.failClosed {
+			// Fail-closed (Wave 32): the entry exists NEITHER in memory
+			// NOR in Postgres — the two can never diverge silently. The
+			// caller sees the error and its idempotent-retry convention
+			// (re-check the reference, then re-post) drives recovery.
+			return Entry{}, err
+		}
 	}
 	l.appendLocked(e)
 	return e, nil

@@ -12,6 +12,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"syscall"
+	"os/signal"
 	"strings"
 	"time"
 
@@ -69,6 +71,17 @@ func main() {
 		aud.AttachRepo(store.NewAuditRepo(db))
 		ledger.OnError = func(err error) { log.Printf("benefit: ledger write-through: %v", err) }
 		log.Printf("benefit: ledger write-through to Postgres (single ledger authority)")
+		// Wave 32 (fund-flow atomicity): retry transient write-through
+		// failures in the background; LEDGER_PERSIST_MODE=fail_closed
+		// makes Post fail rather than accept money into a memory-only
+		// journal (this engine is always the primary — no TB switch here).
+		retryCtx, stopRetry := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stopRetry()
+		lg.StartPersistRetry(retryCtx, 2*time.Second)
+		if os.Getenv("LEDGER_PERSIST_MODE") == "fail_closed" {
+			lg.SetPersistFailClosed(true)
+			log.Printf("benefit: LEDGER_PERSIST_MODE=fail_closed — money never enters a memory-only journal")
+		}
 		// Wave 4: claim store persistence — claims write through to the
 		// snapshot store and rehydrate on boot so SUBMITTED/INSTRUCTED/PAID
 		// status and ledger references (PAYOUT:/SETTLE:{claimID}) survive

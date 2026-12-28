@@ -305,6 +305,22 @@ func (a Activities) InstructCustodianPayment(ctx context.Context, tenant, claimI
 	return err
 }
 
+// CompensateTransferSettlement alerts ops that an inter-PFA transfer's
+// settlement failed AFTER the RTS confirmed receipt (Wave 32 saga
+// completeness). The money state is ambiguous — value may have moved
+// between PFAs — so the alert must fire a reconciliation runbook, not a
+// blind retry (SettleTransferValue's own idempotent read-back has already
+// ruled out a clean duplicate). Best-effort: the workflow error is the
+// durable record.
+func (a Activities) CompensateTransferSettlement(ctx context.Context, tenant, transferID string) error {
+	if a.NotifyBaseURL == "" {
+		actlog(ctx, "transfer.settlement.compensated id=%s (stub)", transferID)
+		return nil
+	}
+	return a.notify(ctx, tenant, "sla-alarm", "ops", map[string]string{
+		"subject": "transfer settlement compensation required — reconcile value position", "transfer_id": transferID})
+}
+
 // CompensateClaimApproval alerts ops to reverse an approval whose payment
 // instruction failed (the benefit service has no reversal endpoint yet —
 // the alert is the compensation trigger; the claim stays APPROVED for ops
