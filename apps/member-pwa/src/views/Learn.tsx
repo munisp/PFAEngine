@@ -35,7 +35,7 @@ export default function Learn({ api, session, locale }: Props) {
   return (
     <main className="view">
       <h2 className="page-title">{t(locale, 'learn.title')}</h2>
-      {score && <p className="muted">{t(locale, 'learn.score')}: {score.passed}/{score.total}</p>}
+      {score && <p className="muted">{t(locale, 'learn.score')}: {score.passed}/{Math.max(score.total, lessons.length)}</p>}
       {!open ? (
         <section className="card">
           {lessons.length === 0 ? (

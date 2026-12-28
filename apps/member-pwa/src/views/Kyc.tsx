@@ -655,9 +655,9 @@ export default function Kyc({ api, session, locale }: Props) {
                 {t(locale, 'kyc.result.rejected')}
               </span>
               <p className="muted">{t(locale, 'kyc.result.rejected_body')}</p>
-              {ekyc.risk_flags.length > 0 && (
+              {(ekyc.risk_flags ?? []).length > 0 && (
                 <p className="muted">
-                  {t(locale, 'kyc.result.flags')}: {ekyc.risk_flags.map(humaniseFlag).join(', ')}
+                  {t(locale, 'kyc.result.flags')}: {(ekyc.risk_flags ?? []).map(humaniseFlag).join(', ')}
                 </p>
               )}
               <h3>{t(locale, 'kyc.result.next_steps')}</h3>
