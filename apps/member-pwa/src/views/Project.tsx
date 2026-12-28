@@ -111,8 +111,9 @@ export default function Project({ api, session, locale }: Props) {
         </section>
       )}
 
-      {result && !busy && (
-        <section className="card balance-card" aria-live="polite">
+      {result && (
+        <section className="card balance-card" aria-live="polite" aria-busy={busy}
+          style={busy ? { opacity: 0.6, transition: 'opacity 150ms' } : undefined}>
           <span className="label">{t(locale, 'project.result_label')}</span>
           <span className="amount">{formatNaira(result.sustainable_monthly_kobo)}</span>
           <span className="sub">
