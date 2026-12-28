@@ -405,11 +405,11 @@ function PenaltySettleForm({ busy, employerId, actor, api, evidenceOutstanding, 
         setStatus({
           kind: 'error',
           text: expected
-            ? `Amount mismatch — the server expects ${naira(Number(expected[1]))} (full settlement only); you entered ${naira(amountKobo)}.`
+            ? `The amount due is ${naira(Number(expected[1]))}, paid in full; you entered ${naira(amountKobo)}.`
             : `Amount mismatch: ${err.detail}`,
         });
       } else if (err.status === 503 || err.code === 'SETTLEMENT_UNAVAILABLE') {
-        setStatus({ kind: 'error', text: 'Penalty settlement is unavailable: the durable ledger (DATABASE_URL) is not configured — no money can move. Contact the platform operator.' });
+        setStatus({ kind: 'error', text: 'Penalties cannot be settled right now, and no money has moved. Please contact support.' });
       } else if (err.code === 'NO_OUTSTANDING_CHARGE') {
         setStatus({ kind: 'info', text: `Nothing to settle: ${err.detail}.` });
       } else {
@@ -424,24 +424,24 @@ function PenaltySettleForm({ busy, employerId, actor, api, evidenceOutstanding, 
   return (
     <div className="panel">
       <p style={{ marginTop: 0 }}>
-        Outstanding penalty figure:{' '}
+        Penalties owed:{' '}
         {evidenceOutstanding !== undefined ? (
-          <><strong>{naira(evidenceOutstanding)}</strong> (selected evidence pack)</>
+          <><strong>{naira(evidenceOutstanding)}</strong> (from the selected application)</>
         ) : (
-          <><strong>{naira(listOutstanding)}</strong> (PCC applications list — refresh an application for the live netting)</>
+          <><strong>{naira(listOutstanding)}</strong> (open an application above for the latest figure)</>
         )}
         {' '}
         <button type="button" onClick={() => setAmount(String(evidenceOutstanding ?? listOutstanding))}>
           Use as amount
         </button>
-        . <span className="muted">The server recomputes the true outstanding total from the ledger — a short
-        amount is rejected with the exact expected figure (full settlement only).</span>
+        . <span className="muted">Penalties are settled in full: the amount is checked against the
+        employer's account, and a part payment is refused with the exact amount due.</span>
       </p>
       <p style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-        <input placeholder="Period YYYY-MM" value={period} onChange={e => setPeriod(e.target.value)} style={{ width: 110 }} />
+        <input placeholder="Period, e.g. 2026-11" value={period} onChange={e => setPeriod(e.target.value)} style={{ width: 110 }} />
         <input placeholder="Month (optional)" type="number" min={1} max={120} value={month} onChange={e => setMonth(e.target.value)} style={{ width: 130 }} title="Leave blank to settle the whole period" />
         <input placeholder="Amount in kobo (₦1 = 100)" type="number" min={1} value={amount} onChange={e => setAmount(e.target.value)} style={{ width: 140 }} />
-        <input placeholder="Bank payment ref" value={bankRef} onChange={e => setBankRef(e.target.value)} style={{ width: 200 }} />
+        <input placeholder="Bank payment reference" value={bankRef} onChange={e => setBankRef(e.target.value)} style={{ width: 200 }} />
         <button className="primary" disabled={disabled} onClick={() => void settle()}>
           {running ? 'Settling…' : 'Settle penalties'}
         </button>
